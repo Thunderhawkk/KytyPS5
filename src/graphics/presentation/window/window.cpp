@@ -181,7 +181,7 @@ static void RefreshDisplayLuminance(SDL_Window* window) {
 static void RefreshDisplayLuminance(SDL_Window* /*window*/) {}
 #endif
 
-constexpr const char* KYTY_SDL_WINDOW_CAPTION = "Game";
+constexpr const char* KYTY_SDL_WINDOW_CAPTION = "KytyPS5 - Thunderhawk";
 
 static void GameEventQuit(WindowLoopState& game) {
 	LOGF("Event: quit\n");
@@ -990,13 +990,13 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps, double s
 
 	const auto* device_name = graphic_ctx.GetPhysicalDeviceProperties().deviceName.data();
 	// With frame generation: the rate shown (real and generated presents), then the game's own.
-	const auto fps = shown_fps >= 0.0 ? fmt::format("{:.0f} (game {:.0f})", shown_fps, current_fps)
-	                                  : fmt::format("{:.0f}", current_fps);
-	auto text = fmt::format("[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {}", KYTY_BUILD_LABEL,
-	                        build_type, (has_title ? title : ""), (has_title ? ", " : ""),
-	                        (has_title_id ? title_id : ""), (has_title_id ? ", " : ""),
-	                        (has_app_ver ? app_ver : ""), (has_app_ver ? " " : ""), device_name,
-	                        processor_name, frame_num, fps);
+	const auto fps  = shown_fps >= 0.0 ? fmt::format("{:.0f} (game {:.0f})", shown_fps, current_fps)
+	                                   : fmt::format("{:.0f}", current_fps);
+	auto       text = fmt::format(
+	    "[{} | {} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {}", KYTY_SDL_WINDOW_CAPTION,
+	    KYTY_GIT_HASH, build_type, (has_title ? title : ""), (has_title ? ", " : ""),
+	    (has_title_id ? title_id : ""), (has_title_id ? ", " : ""), (has_app_ver ? app_ver : ""),
+	    (has_app_ver ? " " : ""), device_name, processor_name, frame_num, fps);
 
 	SDL_SetWindowTitle(window, text.c_str());
 }
