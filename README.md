@@ -1,20 +1,27 @@
 # KytyPS5
 
-[![Build KytyPS5 (Windows)](https://img.shields.io/github/check-runs/KytyPS5/KytyPS5/main?nameFilter=Build%20KytyPS5%20%28Windows%29&label=Build%20KytyPS5%20%28Windows%29)](https://github.com/KytyPS5/KytyPS5/actions/workflows/build.yml)
-[![Build KytyPS5 (Linux)](https://img.shields.io/github/check-runs/KytyPS5/KytyPS5/main?nameFilter=Build%20KytyPS5%20%28Linux%29&label=Build%20KytyPS5%20%28Linux%29)](https://github.com/KytyPS5/KytyPS5/actions/workflows/build.yml)
-[![Build KytyPS5 (macOS)](https://img.shields.io/github/check-runs/KytyPS5/KytyPS5/main?nameFilter=Build%20KytyPS5%20%28macOS%29&label=Build%20KytyPS5%20%28macOS%29)](https://github.com/KytyPS5/KytyPS5/actions/workflows/build.yml)
+[![Build KytyPS5 (Windows)](https://img.shields.io/github/check-runs/Thunderhawkk/KytyPS5/main?nameFilter=Build%20KytyPS5%20%28Windows%29&label=Build%20KytyPS5%20%28Windows%29)](https://github.com/Thunderhawkk/KytyPS5/actions/workflows/build.yml)
+[![Build KytyPS5 (Linux)](https://img.shields.io/github/check-runs/Thunderhawkk/KytyPS5/main?nameFilter=Build%20KytyPS5%20%28Linux%29&label=Build%20KytyPS5%20%28Linux%29)](https://github.com/Thunderhawkk/KytyPS5/actions/workflows/build.yml)
+[![Build KytyPS5 (macOS)](https://img.shields.io/github/check-runs/Thunderhawkk/KytyPS5/main?nameFilter=Build%20KytyPS5%20%28macOS%29&label=Build%20KytyPS5%20%28macOS%29)](https://github.com/Thunderhawkk/KytyPS5/actions/workflows/build.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64%20%7C%20macOS%20x86__64-0078D4.svg)](#system-requirements)
 [![Status](https://img.shields.io/badge/status-active%20development-orange.svg)](#current-status)
 [![License](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
 
-**[Weekly updates](https://github.com/KytyPS5/KytyPS5/discussions/862)** — game progress, recent fixes, and ongoing development.
+**Thunderhawk's performance-focused fork of KytyPS5**
 
-**[Development on Discord](https://discord.gg/UNrkMqGaBg)** — KytyPS5 development.
+[Issues](https://github.com/Thunderhawkk/KytyPS5/issues) · [Builds](https://github.com/Thunderhawkk/KytyPS5/actions/workflows/build.yml) · [Upstream project](https://github.com/KytyPS5/KytyPS5)
 
 KytyPS5 is a free and open-source PlayStation 5 translation layer written in C++ for Windows
-and Linux, with experimental macOS support. It is based on a heavily modified version of
-[Kyty](https://github.com/InoriRus/Kyty). The project is in active development, and behavior
-can change significantly between builds.
+and Linux, with experimental macOS support. This fork builds on [Senaxx's KytyPS5](https://github.com/Senaxx/KytyPS5),
+the [KytyPS5 project](https://github.com/KytyPS5/KytyPS5), and the original
+[Kyty](https://github.com/InoriRus/Kyty) by InoriRus.
+
+The focus of this fork is improving runtime performance, memory efficiency, shader compilation
+and rendering stability while preserving the behavior and compatibility of the original emulator.
+It retains the KytyPS5 project name and existing executable names.
+
+For upstream news and community discussions, see the [upstream weekly updates](https://github.com/KytyPS5/KytyPS5/discussions/862)
+and [upstream Discord](https://discord.gg/UNrkMqGaBg).
 
 > [!IMPORTANT]
 > KytyPS5 is not affiliated with Sony Interactive Entertainment or PlayStation. The project does
@@ -23,24 +30,50 @@ can change significantly between builds.
 
 ## Current Status
 
-Development is currently focused on expanding game compatibility and improving boot reliability.
-External low-level emulation modules are neither required nor planned.
+This fork is in active development. Its main branch contains general-purpose emulator improvements
+and regression tests. Experimental offline shader-cache importers and speculative rendering
+experiments are not part of this branch.
 
-Windows and Linux are the primary target platforms and receive the most testing.
+Windows is the primary platform for this fork's local development and testing. Linux and macOS
+build support is inherited from upstream; changes on those platforms require separate validation.
+macOS support is experimental and uses x86-64 under Rosetta 2 with MoltenVK on Apple Silicon.
 
-macOS support is experimental. The emulator is built for x86-64 and runs on Apple Silicon under
-Rosetta 2, with Vulkan provided by MoltenVK. A small number of titles have been verified in-game
-on Apple Silicon hardware; see [Building on macOS](#building-on-macos).
+Upstream game test results are available in the [KytyPS5 Compatibility List](https://kytyps5.github.io/).
+They are useful references, not a guarantee that every listed game has been independently verified
+on this fork.
 
-Community game test results are available in the
-[KytyPS5 Compatibility List](https://kytyps5.github.io/).
+### Improvements in this fork
+
+- **Memory management:** guest physical mapping coverage, adaptive fault windows, dirty-page tracking,
+  sparse backing and bounded temporary allocations.
+- **GPU scheduling:** submission dependency batching, sparse bind packing and synchronization improvements.
+- **Resource uploads:** sparse buffer uploads, staging budgets, overflow handling, texture acquisition
+  and incremental mip uploads.
+- **Descriptors and shaders:** descriptor heap lifetime management, IR analysis, runtime resource proofs,
+  and GPU-selected formatted XY and XYZW buffer loads.
+- **Shader compilation:** improvements to ordinary stage caching and background compiler resource retention.
+- **Correctness and diagnostics:** filesystem and guest socket fixes, subsystem profiling,
+  memory diagnostics and additional regression coverage.
+- **Developer tools:** local shader discovery, deduplication and standalone decoding of supported assets.
+
+These changes are intended to reduce redundant work and memory pressure. Actual performance depends
+on the game, hardware and settings. No universal FPS improvement or newly verified compatibility
+claim is made here.
 
 ## Bugs and Issues
 
-Compatibility, stability, and performance can vary between versions. You may encounter crashes
-or graphical glitches, so please include the version you tested when reporting an issue.
+Please report issues specific to this fork in its [issue tracker](https://github.com/Thunderhawkk/KytyPS5/issues).
+Include the commit or build version, operating system, CPU/GPU, driver version, game version,
+graphics settings, and steps to reproduce. Attach relevant logs when helpful, after removing
+personal paths, credentials and other sensitive information.
+
+Do not attach game binaries, extracted game shaders, proprietary system files, shader journals
+or generated cache files. For upstream-only issues, use the upstream project's tracker.
 
 ## Screenshots
+
+The following screenshots are inherited from upstream KytyPS5 and illustrate upstream compatibility.
+They are not independent validation results from this fork.
 
 <table align="center">
   <tr>
@@ -96,19 +129,15 @@ These community forks bring KytyPS5 to other platforms.
 
 ## Contributing
 
-Testing games and submitting detailed bug reports are useful ways to contribute. Search existing
-issues first, then use the **Game Emulation Status Report** template and attach the complete log file.
+Focused bug fixes, performance improvements, compatibility work, tests and documentation are welcome.
+Search existing issues before starting substantial changes. Keep pull requests scoped to a clear
+problem, explain the approach and tradeoffs, and include appropriate regression tests or reproducible
+measurements. Changes to shared code should account for Windows and Linux; platform-specific changes
+should be verified on the affected platform.
 
-**Pull requests for general fixes, architectural changes, or refactoring that do not address a concrete bug or launch problem in a specific game will be automatically closed.**
-
-**Large, unfocused commits or pull requests that bundle unrelated changes without a clear purpose or game-related benefit will also be automatically closed.**
-
-Keep each PR focused. Name the affected game, describe the exact problem, and provide evidence showing what the change fixes.
-
-Windows and Linux are the primary target platforms, so changes to shared code should not
-introduce regressions on either platform. Changes confined to a platform's own code paths
-only need to build on that platform. Because KytyPS5 is still evolving quickly, consider
-opening an issue before starting a large change.
+Avoid committing generated artifacts, machine-specific settings, game files, extracted shader
+binaries, raw diagnostic dumps or caches. Keep experimental code out of production changes until it
+has been reviewed and validated.
 
 ### Formatting
 
@@ -140,6 +169,7 @@ Important areas of the codebase:
 - [`src/graphics/guest_gpu`](src/graphics/guest_gpu) — PS5 (Prospero) GPU formats and command processing
 - [`src/graphics/host_gpu`](src/graphics/host_gpu) — Vulkan host backend and resource management
 - [`tests`](tests) — focused memory, shader, and resource-tracking regression tests
+- [`tools/offline_shaders`](tools/offline_shaders/README.md) — local read-only shader inventory and decoding tools
 
 The renderer targets Vulkan 1.3. Keep shader changes aligned with both the RDNA 2 ISA semantics and
 the Vulkan/SPIR-V validation rules.
@@ -302,8 +332,7 @@ if its other system libraries are compatible with the container build.
 ### Building on macOS
 
 macOS builds target x86-64 and run under Rosetta 2 on Apple Silicon, so the PS5's x86-64 game
-code executes through the same translation layer as the emulator itself. Prebuilt archives are
-attached to releases; the steps below are for building from source.
+code executes through the same translation layer as the emulator itself. The steps below describe building from source. Upstream prebuilt archives are separate from this fork.
 
 Requirements:
 
@@ -342,7 +371,7 @@ codesign --force --sign - _Build/macos/install/KytyPS5.app/Contents/Frameworks/l
 codesign --force --sign - _Build/macos/install/KytyPS5.app
 ```
 
-Release archives already include a signed `libMoltenVK.dylib` (both flat and inside the bundle).
+Upstream release archives include a signed `libMoltenVK.dylib` (both flat and inside the bundle).
 
 ### Regression tests
 
@@ -353,7 +382,16 @@ cmake --build _Build/windows --target kyty_tests
 ctest --test-dir _Build/windows --output-on-failure
 ```
 
-Use `_Build/linux` instead of `_Build/windows` for a Linux build.
+Use `_Build/linux` instead of `_Build/windows` for a Linux build. Configure with
+`-DBUILD_TESTING=ON` if tests are not enabled. GPU execution tests require a compatible Vulkan
+device and driver. The Python scanner tests can also be run independently:
+
+```bash
+python -B -m unittest discover -s tools/offline_shaders -p "test_*.py" -v
+```
+
+For the standalone shader discovery and decoder workflow, see
+[local shader discovery](tools/offline_shaders/README.md). Generated data stays local.
 
 ### Visual Studio Code
 
@@ -395,7 +433,7 @@ folders recursively for game directories containing `eboot.bin` and ZArchive (`.
 whose archive root contains `eboot.bin`. Select a detected game and run it from the game list.
 ZArchive dumps are mounted read-only and streamed directly; they do not need to be extracted first.
 
-Official release builds include a built-in updater. Leave **Check for updates on startup** enabled,
+Official upstream release builds include a built-in updater. Leave **Check for updates on startup** enabled,
 or click **Check for updates**, then choose **Install Update**. The launcher downloads the package
 for your platform from GitHub, checks its SHA-256 checksum, and restarts after installation. Close
 any running games first. Settings, saves, patches, and other files outside the release package are
@@ -434,14 +472,10 @@ debugging options.
 
 ### AI Use
 
-AI tools may be used for research, reverse engineering, and development assistance. Contributors
-must fully understand, review, and test all code they submit and remain responsible for its
-correctness. Repository communication, including pull-request descriptions, code comments, and
-issue comments, must come from the human contributor rather than an autonomous AI agent.
-
-Pull requests that include AI-assisted or AI-generated work should disclose the scope of the AI
-involvement and describe the human review and testing performed before submission. Unverified or
-untested generated changes may be closed without review.
+AI-assisted development is permitted. Contributors are responsible for understanding, reviewing
+and testing their submissions. Disclose material AI assistance in pull requests and explain the
+review and validation performed. Generated changes must meet the same correctness and testing
+standards as other contributions.
 
 ## License
 
@@ -454,6 +488,10 @@ under the MIT License. Kyty's original copyright and license notice are preserve
 licenses included with those components.
 
 ## Special Thanks
+
+- [Senaxx/KytyPS5](https://github.com/Senaxx/KytyPS5) - the direct upstream fork on which Thunderhawk's
+  work is based.
+- [KytyPS5/KytyPS5](https://github.com/KytyPS5/KytyPS5) - the upstream project and all its contributors.
 
 - [InoriRus/Kyty](https://github.com/InoriRus/Kyty) — KytyPS5 is based on a heavily modified version
   of the original Kyty project.
