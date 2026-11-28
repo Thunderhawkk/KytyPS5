@@ -36,9 +36,12 @@ void RemoveIdentities(Program& program) {
 }
 
 void EliminateDeadCode(const BlockList& blocks) {
-	bool changed;
+	bool                changed;
+	std::vector<Inst*>  pending;
+	std::vector<Block*> dead_blocks;
 	do {
-		std::vector<Inst*> pending;
+		pending.clear();
+		dead_blocks.clear();
 		for (auto* block: blocks) {
 			for (auto& inst: *block) {
 				// Retained resource-planning instructions live outside the block list.
@@ -61,10 +64,17 @@ void EliminateDeadCode(const BlockList& blocks) {
 			}
 		}
 		// Unlink every dead operand before freeing nodes in a dead Phi cycle.
-		for (auto* block: blocks)
-			for (auto& inst: *block)
-				if (!inst.live) inst.Invalidate();
-		for (auto* block: blocks)
+		for (auto* block: blocks) {
+			bool dead = false;
+			for (auto& inst: *block) {
+				if (!inst.live) {
+					inst.Invalidate();
+					dead = true;
+				}
+			}
+			if (dead) dead_blocks.push_back(block);
+		}
+		for (auto* block: dead_blocks)
 			std::erase_if(block->Instructions(), [](const Inst& inst) { return !inst.live; });
 
 		changed = false;
@@ -738,8 +748,28 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks, const BlockConditions& 
 	// needed in lanes where exec is clear, it is the old one. In a chain of writes under one exec,
 	// x1 = select(exec, f(x0), x0), the old value x0 is needed in both, so the select stays, but
 	// each of its uses reads one side only: f reads the new value and x1's old operand the old.
+	size_t instructions = 0;
+	bool   has_select   = false;
+	for (const auto* block: blocks) {
+		instructions += block->Instructions().size();
+		if (!has_select)
+			has_select = std::ranges::any_of(
+			    *block, [](const Inst& inst) { return IsSelect(inst.GetOpcode()); });
+	}
+	if (!has_select) return 0;
 	std::unordered_map<const Inst*, Demand> demands;
-	const auto                              meet = [&](Value value, const Atoms& conditions) {
+	demands.reserve(instructions);
+	// Demand only widens (intersection of known predicates). Once roots
+	// have been visited, only changed definitions can affect their inputs.
+	const std::unordered_set<const Block*> included(blocks.begin(), blocks.end());
+	std::vector<const Inst*>               pending_demands;
+	std::unordered_set<const Inst*>        queued_demands;
+	bool                                   incremental = false;
+	const auto                             enqueue     = [&](const Inst* inst) {
+		if (incremental && included.contains(inst->Parent()) && queued_demands.insert(inst).second)
+			pending_demands.push_back(inst);
+	};
+	const auto meet = [&](Value value, const Atoms& conditions) {
 		value            = value.Resolve();
 		const auto* inst = value.IsImmediate() ? nullptr : value.TryInstruction();
 		if (inst == nullptr) {
@@ -748,6 +778,7 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks, const BlockConditions& 
 		auto& demand = demands[inst];
 		if (!demand.reached) {
 			demand = {true, conditions};
+			enqueue(inst);
 			return true;
 		}
 		// Needed wherever either use needs it: only the conditions both require remain.
@@ -755,7 +786,9 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks, const BlockConditions& 
 		std::erase_if(demand.conditions, [&](const auto& condition) {
 			return !std::ranges::binary_search(conditions, condition);
 		});
-		return demand.conditions.size() != before;
+		const bool changed = demand.conditions.size() != before;
+		if (changed) enqueue(inst);
+		return changed;
 	};
 	const Atoms                             every_lane;
 	std::unordered_map<const Block*, Atoms> block_atoms;
@@ -817,8 +850,8 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks, const BlockConditions& 
 			}
 		}
 	};
-	for (bool changed = true; changed;) {
-		changed = false;
+	const auto sweep = [&] {
+		bool changed = false;
 		for (auto block = blocks.rbegin(); block != blocks.rend(); ++block) {
 			const auto& here = running(*block);
 			for (const auto& value: {(*block)->condition, (*block)->indirect_target}) {
@@ -831,6 +864,43 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks, const BlockConditions& 
 					changed |= meet(user->Arg(arg), lanes);
 				});
 			}
+		}
+		return changed;
+	};
+	static const bool worklist_enabled = [] {
+		const auto* v = std::getenv("KYTY_IR_DEMAND_WORKLIST");
+		return !v || v[0] != '0';
+	}();
+	static const bool verify = [] {
+		const auto* v = std::getenv("KYTY_IR_VERIFY_DEMANDS");
+		return v && v[0] != '0';
+	}();
+	if (worklist_enabled) {
+		incremental = true;
+		(void)sweep(); // roots, block conditions, Phi edges, external uses
+		while (!pending_demands.empty()) {
+			const auto* inst = pending_demands.back();
+			pending_demands.pop_back();
+			queued_demands.erase(inst);
+			operands(*inst, running(inst->Parent()),
+			         [&](size_t arg, const Atoms& lanes) { (void)meet(inst->Arg(arg), lanes); });
+		}
+		incremental = false;
+		if (verify) {
+			// Compute the old fixed point independently before any IR mutation.
+			auto optimized = std::move(demands);
+			demands        = {};
+			while (sweep()) {
+			}
+			EXIT_IF(optimized.size() != demands.size());
+			for (const auto& [inst, demand]: optimized) {
+				const auto found = demands.find(inst);
+				EXIT_IF(found == demands.end() || found->second.reached != demand.reached ||
+				        found->second.conditions != demand.conditions);
+			}
+		}
+	} else {
+		while (sweep()) {
 		}
 	}
 	const auto external = [](const Inst& inst) {

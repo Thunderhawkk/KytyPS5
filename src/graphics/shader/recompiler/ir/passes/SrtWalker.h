@@ -4,6 +4,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -100,10 +101,29 @@ public:
 	// When it is false after walking, walked (if non-null) gets that walk's flat buffer, valid
 	// until the next call: the plan's scratch holds the rest of it, for MaterializeResources to
 	// take.
-	bool                 Repeats(const SrtRuntime& runtime, const ResourcePlan& plan,
-	                             const std::vector<uint32_t>** walked = nullptr) const;
-	void                 Clear() { m_valid = false; }
-	[[nodiscard]] size_t Words() const { return m_words.size(); }
+	bool                   Repeats(const SrtRuntime& runtime, const ResourcePlan& plan,
+	                               const std::vector<uint32_t>** walked      = nullptr,
+	                               SrtMemoryPeek                 strict_peek = nullptr) const;
+	void                   Clear() { m_valid = false; }
+	[[nodiscard]] size_t   Words() const { return m_words.size(); }
+	[[nodiscard]] uint64_t HostStorageBytes() const {
+		return m_user_data.capacity() * sizeof(uint32_t) +
+		       m_workgroup_counts.capacity() * sizeof(uint32_t) +
+		       m_workgroup_size.capacity() * sizeof(uint32_t) + m_reads.capacity() * sizeof(Entry) +
+		       m_words.capacity() * sizeof(uint32_t) + m_walk.capacity() * sizeof(uint64_t) +
+		       m_walk_flat.capacity() * sizeof(uint32_t) +
+		       m_walk_fills.capacity() * sizeof(decltype(m_walk_fills)::value_type) +
+		       m_check_flat.capacity() * sizeof(uint32_t);
+	}
+	// Record unavailable reads even when the bounded replay log has filled up.
+	struct FailedRead {
+		uint64_t address;
+		size_t   words;
+		bool     strict;
+	};
+	[[nodiscard]] const std::optional<FailedRead>& FirstFailedRead() const {
+		return m_first_failed_read;
+	}
 	// Gives the log up and frees what it holds.
 	void Release() {
 		m_valid = false;
@@ -141,6 +161,7 @@ private:
 	std::vector<uint32_t> m_words;
 	size_t                m_max_words = MaxWords;
 	bool                  m_valid     = false;
+	std::optional<FailedRead> m_first_failed_read;
 	// The recorded walk: scratch outputs and reach bytes, then the loaded addresses; its flat
 	// buffer.
 	std::vector<uint64_t>                      m_walk;

@@ -1,6 +1,8 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include "common/assert.h"
+#include "common/subsystemMemory.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
@@ -21,6 +23,7 @@
 #include <optional>
 #include <span>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -57,6 +60,20 @@ struct IndirectImageReuse {
 	uint64_t              call    = 0;
 	bool                  enabled = true;
 };
+
+uint64_t IndirectImageReuseBytes(const ResourcePlan& plan) {
+	if (!plan.image_reuse) return 0;
+	namespace M       = Common::SubsystemMemory;
+	const auto& reuse = *plan.image_reuse;
+	uint64_t    bytes = sizeof(reuse) + M::Capacity(reuse.roots) + M::Capacity(reuse.whole);
+	for (const auto& root: reuse.roots) {
+		bytes += M::Capacity(root.words) + M::Capacity(root.children) + M::Capacity(root.mapping) +
+		         M::Capacity(root.group_images) + M::Capacity(root.group_values);
+		for (const auto& group: root.group_values)
+			bytes += M::Capacity(group);
+	}
+	return bytes;
+}
 
 void IndirectImageReuseDelete::operator()(IndirectImageReuse* reuse) const {
 	delete reuse;
@@ -1259,13 +1276,20 @@ static bool MaterializeHeapSampler(const ResourcePlan&                         p
 // candidates were materialized afresh this call stores the groups they make.
 static void GroupIndirectImages(const ShaderInfo& base, ResourceSnapshot& snapshot,
                                 ResourceSpecialization& specialization, IndirectImageReuse* reuse) {
-	using Image  = ResourceSpecialization::Image;
-	auto& images = specialization.images;
-	snapshot.image_groups.clear();
+	using Image           = ResourceSpecialization::Image;
+	auto&      images     = specialization.images;
 	const auto base_count = static_cast<uint32_t>(std::min(base.images.size(), images.size()));
 	std::vector<uint8_t> grouped(images.size()); // candidates that a group replaces
 	std::vector<Image>   group_images;
-	std::vector<std::vector<DescriptorValue>> group_values;
+	// Keep references to proven repeated groups instead of allocating and
+	// copying their large candidate arrays into temporary vectors. Newly
+	// built groups own their values until output commit.
+	struct GroupValues {
+		const std::vector<DescriptorValue>* retained = nullptr;
+		std::vector<DescriptorValue>        fresh;
+		const std::vector<DescriptorValue>& Values() const { return retained ? *retained : fresh; }
+	};
+	std::vector<GroupValues> group_values;
 	for (uint32_t root = 0; root < base_count; ++root) {
 		const auto& root_image = images[root];
 		if (root_image.indirect_root != root || root_image.heap || root_image.guest_heap ||
@@ -1275,8 +1299,8 @@ static void GroupIndirectImages(const ShaderInfo& base, ResourceSnapshot& snapsh
 			const auto& stored = reuse->roots[root];
 			group_images.insert(group_images.end(), stored.group_images.begin(),
 			                    stored.group_images.end());
-			group_values.insert(group_values.end(), stored.group_values.begin(),
-			                    stored.group_values.end());
+			for (const auto& values: stored.group_values)
+				group_values.push_back({.retained = &values});
 			continue;
 		}
 		// Ordinal 0 is the root, the others its candidates by index
@@ -1361,18 +1385,41 @@ static void GroupIndirectImages(const ShaderInfo& base, ResourceSnapshot& snapsh
 				stored->group_values.push_back(values[group]);
 			}
 			group_images.push_back(image);
-			group_values.push_back(std::move(values[group]));
+			group_values.push_back({.fresh = std::move(values[group])});
 		}
 	}
-	if (group_images.empty()) return;
+	if (group_images.empty()) {
+		snapshot.image_groups.clear();
+		return;
+	}
 	CompactImages(images, [&](size_t index) { return grouped[index] == 0u; });
 	CompactImages(snapshot.images, [&](size_t index) { return grouped[index] == 0u; });
-	snapshot.image_groups.resize(images.size());
+	const auto start = images.size();
+	snapshot.image_groups.resize(start + group_images.size());
+	for (size_t i = 0; i < start; ++i)
+		snapshot.image_groups[i].clear();
 	for (uint32_t group = 0; group < group_images.size(); ++group) {
 		images.push_back(group_images[group]);
 		// An exemplar for code that reads one descriptor per image; the host binds the group's.
-		snapshot.images.push_back(group_values[group].front());
-		snapshot.image_groups.push_back(std::move(group_values[group]));
+		auto&       source = group_values[group];
+		const auto& values = source.Values();
+		snapshot.images.push_back(values.front());
+		auto& destination = snapshot.image_groups[start + group];
+		// The caller may have moved or mutated the snapshot, or a root
+		// may have shifted position. Verify the complete payload even on
+		// a retained-group hit. No pointer or generation-only shortcut.
+		bool equal = destination.size() == values.size();
+		if (equal) {
+			static_assert(std::has_unique_object_representations_v<DescriptorValue>);
+			equal = values.empty() || std::memcmp(destination.data(), values.data(),
+			                                      values.size() * sizeof(DescriptorValue)) == 0;
+		}
+		if (!equal) {
+			if (source.retained)
+				destination.assign(values.begin(), values.end());
+			else
+				destination = std::move(source.fresh);
+		}
 	}
 }
 
@@ -1962,8 +2009,14 @@ static bool LaneOpcode(ValueOpcode op) {
 // products and shifts of immediates, workgroup and invocation IDs and values the host evaluates
 // (see BufferWriteExtents). Marvel's Wolverine binds its whole 2.7 GB geometry pool to store a
 // few elements (CS 5e04a15a8ee16915: index (K << 1) + group * 64 + local).
+using RuntimeProof = std::function<bool(Value, RuntimeValueType)>;
 static std::vector<ResourcePlan::BufferStore>
-PlanBufferStores(const Program& program, const std::function<Value(Value)>& clone) {
+PlanBufferStores(const Program& program, const std::function<Value(Value)>& clone,
+                 const RuntimeProof& proof = {}) {
+	const auto valid = [&](Value value) {
+		return proof ? proof(value, RuntimeValueType::Integer)
+		             : ValidateRuntimeValue(program, value, RuntimeValueType::Integer);
+	};
 	std::vector<ResourcePlan::BufferStore> stores;
 	if (program.stage != ShaderType::Compute) return stores;
 	std::vector<uint8_t> unbounded(program.info.buffers.size());
@@ -1975,7 +2028,7 @@ PlanBufferStores(const Program& program, const std::function<Value(Value)>& clon
 		    if (value.IsImmediate()) return true;
 		    if (value.IsEmpty() || inst == nullptr || depth > 32u) return false;
 		    if (inst->GetOpcode() == ValueOpcode::GetBuiltin) return true;
-		    if (ValidateRuntimeValue(program, value, RuntimeValueType::Integer)) {
+		    if (valid(value)) {
 			    store.values.push_back(clone(value));
 			    return true;
 		    }
@@ -1996,7 +2049,7 @@ PlanBufferStores(const Program& program, const std::function<Value(Value)>& clon
 		    const auto* inst = value.TryInstruction();
 		    if (value.IsImmediate()) return true;
 		    if (value.IsEmpty() || inst == nullptr || depth > 32u) return false;
-		    if (ValidateRuntimeValue(program, value, RuntimeValueType::Integer)) {
+		    if (valid(value)) {
 			    store.values.push_back(clone(value));
 			    return true;
 		    }
@@ -2028,6 +2081,7 @@ PlanBufferStores(const Program& program, const std::function<Value(Value)>& clon
 			if (memory.planning_only) continue;
 			if (memory.kind != ResourceKind::Buffer || memory.resource >= unbounded.size())
 				return {};
+			if (unbounded[memory.resource]) continue;
 			ResourcePlan::BufferStore store {.buffer = memory.resource, .immediate = memory.offset};
 			guard = inst.Arg(inst.NumArgs() - 1u);
 			for (uint32_t part = 0; part < 3u && unbounded[memory.resource] == 0u; part++) {
@@ -2994,6 +3048,21 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	plan.srt_plan_complete          = program.srt_plan_complete;
 	plan.resource_tracking_complete = program.resource_tracking_complete;
 
+	// The input Program is immutable for this extraction. Cache only exact
+	// expression roots and validation modes; nothing persists into another plan.
+	std::array<std::unordered_map<const Inst*, bool>, 3> proofs;
+	const RuntimeProof validate = [&](Value value, RuntimeValueType type) {
+		const auto* inst = value.Resolve().TryInstruction();
+		if (!inst) return ValidateRuntimeValue(program, value, type);
+		auto& memo = proofs[static_cast<size_t>(type)];
+		if (const auto at = memo.find(inst); at != memo.end()) return at->second;
+		return memo.emplace(inst, ValidateRuntimeValue(program, value, type)).first->second;
+	};
+	std::unordered_map<const Inst*, Value>     invariants;
+	std::unordered_map<const Block*, uint32_t> block_indices;
+	block_indices.reserve(program.blocks.size());
+	for (uint32_t n = 0; n < program.blocks.size(); ++n)
+		block_indices.try_emplace(program.blocks[n], n);
 	std::unordered_map<const Inst*, Inst*> cloned;
 	std::function<Value(Value)>            Clone = [&](Value value) -> Value {
 		value              = value.Resolve();
@@ -3008,12 +3077,14 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 			return Clone(program.srt_reads[slot.U32()].value);
 		}
 		if (source->GetOpcode() == ValueOpcode::ReadFirstLane &&
-		    ValidateRuntimeValue(program, source->Arg(0))) {
+		    validate(source->Arg(0), RuntimeValueType::Any)) {
 			// Uniform values need no new EXEC context; preserve their shared evaluation memo.
 			return Clone(source->Arg(0));
 		}
 		if (source->GetOpcode() == ValueOpcode::Phi) {
-			const auto invariant = ResolveInvariantPhi(program, value);
+			auto [found, inserted] = invariants.try_emplace(source);
+			if (inserted) found->second = ResolveInvariantPhi(program, value);
+			const auto invariant = found->second;
 			if (!invariant.IsEmpty() && invariant != value) {
 				return Clone(invariant);
 			}
@@ -3117,10 +3188,9 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 			entry.complete = true;
 			return result  = projected;
 		};
-		if (ValidateRuntimeValue(program, value, RuntimeValueType::Integer)) {
+		if (validate(value, RuntimeValueType::Integer)) {
 			uniform_control = true;
-			capture_control_reads |=
-			    !ValidateRuntimeValue(program, value, RuntimeValueType::ImmutableInteger);
+			capture_control_reads |= !validate(value, RuntimeValueType::ImmutableInteger);
 			return finish(Clone(value));
 		}
 		const auto op = inst->GetOpcode();
@@ -3132,9 +3202,9 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 				return finish(opaque());
 			std::vector<uint32_t> predecessors;
 			for (size_t index = 0; index < inst->NumArgs(); ++index) {
-				const auto predecessor = std::ranges::find(program.blocks, inst->PhiBlock(index));
-				if (predecessor == program.blocks.end()) return finish(opaque());
-				predecessors.push_back(static_cast<uint32_t>(predecessor - program.blocks.begin()));
+				const auto predecessor = block_indices.find(inst->PhiBlock(index));
+				if (predecessor == block_indices.end()) return finish(opaque());
+				predecessors.push_back(predecessor->second);
 			}
 			auto& node = plan.value_storage.emplace_back(op, inst->Flags<uint64_t>());
 			plan.control_phi_predecessors.emplace(&node, std::move(predecessors));
@@ -3158,8 +3228,12 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		plan.control_flow.clear();
 		plan.control_phi_predecessors.clear();
 		auto first = std::next(plan.value_storage.begin(), control_value_count);
-		for (auto it = first; it != plan.value_storage.end(); ++it)
+		std::unordered_set<const Inst*> discarded;
+		for (auto it = first; it != plan.value_storage.end(); ++it) {
+			discarded.insert(&*it);
 			it->Invalidate();
+		}
+		std::erase_if(cloned, [&](const auto& entry) { return discarded.contains(entry.second); });
 		plan.value_storage.erase(first, plan.value_storage.end());
 	}
 	plan.uniform_fill = program.uniform_fill.fill.kind != UniformFillKind::None
@@ -3175,7 +3249,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	// specialization, and a read that fails there keeps the whole binding.
 	const auto reads =
 	    std::pair {plan.requires_specialization_memory, plan.capture_specialization_reads};
-	plan.buffer_stores = PlanBufferStores(program, Clone);
+	plan.buffer_stores = PlanBufferStores(program, Clone, validate);
 	std::tie(plan.requires_specialization_memory, plan.capture_specialization_reads) = reads;
 	plan.capture_specialization_reads |=
 	    capture_indirect_reads || capture_control_reads || !plan.source_reads.empty();
@@ -3227,7 +3301,8 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& runtime,
                                      ResourceSnapshot&            snapshot,
                                      ResourceSpecialization&      specialization,
-                                     const std::vector<uint32_t>* walked);
+                                     const std::vector<uint32_t>* walked,
+                                     bool*                        srt_refresh_failure);
 
 bool BufferTableWanted(const ResourcePlan& program) {
 	return !program.info.buffers.empty();
@@ -3235,9 +3310,12 @@ bool BufferTableWanted(const ResourcePlan& program) {
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
-                          const std::vector<uint32_t>* walked) {
-	const bool materialized =
-	    MaterializeResourcesImpl(program, runtime, snapshot, specialization, walked);
+                          const std::vector<uint32_t>* walked, bool* srt_refresh_failure) {
+	Libs::Graphics::GpuActivity::DispatchTimer timer(
+	    &Libs::Graphics::GpuActivity::DispatchCosts::specialize_ns);
+	if (srt_refresh_failure != nullptr) *srt_refresh_failure = false;
+	const bool materialized = MaterializeResourcesImpl(program, runtime, snapshot, specialization,
+	                                                   walked, srt_refresh_failure);
 	if (materialized) specialization.buffer_table = BufferTableWanted(program);
 	return materialized;
 }
@@ -3245,7 +3323,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRuntime& runtime,
                                      ResourceSnapshot&            snapshot,
                                      ResourceSpecialization&      specialization,
-                                     const std::vector<uint32_t>* walked) {
+                                     const std::vector<uint32_t>* walked,
+                                     bool*                        srt_refresh_failure) {
 	for (auto& keys: program.selector_keys)
 		keys.resolved = false;
 	if (!program.resource_tracking_complete ||
@@ -3293,6 +3372,10 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
 	if (program.srt_walked) {
 		walker.AdoptWalk(snapshot.flattened_srt);
 	} else if (!walker.RefreshFlatBuffer(snapshot.flattened_srt)) {
+		if (srt_refresh_failure != nullptr) {
+			*srt_refresh_failure = true;
+			return false;
+		}
 		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",
 		                                      program.srt_plan_complete, program.srt_reads.size(),
 		                                      runtime.user_data.size()));

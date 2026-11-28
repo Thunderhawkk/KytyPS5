@@ -57,8 +57,31 @@ bool IsRuntimeRead(ValueOpcode opcode) {
 	       AddressOpcodeInfoOf(opcode).access == AddressAccess::Read;
 }
 
-bool EquivalentValue(const ResourcePlan& program, Value left, Value right,
-                     std::vector<std::pair<const Inst*, const Inst*>>& visited) {
+// Pair identity, not a structural hash: identical to the old linear visited
+// check, but large shared expression DAGs no longer do quadratic searches.
+struct InstPairHash {
+	size_t operator()(const std::pair<const Inst*, const Inst*>& p) const noexcept {
+		const auto a = std::hash<const Inst*> {}(p.first), b = std::hash<const Inst*> {}(p.second);
+		return a ^ (b + 0x9e3779b97f4a7c15ull + (a << 6) + (a >> 2));
+	}
+};
+struct ComparedPairs {
+	using Pair = std::pair<const Inst*, const Inst*>;
+	std::array<Pair, 16>                   small {};
+	size_t                                 count = 0;
+	std::unordered_set<Pair, InstPairHash> large;
+	bool                                   Seen(Pair pair) {
+		if (count < small.size()) {
+			for (size_t i = 0; i < count; ++i)
+				if (small[i] == pair) return true;
+			small[count++] = pair;
+			return false;
+		}
+		if (large.empty()) large.insert(small.begin(), small.end());
+		return !large.insert(pair).second;
+	}
+};
+bool EquivalentValue(const ResourcePlan& program, Value left, Value right, ComparedPairs& visited) {
 	left  = left.Resolve();
 	right = right.Resolve();
 	if (left == right) {
@@ -73,10 +96,7 @@ bool EquivalentValue(const ResourcePlan& program, Value left, Value right,
 	    lhs->NumArgs() != rhs->NumArgs()) {
 		return false;
 	}
-	if (std::ranges::find(visited, std::pair {lhs, rhs}) != visited.end()) {
-		return true;
-	}
-	visited.emplace_back(lhs, rhs);
+	if (visited.Seen({lhs, rhs})) return true;
 	if (IsRuntimeRead(lhs->GetOpcode())) {
 		const auto li = lhs->Flags<MemoryFlags>().index;
 		const auto ri = rhs->Flags<MemoryFlags>().index;
@@ -163,7 +183,7 @@ CompiledShaderInfo Program::TakeCompiledInfo() && {
 }
 
 bool EquivalentValue(const ResourcePlan& program, Value left, Value right) {
-	std::vector<std::pair<const Inst*, const Inst*>> visited;
+	ComparedPairs visited;
 	return EquivalentValue(program, left, right, visited);
 }
 

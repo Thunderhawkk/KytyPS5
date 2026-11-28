@@ -59,6 +59,8 @@ struct ResourceSpecialization {
 // Extracts the descriptor/SRT value graph before resource specialization. The returned plan owns
 // its values and is independent of the translated shader CFG.
 ResourcePlan ExtractResourcePlan(const Program& program);
+// Retained indirect image table container payload, excluding allocator overhead.
+uint64_t IndirectImageReuseBytes(const ResourcePlan& plan);
 // An extracted plan's bytes for the stage store (Serialize.h), and back: a loaded plan is the
 // extracted one, its derived state (descriptor fetches, walker, selector keys) made again. Empty: a
 // value the bytes cannot hold. False: bytes of another layout or damaged.
@@ -71,10 +73,14 @@ void MarkTrackedWrites(Program& program);
 // Refreshes cached resources and specialization in place. A failed refresh must not be used.
 // walked, when non-null, is the flat buffer of an x86 walk of this runtime that the plan's scratch
 // still holds (SrtReadLog::Repeats walked it and found it changed): it is taken instead of walking
-// again. A refresh sets ResourceSpecialization::buffer_table to BufferTableWanted.
+// again. A refresh sets ResourceSpecialization::buffer_table to BufferTableWanted. If supplied,
+// srt_refresh_failure receives the SRT refresh status. The caller owns reporting that failure (e.g.
+// a speculative ahead attempt with unavailable guest bytes). All other failure diagnostics and the
+// false result are unchanged.
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
-                          const std::vector<uint32_t>* walked = nullptr);
+                          const std::vector<uint32_t>* walked              = nullptr,
+                          bool*                        srt_refresh_failure = nullptr);
 // Whether a program takes the buffer table variant: it has storage buffers.
 bool BufferTableWanted(const ResourcePlan& program);
 // Tests: this thread computes a per-lane store's ranges with the per-lane interpreter (the

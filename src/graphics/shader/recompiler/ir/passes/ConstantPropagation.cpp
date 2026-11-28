@@ -977,14 +977,21 @@ private:
 } // namespace
 
 void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
-	FoldWorklist       worklist;
+	FoldWorklist worklist;
+	size_t       instructions = 0;
+	for (const auto* block: blocks)
+		instructions += block->Instructions().size();
+	worklist.locations.reserve(instructions);
+	worklist.pending.reserve(instructions);
 	LaneMaskProjection mask_projection(worklist);
 	for (auto* block: blocks)
 		for (auto inst = block->begin(); inst != block->end(); ++inst)
 			worklist.Register(inst);
 	std::vector<Use>   users;
 	std::vector<Value> operands;
-	const auto         drain = [&] {
+	operands.reserve(16);
+	users.reserve(16);
+	const auto drain = [&] {
 		do {
 			for (size_t i = 0; i < worklist.pending.size(); ++i) {
 				auto& location    = *worklist.pending[i];

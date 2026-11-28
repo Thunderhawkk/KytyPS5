@@ -473,6 +473,43 @@ void TestReadLogLargeReads() {
   Check(!small.StillReads(source.read_memory, &memory), "StillReads missed a change past 64 words");
 }
 
+void TestStrictPeekReplay(){
+    using namespace Libs::Graphics::ShaderRecompiler::IR;
+    struct Memory{std::vector<uint32_t> words=std::vector<uint32_t>(8192,42);unsigned reads=0,peeks=0;bool refuse=false,fail=false;} m;
+    const SrtRuntime source{
+        .userdata=&m,
+        .read_specialization_memory=+[](void* data,uint64_t addr,std::span<uint32_t> out){
+            auto& m=*static_cast<Memory*>(data);++m.reads;
+            if(m.fail || addr/4+out.size()>m.words.size())return false;
+            std::copy_n(m.words.begin()+addr/4,out.size(),out.begin());return true;
+        }};
+    const auto peek=+[](void* data,uint64_t addr,size_t count)->const uint32_t*{
+        auto& m=*static_cast<Memory*>(data);++m.peeks;
+        if(m.refuse || m.fail || addr/4+count>m.words.size())return nullptr;
+        return m.words.data()+addr/4;
+    };
+    ResourcePlan plan;SrtReadLog log;
+    std::vector<uint32_t> out(4096);
+    const auto record=[&]{
+        const auto via=log.Recording(source);
+        return via.read_specialization_memory(via.userdata,16,out);
+    };
+    Check(record(),"strict record failed");
+    auto reads=m.reads;
+    Check(log.Repeats(source,plan,nullptr,peek) && m.reads==reads && m.peeks==1,"clean strict repeat copied");
+    m.words[4099]^=1;
+    Check(!log.Repeats(source,plan,nullptr,peek),"strict peek missed final word");
+    m.words[4099]^=1;
+    m.refuse=true;
+    Check(log.Repeats(source,plan,nullptr,peek) && m.reads==reads+1,"refused peek did not fall back");
+    m.fail=true;
+    Check(!log.Repeats(source,plan,nullptr,peek),"read success became failure");
+    Check(!record(),"expected recorded failed read");
+    m.fail=false;m.refuse=false;
+    const auto peeks=m.peeks;
+    Check(!log.Repeats(source,plan,nullptr,peek) && m.peeks==peeks,"failed record bypassed authoritative reader");
+}
+
 void TestIntegerRuntimeValueFollowsSrtReads() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   auto plan = SrtProgram(0x10000);
@@ -520,6 +557,29 @@ void TestIntegerRuntimeValueFollowsSrtReads() {
   plan.srt_reads[0].value = Value(&first);
   Check(!ValidateRuntimeValue(plan, root, RuntimeValueType::Integer),
         "cyclic SRT read-first-lane dependency was accepted");
+}
+
+void TestSharedRuntimeProofDag() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  ResourcePlan plan;
+  Block values;
+  Value left(1u),right(1u);
+  // Exercise sharing and structural equivalence beyond the inline pair set.
+  // Depth 17 is large enough to stress the old recursive validator while
+  // remaining practical with differential proof verification enabled.
+  for(unsigned depth=0;depth<17;++depth) {
+    left=Value(&values.AppendNewInst(ValueOpcode::IAdd32,{left,left}));
+    right=Value(&values.AppendNewInst(ValueOpcode::IAdd32,{right,right}));
+  }
+  for(auto type:{RuntimeValueType::Any,RuntimeValueType::Integer,RuntimeValueType::ImmutableInteger})
+    Check(ValidateRuntimeValue(plan,left,type),"shared uniform DAG rejected");
+  Check(EquivalentValue(plan,left,right),"large equivalent DAGs rejected");
+  right.TryInstruction()->SetArg(1,Value(3u));
+  Check(!EquivalentValue(plan,left,right),"changed shared DAG accepted");
+  auto* node=left.TryInstruction();
+  node->SetArg(1,Value(node));
+  Check(!ValidateRuntimeValue(plan,left,RuntimeValueType::Integer),"cyclic uniform DAG accepted");
+  node->SetArg(1,node->Arg(0)); // avoid a self-edge during teardown
 }
 
 void TestSrtAliasesRetainReadPolicy() {
@@ -837,6 +897,49 @@ void TestFailedMaterializationRejectsStage() {
   ResourceSpecialization specialization;
   Check(!MaterializeResources(plan, {}, snapshot, specialization),
         "missing runtime user data did not reject the cached stage");
+}
+
+void TestSpeculativeSrtRefreshDeferral() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  constexpr uint64_t address = 0x12345000u;
+  auto plan = Extract(SrtProgram(address));
+  struct Memory { bool ready = false; uint32_t value = 0; } memory;
+  const SrtRuntime runtime{
+      .read_memory = +[](void *data, uint64_t at, std::span<uint32_t> words) {
+        auto &m = *static_cast<Memory *>(data);
+        if (!m.ready || at != address || words.size() != 1) return false;
+        words[0] = m.value;
+        return true;
+      },
+      .userdata = &memory};
+  SrtReadLog log;
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  bool refresh_failed = false;
+  Check(!MaterializeResources(plan, log.Recording(runtime, 0), snapshot,
+                              specialization, nullptr, &refresh_failed) &&
+            refresh_failed && log.FirstFailedRead() &&
+            log.FirstFailedRead()->address == address && log.FirstFailedRead()->words == 1,
+        "unavailable speculative SRT read did not defer or lost its address after log cap");
+  Check(!log.StillReads(runtime.read_memory, runtime.userdata),
+        "failed speculative read log was reusable");
+  memory.ready = true;
+  memory.value = 0x12345678u;
+  Check(MaterializeResources(plan, log.Recording(runtime), snapshot,
+                             specialization, nullptr, &refresh_failed) &&
+            !refresh_failed && !log.FirstFailedRead() &&
+            snapshot.flattened_srt == std::vector<uint32_t>{memory.value},
+        "later specialization did not read the newly available SRT value");
+  memory.value = 0x87654321u;
+  Check(!log.StillReads(runtime.read_memory, runtime.userdata),
+        "changed SRT contents accepted an older speculative snapshot");
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            snapshot.flattened_srt == std::vector<uint32_t>{memory.value},
+        "authoritative specialization did not read current SRT words");
+  memory.ready = false;
+  Check(!MaterializeResources(plan, runtime, snapshot, specialization, nullptr, &refresh_failed) &&
+            refresh_failed,
+        "authoritative refresh accepted unavailable data");
 }
 
 void TestSharedControlPredicates() {
@@ -1948,6 +2051,17 @@ void TestImageTableReuse() {
   Check(SameSnapshot(snapshot, first_snapshot) && snapshot.image_groups == first_snapshot.image_groups &&
             specialization == first_specialization && memory.reads > reads,
         "a repeated image table changed its result or was not read again");
+  // Unchanged groups keep their backing storage; caller edits must still
+  // be detected, and a new output snapshot must receive the entire result.
+  const auto* storage=snapshot.image_groups[1].data();
+  Check(MaterializeResources(plan,runtime,snapshot,specialization),"repeat group storage");
+  Check(snapshot.image_groups[1].data()==storage,"unchanged group reallocated");
+  snapshot.image_groups[1][0].dwords[0]^=0x10u;
+  Check(MaterializeResources(plan,runtime,snapshot,specialization),"mutated snapshot restore");
+  check_fresh("mutated output was incorrectly accepted");
+  snapshot=ResourceSnapshot{};
+  Check(MaterializeResources(plan,runtime,snapshot,specialization),"new snapshot from retained groups");
+  check_fresh("new snapshot did not receive retained groups");
   // One entry changes: the table is read and grouped afresh.
   entry(7u, 0x900u, false);
   Check(MaterializeResources(plan, runtime, snapshot, specialization), "changed image table failed");
@@ -2331,7 +2445,9 @@ int main() {
   TestMappedSrtUsesDirectReaderByDefault();
   TestNativeNestedSrtRefresh();
   TestIntegerRuntimeValueFollowsSrtReads();
+  TestSharedRuntimeProofDag();
   TestReadLogLargeReads();
+  TestStrictPeekReplay();
   TestSrtAliasesRetainReadPolicy();
   TestUniformVectorDescriptorRead();
   TestExactReciprocalDescriptorArithmetic();
@@ -2339,6 +2455,7 @@ int main() {
   for (const bool memory_condition : {false, true})
     TestWrittenDescriptorPredicateReads(memory_condition);
   TestFailedMaterializationRejectsStage();
+  TestSpeculativeSrtRefreshDeferral();
   TestSharedControlPredicates();
   TestNestedExecPredicatesReuseReads();
   TestFiniteImageRefreshReusesScalarReads();

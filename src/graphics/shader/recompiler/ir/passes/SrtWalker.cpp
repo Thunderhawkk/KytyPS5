@@ -2,6 +2,7 @@
 
 #include "common/abi.h"
 #include "common/assert.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
@@ -131,6 +132,8 @@ SrtRuntime SrtReadLog::Recording(const SrtRuntime& source, size_t max_words) {
 	m_workgroup_size.assign(source.workgroup_size.begin(), source.workgroup_size.end());
 	m_reads.clear();
 	m_words.clear();
+	m_first_failed_read.reset();
+	m_walked         = false; // a new recording has no native walk until RecordWalk
 	m_valid          = true;
 	auto runtime     = source;
 	runtime.userdata = this;
@@ -149,6 +152,8 @@ bool SrtReadLog::Read(const SrtRuntime& via, bool strict, uint64_t address,
 
 bool SrtReadLog::Record(bool strict, uint64_t address, std::span<uint32_t> values) {
 	const bool ok = Read(m_source, strict, address, values);
+	if (!ok && !m_first_failed_read)
+		m_first_failed_read = FailedRead {address, values.size(), strict};
 	if (m_valid && m_words.size() + values.size() > m_max_words) m_valid = false;
 	if (!m_valid) return ok;
 	// A successful read that goes on where the last one ended, of the same kind and on the same 4
@@ -221,7 +226,7 @@ private:
 } // namespace
 
 bool SrtReadLog::Repeats(const SrtRuntime& runtime, const ResourcePlan& plan,
-                         const std::vector<uint32_t>** walked) const {
+                         const std::vector<uint32_t>** walked, SrtMemoryPeek strict_peek) const {
 	if (walked != nullptr) *walked = nullptr;
 	if (!m_valid || runtime.shader_base != m_source.shader_base ||
 	    runtime.indirect_args_address != m_source.indirect_args_address ||
@@ -255,11 +260,28 @@ bool SrtReadLog::Repeats(const SrtRuntime& runtime, const ResourcePlan& plan,
 	}
 	// Not reentrant: a read callback never checks a log.
 	thread_local ReadWords buffer;
+	uint64_t               peek_bytes = 0;
 	for (const auto& read: m_reads) {
+		// The owner may prove a strict read's complete backing span clean.
+		// Failed reads and ordinary reads must retain the original reader;
+		// a refused peek is not a read failure. Never skip comparison.
+		if (strict_peek && read.strict && read.ok && read.count) {
+			if (const auto* words = strict_peek(runtime.userdata, read.address, read.count)) {
+				if (std::memcmp(words, m_words.data() + read.first, size_t(read.count) * 4u) != 0)
+					return false;
+				peek_bytes += uint64_t(read.count) * 4u;
+				continue;
+			}
+		}
 		const auto words = buffer.Get(read.count);
 		if (Read(runtime, read.strict, read.address, words) != read.ok ||
 		    (read.ok && !std::equal(words.begin(), words.end(), m_words.begin() + read.first)))
 			return false;
+	}
+	if (peek_bytes && Libs::Graphics::GpuActivity::enabled) {
+		Libs::Graphics::GpuActivity::srt_peek_repeats.fetch_add(1, std::memory_order_relaxed);
+		Libs::Graphics::GpuActivity::srt_peek_bytes.fetch_add(peek_bytes,
+		                                                      std::memory_order_relaxed);
 	}
 	return true;
 }
@@ -746,8 +768,8 @@ bool IsRuntimeUniformOp(ValueOpcode op) {
 class RuntimeValidator {
 public:
 	explicit RuntimeValidator(const ResourcePlan& program, RuntimeValueType type,
-	                          bool wave_uniform = false)
-	    : m_program(program), m_type(type), m_wave_uniform(wave_uniform) {}
+	                          bool wave_uniform = false, bool memo = true)
+	    : m_program(program), m_type(type), m_wave_uniform(wave_uniform), m_memo_enabled(memo) {}
 
 	bool Run(Value value) { return Validate(value); }
 
@@ -782,15 +804,30 @@ private:
 		if (require_uniform && !m_active_mask.IsEmpty() && value == m_active_mask) return true;
 		// Integer-only dependency checks do not depend on the active EXEC mask.
 		if (!require_uniform && m_validated_dependencies.contains(inst)) return true;
+		// A proof of an entirely context-free DAG can be reused. Never
+		// cache a proof involving EXEC, Phi, raw SRT alias recursion or a
+		// recursion short-cut; those depend on the current visiting path.
+		const bool memo_candidate = m_memo_enabled && require_uniform && m_active_mask.IsEmpty();
+		if (memo_candidate && m_pure_uniform.contains(inst)) return true;
+		const auto op = inst->GetOpcode();
+		if (op == ValueOpcode::ReadConst || op == ValueOpcode::Phi ||
+		    op == ValueOpcode::ReadFirstLane || op == ValueOpcode::LoadBufferU32 ||
+		    !m_active_mask.IsEmpty() || !require_uniform)
+			++m_context_changes;
+		const auto context = m_context_changes;
 		if (!m_visiting.insert(inst).second) {
+			++m_context_changes;
 			return !require_uniform;
 		}
 		const auto finish = [&](bool valid) {
 			m_visiting.erase(inst);
 			if (valid && !require_uniform) m_validated_dependencies.insert(inst);
+			if (valid && memo_candidate && context == m_context_changes &&
+			    op != ValueOpcode::ReadConst && op != ValueOpcode::Phi &&
+			    op != ValueOpcode::ReadFirstLane && op != ValueOpcode::LoadBufferU32)
+				m_pure_uniform.insert(inst);
 			return valid;
 		};
-		const auto op = inst->GetOpcode();
 		if (m_type == RuntimeValueType::ImmutableInteger &&
 		    (op == ValueOpcode::ReadConst || BufferAccessOf(op) != BufferAccess::None ||
 		     AddressOpcodeInfoOf(op).access != AddressAccess::None ||
@@ -933,6 +970,9 @@ private:
 	Value                           m_active_mask;
 	std::unordered_set<const Inst*> m_visiting;
 	std::unordered_set<const Inst*> m_validated_dependencies;
+	std::unordered_set<const Inst*> m_pure_uniform;
+	bool                            m_memo_enabled    = true;
+	uint64_t                        m_context_changes = 0;
 };
 
 // The reads a replay made, served in order to the interpreter that takes over when it gives up, so
@@ -1024,6 +1064,9 @@ public:
 		m_trace.immediates.clear();
 		m_trace.seeds.clear();
 		m_trace.valid = false;
+		m_frames.reserve(32);
+		m_children.reserve(64);
+		m_memo.reserve(2);
 		m_frames.push_back({});
 	}
 	int32_t Immediate(uint64_t value) {
@@ -1080,9 +1123,12 @@ private:
 		return ref;
 	}
 	std::vector<int32_t>* Find(const ResourcePlan::EvaluationContext& context) {
-		for (auto& [owner, refs]: m_memo)
-			if (owner == &context) return &refs;
-		return nullptr;
+		if (m_last_context < m_memo.size() && m_memo[m_last_context].first == &context)
+			return &m_memo[m_last_context].second;
+		const auto found = m_context_indices.find(&context);
+		if (found == m_context_indices.end()) return nullptr;
+		m_last_context = found->second;
+		return &m_memo[m_last_context].second;
 	}
 
 	ResourcePlan::Trace& m_trace;
@@ -1091,7 +1137,9 @@ private:
 	std::vector<Frame>   m_frames;
 	// Per walker memo: the op that last gave each evaluation index its value.
 	std::vector<std::pair<const ResourcePlan::EvaluationContext*, std::vector<int32_t>>> m_memo;
-	bool m_aborted = false;
+	std::unordered_map<const ResourcePlan::EvaluationContext*, size_t> m_context_indices;
+	size_t                                                             m_last_context = SIZE_MAX;
+	bool                                                               m_aborted      = false;
 };
 
 void SrtTraceRecorder::End(const SrtWalker& walker, const Inst& inst, uint32_t index, bool ok,
@@ -1171,8 +1219,11 @@ void SrtTraceRecorder::End(const SrtWalker& walker, const Inst& inst, uint32_t i
 	m_children.resize(frame.begin);
 	const auto ref  = Add(op);
 	auto*      refs = Find(walker.m_context);
-	if (refs == nullptr)
+	if (refs == nullptr) {
+		m_last_context = m_memo.size();
+		m_context_indices.emplace(&walker.m_context, m_last_context);
 		refs = &m_memo.emplace_back(&walker.m_context, std::vector<int32_t> {}).second;
+	}
 	if (refs->size() <= index) refs->resize(index + 1u, TraceFailed);
 	(*refs)[index] = ref;
 	m_children.push_back(ref);
@@ -3313,10 +3364,17 @@ bool SrtWalker::Replay(std::vector<uint32_t>& flat, const SrtRuntime& runtime) {
 	m_program.active_sources = trace.active;
 	m_program.active_images  = trace.active_images;
 	// The memos as the interpreted refresh left them, for the evaluations after the refresh.
+	// Memo capacity is the same for all seeds in this replay. Grow each
+	// context once, preserving all generation and unknown-value semantics.
+	if (!trace.seeds.empty()) {
+		if (m_context.values.size() < m_program.evaluation_value_count)
+			m_context.values.resize(m_program.evaluation_value_count);
+		if (m_clean_evaluator &&
+		    m_clean_evaluator->m_context.values.size() < m_program.evaluation_value_count)
+			m_clean_evaluator->m_context.values.resize(m_program.evaluation_value_count);
+	}
 	for (const auto& seed: trace.seeds) {
-		auto& context = seed.context == 0u ? m_context : m_clean_evaluator->m_context;
-		if (context.values.size() < m_program.evaluation_value_count)
-			context.values.resize(m_program.evaluation_value_count);
+		auto& context    = seed.context == 0u ? m_context : m_clean_evaluator->m_context;
 		auto& entry      = context.values[seed.index];
 		entry.generation = seed.unknown ? (context.generation | 2u) : context.generation;
 		if (!seed.unknown) entry.value = values[static_cast<size_t>(seed.ref)];
@@ -3325,7 +3383,18 @@ bool SrtWalker::Replay(std::vector<uint32_t>& flat, const SrtRuntime& runtime) {
 }
 
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValueType type) {
-	return RuntimeValidator(program, type).Run(value);
+	static const bool enabled = [] {
+		const auto* v = std::getenv("KYTY_RUNTIME_PROOF_MEMO");
+		return !v || v[0] != '0';
+	}();
+	static const bool verify = [] {
+		const auto* v = std::getenv("KYTY_VERIFY_RUNTIME_PROOFS");
+		return v && v[0] != '0';
+	}();
+	const bool result = RuntimeValidator(program, type, false, enabled).Run(value);
+	if (verify && enabled)
+		EXIT_IF(result != RuntimeValidator(program, type, false, false).Run(value));
+	return result;
 }
 
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
