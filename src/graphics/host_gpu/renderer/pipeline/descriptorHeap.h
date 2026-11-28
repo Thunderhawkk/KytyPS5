@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 #include "common/slotVector.h"
+#include "graphics/host_gpu/renderer/pipeline/imageHeapVersions.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -66,9 +68,9 @@ private:
 
 using ShaderRecompiler::IR::ImageHeapChange;
 
-// The game's descriptor heap as one long-lived descriptor set, set 1 of every guest pipeline
-// layout (ShaderIR.h, ImageHeapSet): an array of sampled images a binding kind with a slot an
-// element, and a dword of info a slot. A shader reads a texture by the slot number the game gave
+// The game's descriptor heap as timeline-protected descriptor versions, set 1 of every guest
+// pipeline layout (ShaderIR.h, ImageHeapSet): an array of sampled images a binding kind with a slot
+// an element, and a dword of info a slot. A shader reads a texture by the slot number the game gave
 // it, so a shader does not depend on which textures exist. The host fills the slots from the
 // game's own writes to its heap: the game writes an entry when it makes a view, changes only its
 // min LOD while it streams, and fills it with 0xFEFEFEFE when it frees it (Wolverine Engine.md
@@ -79,12 +81,14 @@ public:
 	~GuestImageHeap();
 	KYTY_CLASS_NO_COPY(GuestImageHeap);
 
-	// With the recording thread, a slot's descriptors and info change in the command order, as they
-	// do without it: between the submits of the command buffers queued before and after the change
-	// (design rule 5).
+	// Logical slot changes are published together at Set(); a bound version
+	// is immutable until its last consuming timeline tick has completed.
 	void UseScheduler(CommandScheduler& scheduler) { m_scheduler = &scheduler; }
 
-	[[nodiscard]] vk::DescriptorSet Set() const { return m_set; }
+	// At a draw/dispatch preparation boundary, before allocating resources
+	// whose lifetime would be shortened by submitting the current buffer.
+	void                            PrepareVersion();
+	[[nodiscard]] vk::DescriptorSet Set();
 	using Descriptor = std::array<uint32_t, 8>;
 
 	// GPU thread: a draw reads the game's heap at this address. A heap that moves starts over.
@@ -97,7 +101,8 @@ public:
 	// since it last read them, which it watches.
 	void InvalidateMemory(uint64_t address, uint64_t size);
 	// GPU thread, when it starts that work.
-	void Queue(std::vector<ImageHeapChange>&& changes);
+	void                                         Queue(std::vector<ImageHeapChange>&& changes);
+	[[nodiscard]] std::optional<ImageHeapChange> NextAheadChange();
 	// The image's layout or texels changed: its slots are resolved again.
 	void Stale(Common::SlotId image);
 	// The slot's image went before it was shown: the next draw that reads the heap resolves it
@@ -149,6 +154,7 @@ private:
 	struct Shown {
 		vk::ImageView   view   = nullptr;
 		vk::ImageLayout layout = vk::ImageLayout::eUndefined;
+		Common::SlotId  owner {};
 	};
 	struct Slot {
 		Common::SlotId image;
@@ -160,20 +166,29 @@ private:
 
 	void WriteInfo(uint32_t slot, uint32_t info);
 	// The slot stops waiting and leaves m_waiting (its address goes when no slot waits there).
-	void Unwait(uint32_t slot);
-	void WriteDescriptor(const vk::WriteDescriptorSet* writes, uint32_t count);
+	void               Unwait(uint32_t slot);
+	[[nodiscard]] bool ShowsImage(uint32_t slot, Common::SlotId image) const;
+	void               Change(uint32_t binding, uint32_t slot);
+	void               ApplyVersion(unsigned index);
+	struct Version {
+		vk::DescriptorSet set {};
+		VkBuffer          buffer = VK_NULL_HANDLE;
+		VmaAllocation     allocation {};
+		uint32_t*         info = nullptr;
+	};
 
-	GraphicContext&                                     m_graphics;
-	CommandScheduler*                                   m_scheduler   = nullptr;
-	vk::DescriptorPool                                  m_pool        = nullptr;
-	vk::DescriptorSet                                   m_set         = nullptr;
-	VkBuffer                                            m_info_buffer = VK_NULL_HANDLE;
-	VmaAllocation                                       m_info_allocation {};
-	uint32_t*                                           m_info = nullptr;
+	GraphicContext&                         m_graphics;
+	CommandScheduler*                       m_scheduler = nullptr;
+	vk::DescriptorPool                      m_pool      = nullptr;
+	std::vector<Version>                    m_versions;
+	ImageHeapVersions::State                m_version_state;
+	std::vector<uint32_t>                   m_info; // authoritative recording-thread shadow
+	std::array<std::vector<vk::Sampler>, 2> m_shown_samplers;
 	std::unordered_map<uint32_t, std::vector<Shown>>    m_shown;  // by binding, then slot
 	std::vector<Slot>                                   m_images; // by slot
 	std::unordered_map<uint32_t, std::vector<uint32_t>> m_slots;  // by image index
 	std::vector<ImageHeapChange>                        m_pending;
+	size_t                                              m_ahead_cursor = 0;
 	std::unordered_map<uint32_t, uint8_t>               m_lost; // slot -> tries (Forget, RetryLost)
 	uint64_t                                            m_lost_frame = 0;
 	std::unordered_map<uint64_t, std::vector<uint32_t>> m_waiting; // by address

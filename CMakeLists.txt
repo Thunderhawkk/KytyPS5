@@ -602,6 +602,8 @@ function(add_kyty_full_emulator_test target source)
 		target_link_libraries(${target} iphlpapi dxgi)
 	endif()
 	if (KYTY_CLANG_CL)
+		# Match the emulator stack reserve for tests that execute the full GPU runtime.
+		target_link_options(${target} PRIVATE "/STACK:16777216")
 		target_link_libraries(${target} onecore)
 		add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${KYTY_THIRD_PARTY_DIR}/winpthread/bin/libwinpthread-1.dll" $<TARGET_FILE_DIR:${target}>/libwinpthread-1.dll)
 	endif()
@@ -704,6 +706,7 @@ add_executable(wolverine_stores_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/WolverineStoresTests.cpp"
 )
 target_include_directories(wolverine_stores_tests PRIVATE ${inc_headers})
+
 add_executable(group_reuse_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/GroupReuseTests.cpp"
 )
@@ -908,6 +911,72 @@ add_executable(image_page_table_tests EXCLUDE_FROM_ALL
 target_link_libraries(image_page_table_tests common fmt::fmt)
 target_include_directories(image_page_table_tests PRIVATE ${inc_headers})
 
+add_executable(sparse_bind_packing_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/SparseBindPackingTests.cpp"
+)
+target_include_directories(sparse_bind_packing_tests PRIVATE ${inc_headers})
+
+add_executable(compute_dispatch_fast_path_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ComputeDispatchFastPathTests.cpp"
+)
+target_include_directories(compute_dispatch_fast_path_tests PRIVATE ${inc_headers})
+add_executable(stream_ring_wait_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/StreamRingWaitTests.cpp"
+)
+target_include_directories(stream_ring_wait_tests PRIVATE ${inc_headers})
+add_executable(staging_overflow_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/StagingOverflowTests.cpp"
+)
+target_include_directories(staging_overflow_tests PRIVATE ${inc_headers})
+add_executable(sparse_upload_plan_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/SparseUploadPlanTests.cpp"
+)
+target_include_directories(sparse_upload_plan_tests PRIVATE ${inc_headers})
+add_executable(adaptive_fault_window_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/AdaptiveFaultWindowTests.cpp"
+)
+target_include_directories(adaptive_fault_window_tests PRIVATE ${inc_headers})
+add_executable(texture_acquisition_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/TextureAcquisitionTests.cpp"
+)
+target_include_directories(texture_acquisition_tests PRIVATE ${inc_headers})
+add_executable(texture_staging_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/TextureStagingTests.cpp"
+)
+target_include_directories(texture_staging_tests PRIVATE ${inc_headers})
+add_executable(image_heap_versions_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/ImageHeapVersionsTests.cpp"
+)
+target_include_directories(image_heap_versions_tests PRIVATE ${inc_headers})
+add_executable(mip_upload_span_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/MipUploadSpanTests.cpp"
+)
+target_include_directories(mip_upload_span_tests PRIVATE ${inc_headers})
+add_executable(submission_batching_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/SubmissionBatchingTests.cpp"
+)
+target_include_directories(submission_batching_tests PRIVATE ${inc_headers})
+add_executable(physical_mapping_coverage_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/PhysicalMappingCoverageTests.cpp"
+)
+target_include_directories(physical_mapping_coverage_tests PRIVATE ${inc_headers})
+add_executable(draw_phase_profile_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/DrawPhaseProfileTests.cpp"
+)
+target_include_directories(draw_phase_profile_tests PRIVATE ${inc_headers})
+add_executable(upload_memo_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/UploadMemoTests.cpp"
+)
+target_include_directories(upload_memo_tests PRIVATE ${inc_headers})
+
+add_executable(ahead_memory_reclaimer_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/AheadMemoryReclaimerTests.cpp"
+)
+target_include_directories(ahead_memory_reclaimer_tests PRIVATE ${inc_headers})
+if(TARGET Threads::Threads)
+    target_link_libraries(ahead_memory_reclaimer_tests PRIVATE Threads::Threads)
+endif()
+
 add_kyty_full_emulator_test(shader_recompiler_compute_tests "${KYTY_TESTS_DIR}/ShaderRecompilerComputeTests.cpp")
 
 set(gpu_test_generated_dir "${PROJECT_BINARY_DIR}/gpu_test_shaders")
@@ -1001,6 +1070,21 @@ if(BUILD_TESTING)
 	set_tests_properties(memory_diagnostics PROPERTIES ENVIRONMENT "KYTY_MEMORY_DIAGNOSTICS_CSV=${CMAKE_CURRENT_BINARY_DIR}/memory-diagnostics-regression")
 	add_test(NAME scalar_provenance COMMAND $<TARGET_FILE:scalar_provenance_tests>)
 	add_test(NAME image_page_table COMMAND $<TARGET_FILE:image_page_table_tests>)
+	add_test(NAME sparse_bind_packing COMMAND $<TARGET_FILE:sparse_bind_packing_tests>)
+	add_test(NAME compute_dispatch_fast_path COMMAND $<TARGET_FILE:compute_dispatch_fast_path_tests>)
+	add_test(NAME stream_ring_wait COMMAND $<TARGET_FILE:stream_ring_wait_tests>)
+	add_test(NAME staging_overflow COMMAND $<TARGET_FILE:staging_overflow_tests>)
+	add_test(NAME sparse_upload_plan COMMAND $<TARGET_FILE:sparse_upload_plan_tests>)
+	add_test(NAME adaptive_fault_window COMMAND $<TARGET_FILE:adaptive_fault_window_tests>)
+	add_test(NAME texture_acquisition COMMAND $<TARGET_FILE:texture_acquisition_tests>)
+	add_test(NAME texture_staging COMMAND $<TARGET_FILE:texture_staging_tests>)
+	add_test(NAME image_heap_versions COMMAND $<TARGET_FILE:image_heap_versions_tests>)
+	add_test(NAME mip_upload_span COMMAND $<TARGET_FILE:mip_upload_span_tests>)
+	add_test(NAME submission_batching COMMAND $<TARGET_FILE:submission_batching_tests>)
+	add_test(NAME physical_mapping_coverage COMMAND $<TARGET_FILE:physical_mapping_coverage_tests>)
+	add_test(NAME draw_phase_profile COMMAND $<TARGET_FILE:draw_phase_profile_tests>)
+	add_test(NAME upload_memo COMMAND $<TARGET_FILE:upload_memo_tests>)
+	add_test(NAME ahead_memory_reclaimer COMMAND $<TARGET_FILE:ahead_memory_reclaimer_tests>)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
@@ -1093,6 +1177,10 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --stream-buffer-only)
 	add_test(NAME gpu_command_lane
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-command-lane-only)
+	set_tests_properties(gpu_command_lane PROPERTIES ENVIRONMENT "KYTY_ADAPTIVE_FAULT_WINDOWS=1")
+	add_test(NAME gpu_command_lane_legacy
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-command-lane-only)
+	set_tests_properties(gpu_command_lane_legacy PROPERTIES ENVIRONMENT "KYTY_ADAPTIVE_FAULT_WINDOWS=0")
 	add_test(NAME pm4_flip
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --flip-only)
 	add_test(NAME device_creation
@@ -1150,6 +1238,21 @@ if(BUILD_TESTING)
 		memory_diagnostics_tests
 		scalar_provenance_tests
 		image_page_table_tests
+		sparse_bind_packing_tests
+		compute_dispatch_fast_path_tests
+		stream_ring_wait_tests
+		staging_overflow_tests
+		sparse_upload_plan_tests
+		adaptive_fault_window_tests
+		texture_acquisition_tests
+		texture_staging_tests
+		image_heap_versions_tests
+		mip_upload_span_tests
+		submission_batching_tests
+		physical_mapping_coverage_tests
+		draw_phase_profile_tests
+		upload_memo_tests
+		ahead_memory_reclaimer_tests
 		memory_tracker_tests
 		page_manager_tests
 		build_flags_tests

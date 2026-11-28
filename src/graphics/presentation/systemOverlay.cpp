@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -1041,7 +1042,8 @@ struct SystemOverlay::Impl {
 	void FinishSplash() {
 		g_splash_active.store(false, std::memory_order_release);
 		if (splash_dds[0] || splash_dds[1]) {
-			Common::LockGuard lock(graphics.queue_mutex);
+			Common::LockGuard  lock(graphics.queue_mutex);
+			GpuActivity::Scope diagnostic(GpuActivity::QueueIdle);
 			RequireVulkanSuccess(graphics.queue.waitIdle(), "retire splash images");
 			splash_dds = {};
 		}

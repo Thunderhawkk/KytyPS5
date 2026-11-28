@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/fsr3.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/wolverineStores.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -436,6 +437,7 @@ private:
 	std::vector<std::pair<uint64_t, uint64_t>> m_written_images;
 	std::vector<uint64_t>                      m_written_ends;
 	std::vector<vk::WriteDescriptorSet>        m_descriptor_writes;
+	std::vector<vk::WriteDescriptorSet>        m_descriptor_run_scratch;
 	// The render target memo: each color slot's and the depth target's last resolve, by a copy of
 	// the registers it read. While FindImage's plain stamp for the image stands, the same registers
 	// resolve to the same target (KYTY_TARGET_MEMO).
@@ -496,11 +498,15 @@ private:
 		uint64_t tick   = 0;
 		uint64_t end_rendering_calls = 0;
 	} m_mesh_arguments_batch;
-	vk::DescriptorSetLayout          m_pssr_descriptor_layout = nullptr;
-	vk::PipelineLayout               m_pssr_pipeline_layout   = nullptr;
-	vk::Pipeline                     m_pssr_pipeline          = nullptr;
-	std::vector<UpscalerContext>     m_upscaler_contexts;
-	std::vector<FsrContext>          m_fsr_contexts;
+	vk::DescriptorSetLayout      m_pssr_descriptor_layout = nullptr;
+	vk::PipelineLayout           m_pssr_pipeline_layout   = nullptr;
+	vk::Pipeline                 m_pssr_pipeline          = nullptr;
+	std::vector<UpscalerContext> m_upscaler_contexts;
+	std::vector<FsrContext>      m_fsr_contexts;
+	std::vector<uint32_t>        m_heap_decode_scratch;
+	std::array<WolverineStores::RankMemo<ShaderRecompiler::IR::DescriptorValue>, 32>
+	                                 m_store_rank_memos;
+	std::vector<uint32_t>            m_store_rank_scratch;
 	std::array<MipStatsCounter, 256> m_mip_stats {};
 
 	friend class CommandProcessor;

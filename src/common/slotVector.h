@@ -59,6 +59,15 @@ public:
 		return is_allocated(id) ? &(*this)[id] : nullptr;
 	}
 
+	[[nodiscard]] uint64_t HostStorageBytes() const noexcept {
+		return uint64_t(m_chunks.size()) * ChunkSize * sizeof(T) +
+		       m_chunks.capacity() * sizeof(typename decltype(m_chunks)::value_type) +
+		       m_stored.capacity() * sizeof(uint8_t) + m_free_list.capacity() * sizeof(uint32_t);
+	}
+	[[nodiscard]] size_t AllocatedCount() const noexcept {
+		return m_stored.size() - m_free_list.size();
+	}
+
 	[[nodiscard]] bool is_allocated(SlotId id) const noexcept {
 		return id.index < m_stored.size() && m_stored[id.index] != 0;
 	}

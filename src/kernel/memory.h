@@ -3,9 +3,11 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "common/sparseCopyStats.h"
 #include "common/virtualMemory.h"
 
 #include <utility>
+#include <vector>
 
 namespace Libs::Graphics {
 class RenderContext;
@@ -147,7 +149,17 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 // otherwise (read them by pointer).
 bool TryReadGpuCleanBytes(uint64_t vaddr, void* data, uint64_t size);
 bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
-bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
+bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size,
+                      Common::SparseCopyStats* stats = nullptr);
+// Exact union of host guest mappings (shared and private), not the GPU
+// mapping notification table. Snapshot/validation take the memory state lock
+// only for the query; callers never hold it across GPU work or tracker locks.
+struct UploadMappingSnapshot {
+	uint64_t                                   generation = 0;
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+};
+bool SnapshotUploadMappings(uint64_t vaddr, uint64_t size, UploadMappingSnapshot& snapshot);
+bool ValidateUploadMappings(uint64_t vaddr, uint64_t size, const UploadMappingSnapshot& snapshot);
 // The part of [vaddr, vaddr + size) that is guest memory without a gap: committed ranges only, or
 // with through_reserved reserved ranges too (unmapped pages there read as zero), stopping where the
 // address space is free.
@@ -267,6 +279,7 @@ void        TestBeforeNextBackingMap(callback_func_t callback);
 void        TestSetBackingReadCallback(callback_func_t callback);
 bool        TestPlaceholderRangeIsFree(uint64_t vaddr, uint64_t size);
 const char* TestFirstTouchStore();
+const char* TestPhysicalMappingCoverage();
 bool        TestGuestAddressRangeIsOwned(uint64_t vaddr, uint64_t size);
 bool        TestGuestBackingOutsideAddressSpace();
 uint64_t    TestGuestBackingSize();

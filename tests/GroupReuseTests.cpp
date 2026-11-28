@@ -95,14 +95,15 @@ struct Group {
 	Reuse                 reuse;
 };
 
-bool Resolve(Cache& cache, const std::vector<int>& values, int key, bool reusable, Group& group) {
+bool Resolve(Cache& cache, const std::vector<int>& values, int key, bool reusable, Group& group,
+             std::optional<std::span<const uint32_t>> changed={}) {
 	group.stamps.resize(values.size());
 	return Common::ResolveGroup(
 	    std::span(values), key, reusable, group.bindings, group.reuse, cache,
 	    [&](size_t rank, Common::GroupResult& result) {
 		    return cache.Resolve(values[rank], &result, &group.stamps[rank]);
 	    },
-	    [&](size_t rank, int& binding) { return cache.Repeat(binding, group.stamps[rank]); });
+	    [&](size_t rank, int& binding) { return cache.Repeat(binding, group.stamps[rank]); }, changed);
 }
 
 // The plain loop, on a copy of the cache.
@@ -272,6 +273,53 @@ void TestRandom() {
 	}
 }
 
+void TestLargeSparseChanges() {
+    auto cache=Images();
+    auto plain=cache;
+    std::vector<int> values(4099);
+    for(size_t i=0;i<values.size();++i)values[i]=1+i%64;
+    Group group;
+    std::mt19937 rng(12345);
+    for(unsigned pass=0;pass<100;++pass){
+        for(auto rank:{0u,63u,64u,127u,128u,4098u})
+            values[rank]=1+rng()%64;
+        values[rng()%values.size()]=1+rng()%64;
+        std::vector<int> expected;
+        for(auto v:values)expected.push_back(plain.Resolve(v,nullptr,nullptr));
+        Resolve(cache,values,1,true,group);
+        Check(group.bindings==expected,"large sparse changes differ from plain loop");
+        Check(cache.looked==plain.looked,"large group lookup side effects differ");
+    }
+}
+
+void TestSparseUnion() {
+    auto cache=Images();
+    auto plain=cache;
+    Group group;
+    std::vector<int> values(8193,0);
+    std::vector<uint32_t> old;
+    std::mt19937 rng(117);
+    for(unsigned pass=0;pass<150;++pass){
+        auto changed=old;
+        for(auto rank:old)values[rank]=0;
+        old.clear();
+        for(unsigned i=0;i<16;++i){
+            uint32_t rank=rng()%values.size();
+            old.push_back(rank);values[rank]=1+rng()%64;
+        }
+        changed.insert(changed.end(),old.begin(),old.end());
+        std::sort(changed.begin(),changed.end());
+        changed.erase(std::unique(changed.begin(),changed.end()),changed.end());
+        if(pass%3==0){int v=1+rng()%64;cache.Add(v);plain.Add(v);}
+        std::vector<int> expected;
+        for(auto v:values)expected.push_back(plain.Resolve(v,nullptr,nullptr));
+        Resolve(cache,values,1,true,group,std::span<const uint32_t>(changed));
+        Check(group.bindings==expected,"sparse union binding mismatch");
+        Check(cache.looked==plain.looked,"sparse union side effects mismatch");
+        if(pass%13==0)group.reuse.valid=false;
+    }
+}
+
 void TestKeepsCapacity() {
 	auto       cache  = Images();
 	const auto values = Values();
@@ -291,6 +339,8 @@ int main() {
 	TestTargets();
 	TestRandom();
 	TestKeepsCapacity();
+    TestLargeSparseChanges();
+    TestSparseUnion();
 	std::printf("GroupReuseTests: all passed\n");
 	return 0;
 }

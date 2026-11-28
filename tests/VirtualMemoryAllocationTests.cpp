@@ -1938,8 +1938,34 @@ void TestCopySparseMemoryMappings() {
 	Check(test, !TryReadSparseBacking(base + prefix, bytes.data() + 1, copied) &&
 	                std::all_of(bytes.begin(), bytes.end(), [](uint8_t value) { return value == 0x55; }),
 	      "strict backing read accepted private memory or changed its destination");
-	Check(test, CopySparseMemory(base + prefix, bytes.data() + 1, copied),
+	Common::SparseCopyStats stats;
+	Check(test, CopySparseMemory(base + prefix, bytes.data() + 1, copied, &stats),
 	      "sparse copy rejected mixed shared, private and unbacked pages");
+    Check(test, stats.backing_bytes == SceKernelPageSize - prefix &&
+          stats.private_bytes == 2*SceKernelPageSize &&
+          stats.mapped_view_bytes == 0 &&
+          stats.unmapped_zero_bytes == 2*SceKernelPageSize - suffix,
+          "actual sparse copy mapping accounting mismatch");
+    UploadMappingSnapshot snapshot;
+    Check(test, SnapshotUploadMappings(base,size,snapshot) &&
+          snapshot.ranges==std::vector<std::pair<uint64_t,uint64_t>>{
+              {base,base+2*SceKernelPageSize},
+              {base+3*SceKernelPageSize,base+4*SceKernelPageSize}},
+          "snapshot lost private, backing, or gap semantics");
+    Check(test, ValidateUploadMappings(base,size,snapshot),"unchanged coverage rejected");
+    void* gap = reinterpret_cast<void*>(base+2*SceKernelPageSize);
+    CheckOk(test, KernelMapNamedFlexibleMemory(&gap,SceKernelPageSize,SceKernelProtCpuRw,
+            SceKernelMapFixed,"sparse_copy_new_gap"),"map former gap");
+    Check(test,!ValidateUploadMappings(base,size,snapshot),"new mapping in gap not detected");
+    CheckOk(test,KernelMunmap(reinterpret_cast<uint64_t>(gap),SceKernelPageSize),"unmap former gap");
+    Check(test,ValidateUploadMappings(base,size,snapshot),"restored coverage not accepted");
+    Common::SparseCopyStats fast_stats;
+    std::vector<uint8_t> shared_bytes(SceKernelPageSize);
+    Check(test, CopySparseMemory(base, shared_bytes.data(), shared_bytes.size(), &fast_stats) &&
+          fast_stats.backing_bytes == SceKernelPageSize && fast_stats.private_bytes == 0 &&
+          fast_stats.unmapped_zero_bytes == 0 && fast_stats.mapped_view_bytes == 0 &&
+          std::all_of(shared_bytes.begin(),shared_bytes.end(),[](uint8_t value){return value==0x3c;}),
+          "fully backed copy accounting mismatch");
 	Check(test, bytes.front() == 0x55 && bytes.back() == 0x55,
 	      "sparse copy overwrote destination canaries");
 	for (uint64_t i = 0; i < copied; ++i) {
@@ -3890,6 +3916,8 @@ void TestLargeHintedReserveHostsSmallDirectMap() {
 
 void TestAutomaticMemoryReuseAndAliases() {
 	using namespace Libs::LibKernel::Memory;
+	const auto* coverage_error=TestPhysicalMappingCoverage();
+	Check("PhysicalMappingCoverage",!*coverage_error,coverage_error);
 	const char*        test     = "AutomaticMemoryReuseAndAliases";
 	constexpr uint64_t block    = 0x200000;
 	constexpr uint64_t page     = SceKernelPageSize;

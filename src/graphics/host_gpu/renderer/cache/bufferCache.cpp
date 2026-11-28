@@ -5,11 +5,17 @@
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/smallVector.h"
+#include "common/streamingMemoryPressure.h"
 #include "common/upstreamPaths.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/sparseUploadPlan.h"
+#include "graphics/host_gpu/renderer/cache/stagingBudget.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/computeDispatchFastPath.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -39,6 +45,12 @@ uint64_t StagingBufferSize() {
 	return (mb >= 16 && mb <= 4096 ? mb : 256) * MiB;
 }
 
+StagingBudget::Split UploadBudget() {
+	static const auto budget = StagingBudget::Divide(StagingBufferSize(), StagingBudget::Enabled(),
+	                                                 StagingOverflow::Enabled());
+	return budget;
+}
+
 std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandScheduler& scheduler,
                                           StreamBuffer& staging, uint64_t size, uint64_t alignment,
                                           vk::BufferUsageFlags usage, const auto& write) {
@@ -52,6 +64,7 @@ std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandSched
 	// Large transfers use the same one-time host allocation as ordinary buffer uploads.
 	auto temporary =
 	    std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::Upload, 0, usage, size);
+	temporary->MarkTemporaryDiagnostic();
 	write(temporary->Mapped().data(), 0);
 	temporary->Flush(0, size);
 	auto* buffer = temporary.get();
@@ -185,7 +198,12 @@ void BufferCache::DeleteBuffer(BufferId id) {
 	std::erase(m_sparse_buffers, id);
 	Unregister(id);
 	if (m_scheduler.Active()) {
-		m_scheduler.DeferOperation([this, id] { m_slot_buffers.erase(id); });
+		const auto bytes = m_slot_buffers[id].Size();
+		Common::SubsystemMemory::Add(Common::SubsystemMemory::DeferredBuffers, bytes);
+		m_scheduler.DeferOperation([this, id, bytes] {
+			m_slot_buffers.erase(id);
+			Common::SubsystemMemory::Sub(Common::SubsystemMemory::DeferredBuffers, bytes);
+		});
 	} else {
 		m_slot_buffers.erase(id);
 	}
@@ -286,7 +304,8 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
                              BDA_PAGETABLE_SIZE, graphics.sparse_page_table,
                              graphics.zero_page_table),
       m_memory_tracker(page_manager),
-      m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, StagingBufferSize()),
+      m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, UploadBudget().geometry),
+      m_staging_overflow_ring(UploadBudget().texture),
       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
@@ -298,6 +317,12 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_track_host(graphics, scheduler, MemoryUsage::Download, 0,
                    vk::BufferUsageFlagBits::eTransferDst, TRACK_WORDS * sizeof(uint32_t)),
       m_texture_cache(texture_cache) {
+	if (GpuActivity::enabled) {
+		GpuActivity::geometry_staging_capacity.store(UploadBudget().geometry,
+		                                             std::memory_order_relaxed);
+		GpuActivity::texture_staging_budget.store(UploadBudget().texture,
+		                                          std::memory_order_relaxed);
+	}
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
@@ -307,8 +332,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		if (!buffer->IsSparse()) {
 			buffer->Fill(0, buffer->Size(), 0); // a sparse one's unbound pages read 0
 		} else if (buffer->HasZeroPage()) {
-			buffer->Fill(0, std::min(buffer->PageSize(), buffer->Size()),
-			             0); // its zero page, through page 0
+			buffer->InitializeZeroPage();
 		}
 	}
 	// Zeroed: an empty guest buffer is bound to it, and with robustBufferAccess2 its loads have no
@@ -337,6 +361,12 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 }
 
 BufferCache::~BufferCache() {
+	// RenderContext has already drained the scheduler before member teardown.
+	EXIT_IF(m_staging_overflow_ring.Open());
+	for (const auto& spill: m_texture_spill)
+		EXIT_IF(spill.ring.Open());
+	Common::SubsystemMemory::Set(Common::SubsystemMemory::StagingOverflowCapacity, 0, 0);
+	Common::SubsystemMemory::Set(Common::SubsystemMemory::StagingOverflowUsed, 0, 0);
 	m_scheduler.SetEndHook({});
 	if (!m_gpu_modified_ranges.Empty()) {
 		EXIT("BufferCache: destroyed with pending GPU-modified ranges\n");
@@ -351,24 +381,26 @@ BufferCache::~BufferCache() {
 	m_buffers.clear();
 }
 
-void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
+void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size,
+                                   Common::DirtyPageProvenance::Event event) {
 	g_caches_touched.fetch_add(1, std::memory_order_relaxed);
 	if (!GuestRange {vaddr, size}.Valid() && !KYTY_UPSTREAM_PATH("25fb20e53")) {
 		EXIT("BufferCache: invalid memory-invalidation range\n");
 	}
-	m_memory_tracker.InvalidateRegion(vaddr, size,
-	                                  [this, vaddr, size] { ReadMemory(vaddr, size, true); });
+	m_memory_tracker.InvalidateRegion(
+	    vaddr, size, [this, vaddr, size, event] { ReadMemory(vaddr, size, true, event); }, event);
 	QueueBdaSync(vaddr, size, true);
 }
 
-void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write,
+                             Common::DirtyPageProvenance::Event event) {
 	g_caches_touched.fetch_add(1, std::memory_order_relaxed);
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
-	m_scheduler.Context().GetGpu().SendReadBackSync([this, vaddr, size, is_write] {
+	m_scheduler.Context().GetGpu().SendReadBackSync([this, vaddr, size, is_write, event] {
 		// A read of what a tracked dispatch may have written: the bitmaps that have come back clear
 		// what it did not.
 		if (std::ranges::any_of(m_tracked_writes, [&](const TrackedWrite& write) {
@@ -453,7 +485,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		}
 		m_in_read_back = false;
 		if (is_write) {
-			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size, event);
 			QueueBdaSync(vaddr, size, true);
 		}
 	});
@@ -776,7 +808,7 @@ void BufferCache::BackCommitted(Buffer& buffer, uint64_t vaddr, uint64_t size) {
 }
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
-                                    bool is_texel_buffer) {
+                                    bool is_texel_buffer, bool allow_mapping_aware) {
 	if (m_has_pending_maps.load(std::memory_order_acquire) && !m_sparse_buffers.empty()) {
 		BackPendingMaps();
 	}
@@ -784,13 +816,125 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	vk::Buffer  source;
 	CollectUploads(buffer, vaddr, size, is_written, batch, &source);
 	if (!source) {
-		UploadInParts(batch); // copies that outgrew half the ring (none: nothing to do)
+		const bool optimized = allow_mapping_aware && !is_written && SparseUploadPlan::Enabled() &&
+		                       buffer.IsSparse() &&
+		                       (buffer.HasZeroPage() || m_graphics.sparse_buffers) &&
+		                       batch.total_size > m_staging_buffer.Size() / 2 &&
+		                       TryMappingAwareUpload(buffer, vaddr, size, batch);
+		if (!optimized) UploadInParts(batch); // old path, including all fallback cases
 	}
 	RecordUploads(source, batch);
 	if (is_texel_buffer && !is_written) {
 		return SynchronizeBufferFromImage(buffer, vaddr, size);
 	}
 	return false;
+}
+
+// Only a large, read-only, single-buffer upload reaches here, after the
+// original tracker walk and BackCommitted. Never acquire the state lock from
+// inside the tracker callback. Never hold it across Vulkan recording or waits.
+bool BufferCache::TryMappingAwareUpload(Buffer& buffer, uint64_t vaddr, uint64_t size,
+                                        const UploadBatch& original) {
+	if (!buffer.IsInBounds(vaddr, size) || original.uploads.size() != 1 ||
+	    original.uploads.front().buffer != &buffer ||
+	    original.uploads.front().end != original.copies.size())
+		return false;
+	// Upload ranges are rounded to tracker pages, not merely the descriptor.
+	uint64_t begin = UINT64_MAX, end = 0;
+	for (const auto& copy: original.copies) {
+		const auto address = buffer.CpuAddress() + copy.dstOffset;
+		if (!buffer.IsInBounds(address, copy.size) || ((address | copy.size) & 3u)) return false;
+		begin = std::min(begin, address);
+		end   = std::max(end, address + copy.size);
+	}
+	if (begin >= end) return false;
+	LibKernel::Memory::UploadMappingSnapshot snapshot;
+	if (!LibKernel::Memory::SnapshotUploadMappings(begin, end - begin, snapshot)) return false;
+	SparseUploadPlan::Plan plan;
+	// Copy destinations must have private sparse backing. BackCommitted has
+	// already backed mapped pages; if a concurrent map introduced a new page
+	// while the tracker walk ran, Back() initializes it before any copy.
+	for (const auto& copy: original.copies) {
+		const auto address = buffer.CpuAddress() + copy.dstOffset;
+		SparseUploadPlan::Partition(plan, address, address + copy.size, buffer.CpuAddress(),
+		                            buffer.PageSize(), snapshot.ranges,
+		                            [&](uint64_t offset) { return buffer.IsBacked(offset); });
+	}
+	if (plan.copied + plan.filled + plan.skipped != original.total_size ||
+	    plan.filled + plan.skipped == 0)
+		return false;
+	auto* trace         = GpuActivity::dispatch_costs;
+	auto  note_fallback = [&] {
+		for (const auto& copy: original.copies)
+			BackCommitted(buffer, buffer.CpuAddress() + copy.dstOffset, copy.size);
+		if (GpuActivity::enabled)
+			GpuActivity::mapping_upload_fallbacks.fetch_add(1, std::memory_order_relaxed);
+		if (trace && trace->in_slot6) ++trace->slot6_mapping_fallbacks;
+	};
+	auto validate = [&] {
+		return LibKernel::Memory::ValidateUploadMappings(begin, end - begin, snapshot);
+	};
+	if (!validate()) {
+		note_fallback();
+		return false;
+	}
+
+	UploadBatch compact;
+	for (const auto& run: plan.runs) {
+		if (run.kind != SparseUploadPlan::Kind::Copy) continue;
+		const auto offset = buffer.Offset(run.begin);
+		const auto bytes  = run.end - run.begin;
+		buffer.Back(offset, bytes);
+		compact.copies.emplace_back(compact.total_size, offset, bytes);
+		compact.total_size += bytes;
+	}
+	if (!compact.copies.empty()) compact.uploads.push_back({&buffer, compact.copies.size()});
+	// A skipped gap might have gained backing because it shares a sparse
+	// block with one of the above copies. Split again using actual residency.
+	// Back() has zeroed new pages; explicit fills are conservative and only
+	// cover the originally dirty, unmapped bytes, never clean/GPU-owned data.
+	uint64_t skipped = 0, filled = 0;
+	for (const auto& run: plan.runs) {
+		if (run.kind == SparseUploadPlan::Kind::Copy) continue;
+		for (auto cursor = run.begin; cursor < run.end;) {
+			const auto offset = buffer.Offset(cursor);
+			const auto bytes =
+			    std::min(run.end - cursor, buffer.PageSize() - offset % buffer.PageSize());
+			if (buffer.IsBacked(offset)) {
+				if (!compact.fills.empty() &&
+				    compact.fills.back().offset + compact.fills.back().bytes == offset)
+					compact.fills.back().bytes += bytes;
+				else
+					compact.fills.push_back({&buffer, offset, bytes});
+				filled += bytes;
+			} else
+				skipped += bytes;
+			cursor += bytes;
+		}
+	}
+	if (!validate()) {
+		note_fallback();
+		return false;
+	}
+	UploadInParts(compact);
+	RecordUploads({}, compact);
+	if (!validate()) {
+		// Coverage changed during the copy. Overwrite the same original
+		// dirty ranges with the legacy path, after refreshing sparse backing.
+		// A subsequent mapping notification still dirties any new pages.
+		note_fallback();
+		return false;
+	}
+	if (GpuActivity::enabled) {
+		GpuActivity::mapping_uploads.fetch_add(1, std::memory_order_relaxed);
+		GpuActivity::mapping_skipped_bytes.fetch_add(skipped, std::memory_order_relaxed);
+		GpuActivity::mapping_fill_bytes.fetch_add(filled, std::memory_order_relaxed);
+	}
+	if (trace && trace->in_slot6) {
+		trace->slot6_mapping_skipped += skipped;
+		trace->slot6_mapping_filled += filled;
+	}
+	return true;
 }
 
 void BufferCache::CollectUploads(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
@@ -805,6 +949,14 @@ void BufferCache::CollectUploads(Buffer& buffer, uint64_t vaddr, uint64_t size, 
 	if (known_clean) {
 		return;
 	}
+	auto& recent =
+	    buffer.clean_ranges[((vaddr >> 14) ^ (vaddr >> 32) ^ size) % buffer.clean_ranges.size()];
+	if (!is_written && vaddr >= recent.begin && vaddr < recent.end && size <= recent.end - vaddr &&
+	    RegionManager::CpuDirtied(recent.begin, recent.end - recent.begin) == recent.count) {
+		if (GpuActivity::enabled)
+			GpuActivity::geometry_clean_hits.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
 	const auto count = RegionManager::CpuDirtied(vaddr, size);
 	// Nor does a range none of whose regions has a CPU-dirty page: the walk would take each
 	// region's lock to find nothing (Marvel's Wolverine's Trask outpost: 7,600 such walks a frame
@@ -814,23 +966,44 @@ void BufferCache::CollectUploads(Buffer& buffer, uint64_t vaddr, uint64_t size, 
 		buffer.clean_begin = vaddr;
 		buffer.clean_end   = vaddr + size;
 		buffer.clean_count = count;
+		recent             = {vaddr, vaddr + size, count};
 		return;
 	}
 	const auto first_copy = batch.copies.size();
+	auto*      trace      = GpuActivity::dispatch_costs;
+	const bool provenance = trace && trace->in_slot6 && Common::DirtyPageProvenance::Enabled();
 	// Known-zero runs are filled on the GPU: reading guest memory nothing wrote would make Windows
 	// back every page with a fresh zeroed page of RAM (Marvel's Wolverine: ~2.7 GB in its first 12
 	// s).
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes, bool zero) noexcept {
+		    if (auto* trace = GpuActivity::dispatch_costs; trace && trace->in_slot6) {
+			    trace->slot6_dirty += bytes;
+			    if (zero) trace->slot6_zero += bytes;
+		    }
 		    if (zero) {
-			    batch.fills.push_back({&buffer, buffer.Offset(address), bytes});
+			    const auto offset = buffer.Offset(address);
+			    if (!batch.fills.empty() && batch.fills.back().buffer == &buffer &&
+			        batch.fills.back().offset + batch.fills.back().bytes == offset)
+				    batch.fills.back().bytes += bytes;
+			    else
+				    batch.fills.push_back({&buffer, offset, bytes});
 			    return;
 		    }
 		    if (batch.uploads.empty() || batch.uploads.back().buffer != &buffer) {
 			    batch.uploads.push_back({&buffer, 0});
 		    }
-		    batch.copies.emplace_back(batch.total_size, buffer.Offset(address), bytes);
+		    const auto offset = buffer.Offset(address);
+		    // Merge only copies added by this walk. Earlier copies may have
+		    // been backed already; BackCommitted must see every new byte.
+		    if (batch.copies.size() > first_copy &&
+		        batch.copies.back().dstOffset + batch.copies.back().size == offset &&
+		        batch.copies.back().srcOffset + batch.copies.back().size == batch.total_size &&
+		        batch.uploads.back().end == batch.copies.size()) {
+			    batch.copies.back().size += bytes;
+		    } else
+			    batch.copies.emplace_back(batch.total_size, offset, bytes);
 		    batch.uploads.back().end = batch.copies.size();
 		    batch.total_size += bytes;
 	    },
@@ -849,7 +1022,8 @@ void BufferCache::CollectUploads(Buffer& buffer, uint64_t vaddr, uint64_t size, 
 			    batch.uploads.clear();
 			    batch.copies.clear();
 		    }
-	    });
+	    },
+	    provenance ? &trace->slot6_provenance : nullptr);
 	// Never data onto the zero page: back the copies' pages first (their fills are recorded before
 	// the copy below). Not inside the walk: that may hold the tracker's lock, and a guest map takes
 	// the two the other way round.
@@ -862,10 +1036,13 @@ void BufferCache::CollectUploads(Buffer& buffer, uint64_t vaddr, uint64_t size, 
 	buffer.clean_begin = vaddr;
 	buffer.clean_end   = is_written ? vaddr : vaddr + size;
 	buffer.clean_count = count;
+	if (!is_written) recent = {vaddr, vaddr + size, count};
 }
 
 vk::Buffer BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
                                      std::span<vk::BufferCopy> copies, uint64_t total_size) {
+	GpuActivity::Scope                 diagnostic(GpuActivity::BufferUpload);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::BufferUploadHostNs);
 	if (copies.empty()) {
 		return nullptr;
 	}
@@ -878,10 +1055,16 @@ vk::Buffer BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		    for (const auto& upload: uploads) {
 			    for (auto& copy: copies.subspan(first, upload.end - first)) {
 				    const auto address = upload.buffer->CpuAddress() + copy.dstOffset;
+				    auto*      trace   = GpuActivity::dispatch_costs;
+				    auto* stats = trace && trace->in_slot6 && Common::DirtyPageProvenance::Enabled()
+				                      ? &trace->slot6_mapping
+				                      : nullptr;
 				    if (!LibKernel::Memory::CopySparseMemory(address, mapped + copy.srcOffset,
-				                                             copy.size)) {
+				                                             copy.size, stats)) {
 					    EXIT("BufferCache: failed to read sparse guest buffer memory\n");
 				    }
+				    if (auto* trace = GpuActivity::dispatch_costs; trace && trace->in_slot6)
+					    trace->slot6_copied += copy.size;
 				    copy.srcOffset += base_offset;
 			    }
 			    first = upload.end;
@@ -891,6 +1074,8 @@ vk::Buffer BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 }
 
 void BufferCache::UploadInParts(Buffer& buffer, std::span<const vk::BufferCopy> copies) {
+	GpuActivity::Scope                 diagnostic(GpuActivity::BufferUpload);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::BufferUploadHostNs);
 	// Half the ring per part: one part fills while the one before it is copied.
 	const auto                  limit = m_staging_buffer.Size() / 2;
 	std::vector<vk::BufferCopy> part;
@@ -902,10 +1087,16 @@ void BufferCache::UploadInParts(Buffer& buffer, std::span<const vk::BufferCopy> 
 		const auto [mapped, offset] = m_staging_buffer.Map(part_size, 4);
 		EXIT_IF(mapped == nullptr);
 		for (auto& copy: part) {
+			auto* trace = GpuActivity::dispatch_costs;
+			auto* stats = trace && trace->in_slot6 && Common::DirtyPageProvenance::Enabled()
+			                  ? &trace->slot6_mapping
+			                  : nullptr;
 			if (!LibKernel::Memory::CopySparseMemory(buffer.CpuAddress() + copy.dstOffset,
-			                                         mapped + copy.srcOffset, copy.size)) {
+			                                         mapped + copy.srcOffset, copy.size, stats)) {
 				EXIT("BufferCache: failed to read sparse guest buffer memory\n");
 			}
+			if (auto* trace = GpuActivity::dispatch_costs; trace && trace->in_slot6)
+				trace->slot6_copied += copy.size;
 			copy.srcOffset += offset;
 		}
 		m_staging_buffer.Commit();
@@ -1038,11 +1229,13 @@ BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size, bool is_written, bool i
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
+	if (auto* trace = GpuActivity::dispatch_costs; trace && trace->in_slot6 && buffer.IsSparse())
+		++trace->slot6_sparse_calls;
 	// A written binding whose stores reach only part of it: all of it is synchronized, only that
 	// part becomes GPU-written.
 	const auto written =
 	    is_written ? std::min(written_size, size - std::min(written_offset, size)) : 0u;
-	(void)SynchronizeBuffer(buffer, vaddr, size, written == size, is_texel_buffer);
+	(void)SynchronizeBuffer(buffer, vaddr, size, written == size, is_texel_buffer, !is_written);
 	if (written != 0u && !written_ranges.empty()) {
 		// A scatter's stores (ResourceSnapshot::buffer_write_ranges): only the pages they reach
 		// become GPU-written, in runs of whole pages; the binding's other bytes were synchronized
@@ -1120,16 +1313,24 @@ uint64_t BufferCache::TrackWrites(const Buffer& buffer, uint64_t base, uint64_t 
 }
 
 void BufferCache::CloseTrackedWrites() {
-	std::vector<vk::BufferCopy> copies;
+	if (m_tracked_writes.empty() || m_tracked_writes.back().tick != 0) return;
+	Common::SmallVector<vk::BufferCopy, 8> inline_copies;
+	std::vector<vk::BufferCopy>            fallback_copies;
+	const bool                             fast = ComputeDispatchFastPath::Enabled();
 	for (auto it = m_tracked_writes.rbegin(); it != m_tracked_writes.rend() && it->tick == 0;
 	     ++it) {
 		it->tick = m_scheduler.CurrentTick();
-		copies.emplace_back(it->offset * sizeof(uint32_t), it->offset * sizeof(uint32_t),
-		                    it->words * sizeof(uint32_t));
+		const vk::BufferCopy copy {it->offset * sizeof(uint32_t), it->offset * sizeof(uint32_t),
+		                           it->words * sizeof(uint32_t)};
+		if (fast)
+			inline_copies.push_back(copy);
+		else
+			fallback_copies.push_back(copy);
 	}
-	if (copies.empty()) {
-		return;
-	}
+	const std::span<const vk::BufferCopy> copies =
+	    fast ? std::span<const vk::BufferCopy>(inline_copies.begin(), inline_copies.size())
+	         : std::span<const vk::BufferCopy>(fallback_copies);
+	if (copies.empty()) return;
 	// The dispatch's ShaderAccessBarrier orders its writes before the copy.
 	const auto native = m_scheduler.Current().Recorder();
 	native.copyBuffer(m_track_device.Handle(), m_track_host.Handle(),
@@ -1199,7 +1400,42 @@ void BufferCache::ResolveTrackedWrites() {
 	}
 }
 
-std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
+std::pair<Buffer*, uint64_t> BufferCache::ReserveTextureSpill(uint64_t size, uint64_t alignment) {
+	static const bool enabled = [] {
+		const auto* v = std::getenv("KYTY_TEXTURE_SPILL");
+		return !v || v[0] != '0';
+	}();
+	if (!enabled || !size || size > SpillSize || !alignment || SpillSize % alignment) return {};
+	auto&      semaphore = m_scheduler.GetMasterSemaphore();
+	const auto completed = semaphore.KnownGpuTick();
+	for (auto& spill: m_texture_spill) {
+		if (spill.refused || spill.ring.Open()) continue;
+		// Reuse already-created pages before allocating more.
+		if (!spill.buffer) continue;
+		if (auto offset = spill.ring.Reserve(size, alignment, completed))
+			return {spill.buffer.get(), *offset};
+	}
+	if (Common::StreamingMemoryPressure()) return {};
+	for (auto& spill: m_texture_spill) {
+		if (spill.refused || spill.buffer) continue;
+		constexpr auto flags =
+		    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eStorageBuffer;
+		auto buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Upload, 0,
+		                                       flags, SpillSize, false, false, true);
+		if (!buffer->Handle() || buffer->Mapped().empty()) {
+			spill.refused = true;
+			return {};
+		}
+		spill.buffer = std::move(buffer);
+		if (auto offset = spill.ring.Reserve(size, alignment, completed))
+			return {spill.buffer.get(), *offset};
+		return {};
+	}
+	return {};
+}
+
+std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size,
+                                                               bool allow_overflow) {
 	if (!GuestRange {vaddr, size}.Valid() && !KYTY_UPSTREAM_PATH("6d3891362")) {
 		EXIT("BufferCache: invalid image source\n");
 	}
@@ -1225,24 +1461,212 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 			zeros.emplace_back(begin, end);
 		}
 	});
-	return UploadMemory(
-	    m_graphics, m_scheduler, m_staging_buffer, size, 16,
-	    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eStorageBuffer,
-	    [&](uint8_t* mapped, uint64_t) {
-		    const auto read = [&](uint64_t begin, uint64_t end) {
-			    if (begin < end && !Libs::LibKernel::Memory::TryReadSparseBacking(
-			                           begin, mapped + (begin - vaddr), end - begin)) {
-				    EXIT("BufferCache: failed to read mapped guest image backing\n");
-			    }
-		    };
-		    auto cursor = vaddr;
-		    for (const auto& [begin, end]: zeros) {
-			    read(cursor, begin);
-			    std::memset(mapped + (begin - vaddr), 0, end - begin);
-			    cursor = end;
-		    }
-		    read(cursor, vaddr + size);
-	    });
+	const auto write = [&](uint8_t* mapped, uint64_t) {
+		const auto read = [&](uint64_t begin, uint64_t end) {
+			if (begin < end && !Libs::LibKernel::Memory::TryReadSparseBacking(
+			                       begin, mapped + (begin - vaddr), end - begin)) {
+				EXIT("BufferCache: failed to read mapped guest image backing\n");
+			}
+		};
+		auto cursor = vaddr;
+		for (const auto& [begin, end]: zeros) {
+			read(cursor, begin);
+			std::memset(mapped + (begin - vaddr), 0, end - begin);
+			cursor = end;
+		}
+		read(cursor, vaddr + size);
+	};
+	constexpr auto flags =
+	    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eStorageBuffer;
+	// GPU-owned image aliases keep their original buffer synchronization.
+	// Only InitializeImage reserves from this pinned, CPU-owned texture ring.
+	const bool     split    = StagingBudget::Enabled();
+	const uint64_t capacity = m_staging_overflow_ring.Capacity();
+	const bool     eligible =
+	    allow_overflow && capacity && size <= capacity &&
+	    (split || (StagingOverflow::Enabled() && size <= m_staging_buffer.Size()));
+	auto* trace = GpuActivity::dispatch_costs;
+	if (eligible) {
+		if (!split) {
+			if (const auto [mapped, offset] = m_staging_buffer.Map(size, 16, false); mapped) {
+				write(mapped, offset);
+				m_staging_buffer.Commit();
+				return {&m_staging_buffer, offset};
+			}
+		}
+		auto& attempts =
+		    split ? GpuActivity::texture_staging_attempts : GpuActivity::overflow_attempts;
+		if (GpuActivity::enabled) attempts.fetch_add(1, std::memory_order_relaxed);
+		if (trace) {
+			if (split)
+				++trace->texture_staging_attempts;
+			else
+				++trace->overflow_attempts;
+		}
+		if (!m_staging_overflow && !m_staging_overflow_unavailable) {
+			auto buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Upload, 0,
+			                                       flags, capacity, false, false, true);
+			if (buffer->Handle() && !buffer->Mapped().empty()) {
+				m_staging_overflow = std::move(buffer);
+				Common::SubsystemMemory::Set(Common::SubsystemMemory::StagingOverflowCapacity,
+				                             capacity, 1);
+			} else {
+				m_staging_overflow_unavailable = true;
+				if (GpuActivity::enabled)
+					GpuActivity::overflow_alloc_failures.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		if (m_staging_overflow) {
+			const auto&    limits    = m_graphics.physical_device_properties.limits;
+			const uint64_t alignment = std::max<uint64_t>(
+			    {16, limits.nonCoherentAtomSize, limits.minStorageBufferOffsetAlignment,
+			     limits.optimalBufferCopyOffsetAlignment});
+			if (alignment && alignment <= capacity && capacity % alignment == 0) {
+				const auto reserved  = (size + alignment - 1) / alignment * alignment;
+				auto&      semaphore = m_scheduler.GetMasterSemaphore();
+				auto       reserve   = [&] {
+					return m_staging_overflow_ring.Reserve(reserved, alignment,
+					                                       semaphore.KnownGpuTick());
+				};
+				auto offset = reserve();
+				if (!offset && !m_staging_overflow_ring.Open()) {
+					semaphore.Refresh();
+					offset = reserve();
+				}
+				// On a streaming burst try independent pinned chunks before
+				// forcing a timeline wait. The authoritative upload still reads
+				// the exact same guest bytes, with the same zero rules.
+				if (!offset && reserved <= SpillSize) {
+					if (auto [spill, at] = ReserveTextureSpill(reserved, alignment); spill) {
+						write(spill->Mapped().data() + at, at);
+						spill->Flush(at, reserved);
+						if (GpuActivity::enabled) {
+							GpuActivity::texture_spill_hits.fetch_add(1, std::memory_order_relaxed);
+							GpuActivity::texture_spill_bytes.fetch_add(size,
+							                                           std::memory_order_relaxed);
+						}
+						return {spill, at};
+					}
+				}
+				// When all nonblocking reservations failed, try the earliest
+				// already-submitted consuming tick in any compatible pool.
+				// Never wait on a future/current command to make speculation
+				// fit. Demand falls back to the original staging path.
+				if (!offset && !split) {
+					static const bool earliest = [] {
+						const auto* v = std::getenv("KYTY_TEXTURE_EARLIEST_RETIRE");
+						return !v || v[0] != '0';
+					}();
+					if (earliest) {
+						const auto             completed   = semaphore.KnownGpuTick();
+						auto                   best_tick   = m_scheduler.CurrentTick();
+						StagingOverflow::Ring* best_ring   = nullptr;
+						Buffer*                best_buffer = nullptr;
+						const auto consider = [&](StagingOverflow::Ring& ring, Buffer* buffer) {
+							if (!buffer) return;
+							const auto tick = ring.EarliestFit(reserved, alignment, completed);
+							if (tick && *tick < best_tick) {
+								best_tick   = *tick;
+								best_ring   = &ring;
+								best_buffer = buffer;
+							}
+						};
+						consider(m_staging_overflow_ring, m_staging_overflow.get());
+						for (auto& spill: m_texture_spill)
+							consider(spill.ring, spill.buffer.get());
+						if (best_ring) {
+							if (best_tick > completed) {
+								GpuActivity::Scope         diagnostic(GpuActivity::TextureRingWait);
+								GpuActivity::DispatchTimer timer(
+								    &GpuActivity::DispatchCosts::texture_ring_ns);
+								m_scheduler.Wait(best_tick);
+							}
+							if (auto at = best_ring->Reserve(reserved, alignment, best_tick)) {
+								write(best_buffer->Mapped().data() + *at, *at);
+								best_buffer->Flush(*at, reserved);
+								if (GpuActivity::enabled)
+									GpuActivity::texture_early_retire_hits.fetch_add(
+									    1, std::memory_order_relaxed);
+								return {best_buffer, *at};
+							}
+						}
+					}
+				}
+				// Unlike the old overflow pool, a full dedicated ring waits
+				// only on its own oldest consuming tick. No allocation growth,
+				// and no reuse before GPU completion. The scheduler handles
+				// submission when that tick is the current command buffer.
+				if (split && !offset && !m_staging_overflow_ring.Open()) {
+					GpuActivity::Scope         diagnostic(GpuActivity::TextureRingWait);
+					GpuActivity::DispatchTimer timer(&GpuActivity::DispatchCosts::texture_ring_ns);
+					while (!offset) {
+						const auto oldest = m_staging_overflow_ring.OldestTick();
+						if (!oldest) break;
+						if (GpuActivity::enabled)
+							GpuActivity::texture_staging_waits.fetch_add(1,
+							                                             std::memory_order_relaxed);
+						if (trace) ++trace->texture_staging_waits;
+						m_scheduler.Wait(*oldest);
+						// Wait guarantees the tick completed. Reclaim explicitly
+						// in case the cached observation has not been refreshed.
+						m_staging_overflow_ring.Reclaim(*oldest);
+						offset = reserve();
+					}
+				}
+				if (offset) {
+					write(m_staging_overflow->Mapped().data() + *offset, *offset);
+					m_staging_overflow->Flush(*offset, reserved);
+					Common::SubsystemMemory::Set(Common::SubsystemMemory::StagingOverflowUsed,
+					                             m_staging_overflow_ring.Used(),
+					                             m_staging_overflow_ring.Groups());
+					if (GpuActivity::enabled) {
+						(split ? GpuActivity::texture_staging_hits : GpuActivity::overflow_hits)
+						    .fetch_add(1, std::memory_order_relaxed);
+						(split ? GpuActivity::texture_staging_bytes : GpuActivity::overflow_bytes)
+						    .fetch_add(size, std::memory_order_relaxed);
+					}
+					if (trace) {
+						if (split) {
+							++trace->texture_staging_hits;
+							trace->texture_staging_bytes += size;
+						} else {
+							++trace->overflow_hits;
+							trace->overflow_bytes += size;
+						}
+					}
+					// FinishImageUpload commits the actual last consuming tick,
+					// not the tick before detiling/parameter preparation.
+					return {m_staging_overflow.get(), *offset};
+				}
+			}
+		}
+		if (!split) {
+			if (GpuActivity::enabled)
+				GpuActivity::overflow_fallbacks.fetch_add(1, std::memory_order_relaxed);
+			if (trace) ++trace->overflow_fallbacks;
+		}
+	}
+	if (split && allow_overflow) {
+		if (GpuActivity::enabled)
+			GpuActivity::texture_staging_fallbacks.fetch_add(1, std::memory_order_relaxed);
+		if (trace) ++trace->texture_staging_fallbacks;
+	}
+	return UploadMemory(m_graphics, m_scheduler, m_staging_buffer, size, 16, flags, write);
+}
+
+void BufferCache::FinishImageUpload(const Buffer& source) {
+	for (auto& spill: m_texture_spill) {
+		if (&source == spill.buffer.get()) {
+			if (!spill.ring.Commit(m_scheduler.CurrentTick()))
+				EXIT("invalid texture spill retirement");
+			return;
+		}
+	}
+	if (&source != m_staging_overflow.get()) return;
+	if (!m_staging_overflow_ring.Commit(m_scheduler.CurrentTick()))
+		EXIT("invalid texture staging retirement");
+	Common::SubsystemMemory::Set(Common::SubsystemMemory::StagingOverflowUsed,
+	                             m_staging_overflow_ring.Used(), m_staging_overflow_ring.Groups());
 }
 
 bool BufferCache::ReleaseKept(uint64_t vaddr) {
@@ -1410,6 +1834,28 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::RunGarbageCollector() {
+	if (m_staging_overflow) {
+		m_staging_overflow_ring.Reclaim(m_scheduler.GetMasterSemaphore().KnownGpuTick());
+		Common::SubsystemMemory::Set(Common::SubsystemMemory::StagingOverflowUsed,
+		                             m_staging_overflow_ring.Used(),
+		                             m_staging_overflow_ring.Groups());
+	}
+	namespace M = Common::SubsystemMemory;
+	if (M::Enabled()) {
+		static thread_local uint64_t last = 0;
+		const auto                   now  = Common::MemoryDiagnostics::SteadyMs();
+		if (now - last >= 1000) {
+			last = now;
+			M::Set(M::BufferSlots, m_slot_buffers.HostStorageBytes(),
+			       m_slot_buffers.AllocatedCount());
+			M::Set(M::BufferPageTable, m_page_table.HostStorageBytes(),
+			       m_page_table.AllocatedBucketCount());
+			uint64_t constants = M::HashPayload(m_program_constants);
+			// Count map metadata only: the shared shader constant payload is
+			// counted in shader diagnostics; its GPU buffer is in BufferLogical.
+			M::Set(M::BufferConstants, constants, m_program_constants.size());
+		}
+	}
 	ResolveTrackedWrites();
 	// A new frame (see ReadMemory).
 	m_previous_read_backs = std::exchange(m_read_backs, {});
@@ -1489,6 +1935,7 @@ void BufferCache::ProcessFaultBuffer() {
 const Buffer&
 BufferCache::GetProgramConstants(const std::shared_ptr<const std::vector<uint32_t>>& words) {
 	EXIT_IF(words == nullptr || words->empty());
+	if (words.get() == m_last_constant_words) return *m_last_constant_buffer;
 	auto& [owner, buffer] = m_program_constants[words.get()];
 	if (buffer == nullptr) {
 		// Mapped, as the GDS buffer: the words are written before any command that reads them is
@@ -1501,6 +1948,8 @@ BufferCache::GetProgramConstants(const std::shared_ptr<const std::vector<uint32_
 		buffer->Flush(0, size);
 		SetVulkanObjectNameF(m_graphics.device, buffer->Handle(), "Kyty.ProgramConstants");
 	}
+	m_last_constant_words  = words.get();
+	m_last_constant_buffer = buffer.get();
 	return *buffer;
 }
 
@@ -1588,6 +2037,8 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	if (m_has_pending_maps.load(std::memory_order_acquire) && !m_sparse_buffers.empty()) {
 		BackPendingMaps();
 	}
+	// Pending sparse mappings are drained above even when no upload is queued.
+	if (ComputeDispatchFastPath::Enabled() && queued.Empty()) return;
 	UploadBatch batch;
 	queued.ForEach([&](uint64_t begin, uint64_t end) {
 		mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {

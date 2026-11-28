@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -11,13 +12,21 @@ namespace Libs::Graphics {
 // Graphics and compute ahead (pipelineCache.cpp): the parts that need no GPU, apart for their
 // tests.
 
-// The ahead workers on a machine with this many hardware threads: all but four, which stay for the
-// game's own threads, the GPU thread and the scanner, and at most 16; never fewer than the half (at
-// most 8) the pool had before.
+// Gameplay compilation is opportunistic, not a batch build. Reserve CPU
+// capacity for the guest, driver and renderer. Explicit overrides remain available.
 constexpr uint32_t AheadWorkerCount(uint32_t hardware_threads) {
-	const uint32_t half = std::min(hardware_threads / 2u, 8u);
-	const uint32_t most = hardware_threads > 4u ? std::min(hardware_threads - 4u, 16u) : 0u;
-	return std::max({half, most, 1u});
+	return std::clamp(hardware_threads / 8u, 1u, 4u);
+}
+constexpr uint32_t StartupWorkerCount(uint32_t hardware_threads) {
+	return std::clamp(hardware_threads / 16u, 1u, 2u);
+}
+inline uint32_t GameplayWorkerOverride(const char* name, uint32_t fallback) {
+	const auto* value = std::getenv(name);
+	if (!value || !*value) return fallback;
+	char*      end   = nullptr;
+	const auto count = std::strtoul(value, &end, 10);
+	return end != value && !*end && count >= 1 && count <= 64 ? static_cast<uint32_t>(count)
+	                                                          : fallback;
 }
 
 // One translation of a shader program among the scanner and the workers. The first item to need it

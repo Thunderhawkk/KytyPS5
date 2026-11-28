@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/subsystemMemory.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstdint>
@@ -44,10 +45,17 @@ public:
 	// shared page of zeros (sparse aliased) instead of unbound.
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
-	       bool sparse_residency = false, bool zero_page = false);
+	       bool sparse_residency = false, bool zero_page = false,
+	       bool optional_bounded_upload = false);
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
 
+	void MarkTemporaryDiagnostic() {
+		m_temporary_diagnostic.Start(m_usage == MemoryUsage::Download
+		                                 ? Common::SubsystemMemory::TemporaryDownloads
+		                                 : Common::SubsystemMemory::TemporaryUploads,
+		                             m_size);
+	}
 	[[nodiscard]] vk::Buffer         Handle() const noexcept { return m_buffer; }
 	[[nodiscard]] uint64_t           Size() const noexcept { return m_size; }
 	[[nodiscard]] std::span<uint8_t> Mapped() const noexcept { return m_mapped; }
@@ -74,7 +82,9 @@ public:
 	void              Fill(uint64_t offset, uint64_t size, uint32_t value);
 	// A sparse buffer: binds (out before the next submit) and zeroes the pages of [offset, offset +
 	// size) not bound yet. Nothing for an ordinary one.
-	void                   Back(uint64_t offset, uint64_t size);
+	void Back(uint64_t offset, uint64_t size);
+	// Record shared-zero initialization before any of its aliases can be rebound.
+	void                   InitializeZeroPage();
 	[[nodiscard]] bool     IsSparse() const noexcept { return m_page_size != 0; }
 	[[nodiscard]] uint64_t PageSize() const noexcept { return m_page_size; }
 	[[nodiscard]] bool     HasZeroPage() const noexcept { return m_zero_page != nullptr; }
@@ -85,9 +95,13 @@ public:
 
 	// BufferCache state lives directly on the resource.
 	// The guest range last found to have no CPU-dirty page, and RegionManager's count for it.
-	uint64_t clean_begin  = 0;
-	uint64_t clean_end    = 0;
-	uint64_t clean_count  = 0;
+	uint64_t clean_begin = 0;
+	uint64_t clean_end   = 0;
+	uint64_t clean_count = 0;
+	struct CleanRange {
+		uint64_t begin = 0, end = 0, count = 0;
+	};
+	std::array<CleanRange, 8> clean_ranges {};
 	uint64_t read_back    = UINT64_MAX; // the megabyte of guest addresses last read back from it
 	bool     is_deleted   = false;
 	int      stream_score = 0;
@@ -116,10 +130,13 @@ private:
 	std::span<uint8_t> m_mapped;
 	uint64_t           m_page_size = 0; // a sparse buffer's bind granularity
 	uint64_t m_sparse_size = 0; // a sparse buffer's Vulkan size: m_size up to a whole sparse block
-	vk::MemoryRequirements     m_page_requirements;
-	std::vector<VmaAllocation> m_pages; // a sparse buffer's bound pages (null: not bound)
-	uint64_t                   m_backed_pages = 0;
-	VmaAllocation              m_zero_page    = nullptr; // under every page not backed (zero_page)
+	vk::MemoryRequirements        m_page_requirements;
+	std::vector<VmaAllocation>    m_pages; // a sparse buffer's bound pages (null: not bound)
+	uint64_t                      m_backed_pages = 0;
+	Common::SubsystemMemory::Live m_logical_diagnostic, m_mapped_diagnostic, m_sparse_diagnostic,
+	    m_temporary_diagnostic;
+	VmaAllocation m_zero_page      = nullptr; // under every page not backed (zero_page)
+	uint64_t      m_zero_init_tick = 0;       // initialization must retire before a private bind
 };
 
 class StreamBuffer final: public Buffer {

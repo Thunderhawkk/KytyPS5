@@ -4,8 +4,11 @@
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/subsystemMemory.h"
 #include "common/upstreamPaths.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/sparseBindPacking.h"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +23,14 @@ namespace Libs::Graphics {
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
 
 namespace {
+
+bool OptimizeSparse() {
+	static const bool enabled = [] {
+		const auto* setting = std::getenv("KYTY_SPARSE_OPTIMIZE");
+		return setting == nullptr || std::strcmp(setting, "0") != 0;
+	}();
+	return enabled;
+}
 
 void ReportVulkanFatal(const char* what, vk::Result result, uint64_t tick, uint32_t debug_op,
                        uint64_t debug_submit, uint32_t arg0, uint32_t arg1, uint32_t arg2,
@@ -102,9 +113,25 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics,
                                    bool record_thread)
-    : m_master(graphics), m_sparse(graphics), m_context(context), m_graphics(graphics),
+    : m_master(graphics, true), m_sparse(graphics), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
+	if (GpuActivity::enabled) {
+		uint32_t count = 0;
+		graphics.physical_device.getQueueFamilyProperties(&count, nullptr);
+		std::vector<vk::QueueFamilyProperties> families(count);
+		graphics.physical_device.getQueueFamilyProperties(&count, families.data());
+		if (graphics.queue_family < count)
+			m_diagnostic_valid_bits = families[graphics.queue_family].timestampValidBits;
+		if (m_diagnostic_valid_bits) {
+			vk::QueryPoolCreateInfo info {};
+			info.queryType  = vk::QueryType::eTimestamp;
+			info.queryCount = DiagnosticSlots * 2;
+			if (graphics.device.createQueryPool(&info, nullptr, &m_diagnostic_pool) !=
+			    vk::Result::eSuccess)
+				m_diagnostic_pool = nullptr;
+		}
+	}
 	if (graphics.sparse_queue) {
 		m_sparse_thread = std::jthread([this](std::stop_token stop) { SparseThread(stop); });
 	}
@@ -120,6 +147,10 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 
 CommandScheduler::~CommandScheduler() {
 	Shutdown();
+	if (m_diagnostic_pool) {
+		CollectDiagnosticTimestamps();
+		m_graphics.device.destroyQueryPool(m_diagnostic_pool, nullptr);
+	}
 	m_sparse.Wait(m_sparse.CurrentTick() - 1);
 	FreeSparse();
 }
@@ -220,6 +251,14 @@ CommandScheduler::SparseBatch CommandScheduler::MakeSparse(std::vector<SparseBin
 	return batch;
 }
 
+void CommandScheduler::WaitSparseSent(uint64_t batch) {
+	for (auto sent = m_sparse_sent.load(std::memory_order_acquire); sent < batch;
+	     sent      = m_sparse_sent.load(std::memory_order_acquire)) {
+		GpuActivity::Scope diagnostic(GpuActivity::SparseWait);
+		m_sparse_sent.wait(sent, std::memory_order_acquire);
+	}
+}
+
 void CommandScheduler::DispatchSparse(SparseBatch&& batch) {
 	const auto signal = batch.signal;
 	if (m_graphics.sparse_queue) {
@@ -231,6 +270,7 @@ void CommandScheduler::DispatchSparse(SparseBatch&& batch) {
 	} else {
 		RunSparse(m_graphics.queue, batch);
 		m_sparse_sent.store(signal);
+		m_sparse_sent.notify_all();
 	}
 }
 
@@ -256,14 +296,45 @@ void CommandScheduler::RunSparse(vk::Queue queue, const SparseBatch& batch) {
 	std::vector<vk::SparseImageMemoryBindInfo>       levels;
 	std::vector<vk::SparseImageOpaqueMemoryBindInfo> tails;
 	std::vector<vk::SparseBufferMemoryBindInfo>      buffers;
-	for (const auto& bind: binds) {
-		if (bind.buffer) {
-			buffers.push_back({bind.buffer, 1, &bind.tail});
-		} else if (bind.is_tail) {
-			tails.push_back({bind.image, 1, &bind.tail});
-		} else {
-			levels.push_back({bind.image, 1, &bind.level});
+	std::vector<vk::SparseImageMemoryBind>           level_entries;
+	std::vector<vk::SparseMemoryBind>                tail_entries, buffer_entries;
+	if (OptimizeSparse()) {
+		size_t buffer_count = 0, tail_count = 0;
+		for (const auto& bind: binds) {
+			if (bind.buffer)
+				++buffer_count;
+			else if (bind.is_tail)
+				++tail_count;
 		}
+		buffer_entries.reserve(buffer_count);
+		tail_entries.reserve(tail_count);
+		level_entries.reserve(binds.size() - buffer_count - tail_count);
+		for (const auto& bind: binds) {
+			if (bind.buffer) {
+				SparseBindPacking::Append(buffers, buffer_entries, bind.buffer,
+				                          &vk::SparseBufferMemoryBindInfo::buffer, bind.tail);
+			} else if (bind.is_tail) {
+				SparseBindPacking::Append(tails, tail_entries, bind.image,
+				                          &vk::SparseImageOpaqueMemoryBindInfo::image, bind.tail);
+			} else {
+				SparseBindPacking::Append(levels, level_entries, bind.image,
+				                          &vk::SparseImageMemoryBindInfo::image, bind.level);
+			}
+		}
+	} else {
+		for (const auto& bind: binds) {
+			if (bind.buffer)
+				buffers.push_back({bind.buffer, 1, &bind.tail});
+			else if (bind.is_tail)
+				tails.push_back({bind.image, 1, &bind.tail});
+			else
+				levels.push_back({bind.image, 1, &bind.level});
+		}
+	}
+	if (GpuActivity::enabled) {
+		GpuActivity::sparse_entries.fetch_add(binds.size(), std::memory_order_relaxed);
+		GpuActivity::sparse_groups.fetch_add(buffers.size() + tails.size() + levels.size(),
+		                                     std::memory_order_relaxed);
 	}
 	// Batches may finish out of order: each waits for the one before, so that a level unbound and
 	// bound again ends up bound.
@@ -297,7 +368,9 @@ void CommandScheduler::RunSparse(vk::Queue queue, const SparseBatch& batch) {
 	info.pBufferBinds         = buffers.data();
 	info.signalSemaphoreCount = 1;
 	info.pSignalSemaphores    = &handle;
-	const auto result         = queue.bindSparse(1, &info, nullptr);
+	GpuActivity::Scope diagnostic(GpuActivity::BindSparse);
+	const auto         result = queue.bindSparse(1, &info, nullptr);
+	diagnostic.Finish();
 	if (result != vk::Result::eSuccess) {
 		ReportVulkanFatal("vkQueueBindSparse", result, signal, 0, 0, 0, 0, 0, 0, 0);
 	}
@@ -428,6 +501,7 @@ void CommandScheduler::Wait(uint64_t tick) {
 // recording thread with nothing in a stack to say so. Wait for the send first; a blocked recording
 // thread then shows here.
 void CommandScheduler::WaitSent(uint64_t tick) {
+	GpuActivity::Scope diagnostic(GpuActivity::WaitSent);
 	for (auto sent = m_sent_tick.load(std::memory_order_acquire); sent < tick;
 	     sent      = m_sent_tick.load(std::memory_order_acquire)) {
 		m_sent_tick.wait(sent, std::memory_order_acquire);
@@ -459,6 +533,20 @@ void CommandScheduler::PopPendingOperations() {
 		WaitPriorityOperations(operation.tick);
 		RunOperation(std::move(operation.callback));
 	}
+}
+
+void CommandScheduler::SampleMemoryDiagnostics() {
+	namespace M = Common::SubsystemMemory;
+	if (!M::Enabled()) return;
+	static thread_local uint64_t last = 0;
+	const auto                   now  = Common::MemoryDiagnostics::SteadyMs();
+	if (now - last < 1000) return;
+	last = now;
+	std::unique_lock lock(m_operation_mutex, std::try_to_lock);
+	if (!lock.owns_lock()) return;
+	const auto count =
+	    m_pending_operations.size() + m_priority_operations.size() + size_t(m_priority_active);
+	M::Set(M::DeferredCallbacks, count * sizeof(PendingOperation), count);
 }
 
 void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) {
@@ -576,6 +664,52 @@ CommandBuffer& CommandScheduler::Current() {
 	return m_command;
 }
 
+void CommandScheduler::CollectDiagnosticTimestamps() {
+	if (!m_diagnostic_pool) return;
+	const auto done = m_master.KnownGpuTick();
+	for (uint32_t i = 0; i < DiagnosticSlots; ++i) {
+		if (!m_diagnostic_ticks[i] || m_diagnostic_ticks[i] > done) continue;
+		std::array<uint64_t, 2> stamps {};
+		if (m_graphics.device.getQueryPoolResults(
+		        m_diagnostic_pool, i * 2, 2, sizeof(stamps), stamps.data(), sizeof(uint64_t),
+		        vk::QueryResultFlagBits::e64) != vk::Result::eSuccess)
+			continue;
+		const uint64_t mask = m_diagnostic_valid_bits >= 64
+		                          ? UINT64_MAX
+		                          : (uint64_t {1} << m_diagnostic_valid_bits) - 1;
+		const auto     ns   = static_cast<uint64_t>(
+		    ((stamps[1] - stamps[0]) & mask) *
+		    static_cast<double>(m_graphics.physical_device_properties.limits.timestampPeriod));
+		GpuActivity::gpu_ns.fetch_add(ns, std::memory_order_relaxed);
+		GpuActivity::gpu_count.fetch_add(1, std::memory_order_relaxed);
+		m_diagnostic_ticks[i] = 0;
+	}
+}
+
+void CommandScheduler::BeginDiagnosticTimestamp(uint64_t tick) {
+	if (!m_diagnostic_pool) return;
+	// Collect completed work only. Do not wait for a timing query or overwrite an in-flight slot.
+	if (tick % 8 == 0) {
+		m_master.Refresh();
+		CollectDiagnosticTimestamps();
+	}
+	const uint32_t slot = static_cast<uint32_t>(tick % DiagnosticSlots);
+	if (m_diagnostic_ticks[slot]) return;
+	m_diagnostic_slot        = slot;
+	m_diagnostic_ticks[slot] = tick;
+	auto cmd                 = Recorder();
+	cmd.resetQueryPool(m_diagnostic_pool, slot * 2, 2);
+	cmd.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, m_diagnostic_pool, slot * 2);
+}
+
+void CommandScheduler::EndDiagnosticTimestamp() {
+	if (m_diagnostic_slot == DiagnosticSlots) return;
+	m_command.EndRendering();
+	Recorder().writeTimestamp2(vk::PipelineStageFlagBits2::eBottomOfPipe, m_diagnostic_pool,
+	                           m_diagnostic_slot * 2 + 1);
+	m_diagnostic_slot = DiagnosticSlots;
+}
+
 CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
 	if (m_stream != nullptr && m_threaded_wanted != Threaded()) SwitchRecording();
@@ -597,6 +731,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 		m_command.m_buffer = m_command_pool.Commit(tick);
 		m_command.Begin();
 	}
+	BeginDiagnosticTimestamp(tick);
 	m_dynamic_state.Invalidate();
 	return m_command;
 }
@@ -611,6 +746,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		m_end_hook();
 	}
 	m_recorded_work = 0;
+	EndDiagnosticTimestamp();
 	m_command.End();
 	if (Threaded()) {
 		return SubmitThreaded(submit);
@@ -619,21 +755,29 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	auto&      graphics = m_graphics;
 	EXIT_IF(graphics.queue == nullptr);
 
+	// A dedicated sparse queue does not need the graphics queue mutex. Send and
+	// wait for its bind outside that lock, allowing the presenter to make progress.
+	// Keep the single-queue path (and the pre-submit NVIDIA sent gate) unchanged.
+	const bool separate = OptimizeSparse() && bool(graphics.sparse_queue);
+	if (separate) {
+		if (!m_sparse_binds.empty()) RequireSparse(SendSparse(m_sparse_binds, nullptr, 0));
+		if (m_sparse_required != 0) WaitSparseSent(m_sparse_required);
+	}
+
 	vk::Result result;
 	uint64_t   tick;
 	{
-		Common::LockGuard lock(graphics.queue_mutex);
-		if (!m_sparse_binds.empty()) {
+		GpuActivity::Scope lock_wait(GpuActivity::QueueLock);
+		Common::LockGuard  lock(graphics.queue_mutex);
+		lock_wait.Finish();
+		if (!separate && !m_sparse_binds.empty()) {
 			// Levels this command buffer uploads to have memory before it runs.
 			RequireSparse(SendSparse(m_sparse_binds, nullptr, 0));
 		}
 		if (m_sparse_required != 0) {
 			// The queue waits only for a batch already sent: NVIDIA's bind waits for this queue in
 			// turn (a submit waiting for an unsent bind deadlocked).
-			for (auto sent = m_sparse_sent.load(); sent < m_sparse_required;
-			     sent      = m_sparse_sent.load()) {
-				m_sparse_sent.wait(sent);
-			}
+			if (!separate) WaitSparseSent(m_sparse_required);
 			submit.AddWait(m_sparse.Handle(), std::exchange(m_sparse_required, 0));
 		}
 		tick = m_master.NextTick();
@@ -655,12 +799,16 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 		submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
 
-		result = graphics.queue.submit(1, &submit_info, nullptr);
+		{
+			GpuActivity::Scope diagnostic(GpuActivity::QueueSubmit);
+			result = graphics.queue.submit(1, &submit_info, nullptr);
+		}
 		if (result == vk::Result::eSuccess && !m_sparse_unbinds.empty()) {
 			// Levels draws up to here may sample keep their memory until those draws are done.
 			(void)SendSparse(m_sparse_unbinds, m_master.Handle(), tick);
 		}
 	}
+	if (result == vk::Result::eSuccess) m_master.MarkSubmitted();
 	m_sent_tick.store(tick, std::memory_order_release);
 	m_sent_tick.notify_all();
 	FreeSparse();
@@ -711,25 +859,40 @@ uint64_t CommandScheduler::SubmitThreaded(SubmitInfo& submit) {
 		CommandScheduler* self;
 		SubmitJob*        job;
 	};
+	if (GpuActivity::enabled) {
+		job->diagnostic_queued_ns = GpuActivity::NowNs();
+		GpuActivity::record_queued.fetch_add(1, std::memory_order_relaxed);
+	}
 	Cmd(*m_stream).PutBack(P {this, job.release()}, [](CmdBack& back, const P& p) {
 		std::unique_ptr<SubmitJob> owned(p.job);
-		auto&                      self     = *p.self;
-		auto&                      job      = *owned;
-		auto&                      graphics = self.m_graphics;
+		auto&                      self = *p.self;
+		auto&                      job  = *owned;
+		if (GpuActivity::enabled) {
+			GpuActivity::record_queued.fetch_sub(1, std::memory_order_relaxed);
+			GpuActivity::record_queue_ns.fetch_add(GpuActivity::NowNs() - job.diagnostic_queued_ns,
+			                                       std::memory_order_relaxed);
+			GpuActivity::record_queue_count.fetch_add(1, std::memory_order_relaxed);
+		}
+		auto&      graphics = self.m_graphics;
+		const bool separate = OptimizeSparse() && bool(graphics.sparse_queue);
+		// Previous recording packets (and their submits) have already run. Start
+		// sending this batch while the command buffer is finalized, before taking
+		// the shared graphics-queue lock. No draw can execute until its GPU wait.
+		if (separate && job.binds != nullptr) self.DispatchSparse(std::move(*job.binds));
 		EXIT_NOT_IMPLEMENTED(back.command.end() != vk::Result::eSuccess);
+		if (separate && job.sparse_required != 0) self.WaitSparseSent(job.sparse_required);
 		vk::Result result;
 		{
-			Common::LockGuard lock(graphics.queue_mutex);
-			if (job.binds != nullptr) {
+			GpuActivity::Scope lock_wait(GpuActivity::QueueLock);
+			Common::LockGuard  lock(graphics.queue_mutex);
+			lock_wait.Finish();
+			if (!separate && job.binds != nullptr) {
 				// Levels this command buffer uploads to have memory before it runs.
 				self.DispatchSparse(std::move(*job.binds));
 			}
-			if (job.sparse_required != 0) {
+			if (!separate && job.sparse_required != 0) {
 				// The queue waits only for a batch already sent (see Submit).
-				for (auto sent = self.m_sparse_sent.load(); sent < job.sparse_required;
-				     sent      = self.m_sparse_sent.load()) {
-					self.m_sparse_sent.wait(sent);
-				}
+				self.WaitSparseSent(job.sparse_required);
 			}
 			const auto&                     submit = job.submit;
 			vk::TimelineSemaphoreSubmitInfo timeline_info {};
@@ -746,12 +909,16 @@ uint64_t CommandScheduler::SubmitThreaded(SubmitInfo& submit) {
 			submit_info.pCommandBuffers      = &back.command;
 			submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 			submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
-			result                           = graphics.queue.submit(1, &submit_info, nullptr);
+			{
+				GpuActivity::Scope diagnostic(GpuActivity::QueueSubmit);
+				result = graphics.queue.submit(1, &submit_info, nullptr);
+			}
 			if (result == vk::Result::eSuccess && job.unbinds != nullptr) {
 				// Levels draws up to here may sample keep their memory until those draws are done.
 				self.DispatchSparse(std::move(*job.unbinds));
 			}
 		}
+		if (result == vk::Result::eSuccess) self.m_master.MarkSubmitted();
 		self.m_sent_tick.store(job.tick, std::memory_order_release);
 		self.m_sent_tick.notify_all();
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
@@ -774,6 +941,7 @@ uint64_t CommandScheduler::SubmitThreaded(SubmitInfo& submit) {
 		m_submit_marks.pop_front();
 	if (m_submit_marks.size() > 4) {
 		m_backlog_waits++;
+		GpuActivity::Scope diagnostic(GpuActivity::RecordingWait);
 		m_stream->WaitExecuted(m_submit_marks.front());
 		m_submit_marks.pop_front();
 	}
@@ -797,9 +965,8 @@ void CommandScheduler::SwitchRecording() {
 
 void CommandScheduler::EnableRecordingThread(bool verify, bool on) {
 	EXIT_IF(m_stream != nullptr || !m_command.IsInvalid());
-	m_back.device    = m_graphics.device;
-	m_back.scheduler = this;
-	m_stream         = std::make_unique<Common::PacketStream>(
+	m_back.device = m_graphics.device;
+	m_stream      = std::make_unique<Common::PacketStream>(
 	    &m_back, verify, 1024, [](void* /*context*/, Common::PacketStream::Run run, size_t bytes) {
 		    static std::atomic<uint32_t> logged = 0;
 		    if (logged.fetch_add(1) < 32) {

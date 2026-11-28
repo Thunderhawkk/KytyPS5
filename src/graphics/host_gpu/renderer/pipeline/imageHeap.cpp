@@ -3,6 +3,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/profiler.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -458,6 +459,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		bool       stale = false;
 		const auto mark  = [&](uint32_t index) { m_elements[index].stale = stale = true; };
 		if (view->resolve_epoch != epoch) {
+			if (GpuActivity::dispatch_costs)
+				GpuActivity::dispatch_costs->heap_visits += view->elements.size();
 			view->resolve_epoch = epoch;
 			for (const auto& [value, index]: view->elements) {
 				const auto& binding = m_elements[index].binding;
@@ -472,6 +475,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			}
 		}
 		// Discovery applies the color metadata clears written since the last draw.
+		if (GpuActivity::dispatch_costs)
+			GpuActivity::dispatch_costs->heap_visits += view->dcc.size();
 		std::erase_if(view->dcc, [&](uint32_t index) {
 			const auto& element = m_elements[index];
 			if (element.refs == 0u || element.stale) return true;
@@ -486,6 +491,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		});
 		// Held elements retry once an image is created, such as a render target of their extent.
 		if (view->held_serial != serial) {
+			if (GpuActivity::dispatch_costs)
+				GpuActivity::dispatch_costs->heap_visits += view->held.size();
 			view->held_serial = serial;
 			std::erase_if(view->held, [&](uint32_t index) {
 				const auto& element = m_elements[index];
@@ -500,6 +507,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		if (stale) {
 			// A changed image needs a new element; pending draws still read the old one. The new
 			// element keeps the old value, since a view takes table changes only when acquired.
+			if (GpuActivity::dispatch_costs)
+				GpuActivity::dispatch_costs->heap_visits += view->elements.size() + view->count;
 			std::erase_if(view->elements,
 			              [&](const auto& item) { return m_elements[item.second].stale; });
 			for (uint64_t probe = 0; probe < view->count; ++probe) {
@@ -510,6 +519,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				Assign(*view, slot, Intern(*view, element.kind, value));
 			}
 		}
+		if (GpuActivity::dispatch_costs)
+			GpuActivity::dispatch_costs->heap_visits += view->pending.size();
 		for (const auto index: view->pending) {
 			if (m_elements[index].refs == 0u) continue;
 			auto binding = executor.ResolveTexture(

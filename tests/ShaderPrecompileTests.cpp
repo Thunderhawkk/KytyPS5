@@ -1,5 +1,6 @@
 #include "common/emulatorConfig.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompile.h"
+#include "graphics/host_gpu/renderer/pipeline/stageStore.h"
 #include "graphics/shader/shaderCompiler.h"
 
 #include <array>
@@ -670,6 +671,75 @@ void TestStageKey() {
 	      "StageKey of another back half is another key");
 }
 
+void TestStagePersistence(const std::filesystem::path& dir) {
+    const auto path=dir/"live.stages";
+    const std::array<uint8_t,4> header{1,2,3,4},wrong{4,3,2,1};
+    const std::vector<uint8_t> payload(65536,0x7b);
+    {
+        Precompile::StageStore store;
+        Check(store.Open(path,header,true),"stage store open");
+        store.Append(1,payload);
+        Check(store.Contains(1) && store.Find(1)==payload,"synchronous roundtrip");
+        bool queued=false;
+        for(unsigned n=0;n<1000 && !queued;++n){
+            auto copy=payload;
+            queued=store.TryAppendAsync(2,std::move(copy));
+            if(!queued)std::this_thread::yield();
+        }
+        Check(queued,"async enqueue");
+        std::vector<uint8_t> too_large((32u<<20)+1);
+        Check(!store.TryAppendAsync(3,std::move(too_large)),"oversize async record accepted");
+    }
+    {
+        Precompile::StageStore store;
+        Check(!store.Open(path,wrong,false),"incompatible header accepted");
+    }
+    {
+        Precompile::StageStore store;
+        Check(store.Open(path,header,false),"reopen");
+        Check(store.Contains(1) && store.Contains(2) && !store.Contains(3),"persisted key index");
+        Check(store.Find(1)==payload && store.Find(2)==payload,"destructor drained async writer");
+    }
+    {std::ofstream file(path,std::ios::binary|std::ios::app);file<<"torn";}
+    {
+        Precompile::StageStore store;
+        Check(store.Open(path,header,true),"torn-tail recovery");
+        Check(store.Find(2)==payload,"torn tail damaged complete frame");
+        store.Append(4,payload);
+        Check(store.Find(4)==payload,"append after recovery");
+    }
+    Precompile::Journal journal;
+    journal.stages={VertexRecord(0),PixelRecord(1)};
+    journal.pipelines={Pipeline(journal.stages[0].Key(),journal.stages[1].Key())};
+    Precompile::WarmList warm;
+    warm.Load(dir/"repair.warm","sig",100);
+    warm.Mark(journal.pipelines[0].Key(),true);
+    warm.Commit(warm.TakeMarked(),true,100);
+    {
+        RecordingCompiler compiler;
+        Precompile::Options options{.threads=1};
+        Precompile::Precompiler precompiler(compiler,options,journal,&warm);
+        Check(precompiler.Empty(),"gameplay requeued a warm pipeline");
+    }
+    {
+        RecordingCompiler compiler;
+        Precompile::Options options{.threads=1,.only=true};
+        options.has_persisted_stage=[](uint64_t){return false;};
+        Precompile::Precompiler precompiler(compiler,options,journal,&warm);
+        Check(!precompiler.Empty(),"offline missing stages not scheduled");
+        precompiler.Start();precompiler.Wait();
+        Check(compiler.created.empty(),"offline stage repair rebuilt warm pipeline");
+        Check(precompiler.GetProgress().finished.load()==1,"stage repair incomplete");
+    }
+    {
+        RecordingCompiler compiler;
+        Precompile::Options options{.threads=1,.only=true};
+        options.has_persisted_stage=[](uint64_t){return true;};
+        Precompile::Precompiler precompiler(compiler,options,journal,&warm);
+        Check(precompiler.Empty(),"persisted warm pipeline scheduled again");
+    }
+}
+
 int main() {
 	Config::Initialize(); // Origin() reads the options
 	TestStageKey();
@@ -684,6 +754,7 @@ int main() {
 	TestHints(dir);
 	TestProgramHints(dir);
 	TestWarm(dir);
+    TestStagePersistence(dir);
 	TestPairing();
 	TestPrediction();
 	TestTableCursors();

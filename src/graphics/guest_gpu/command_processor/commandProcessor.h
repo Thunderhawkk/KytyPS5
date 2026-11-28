@@ -42,6 +42,7 @@ bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets&
 class Pm4Execution {
 public:
 	[[nodiscard]] bool MadeProgress() const noexcept { return m_made_progress; }
+	[[nodiscard]] bool BatchSafe() const noexcept { return m_batch_safe; }
 
 private:
 	friend class CommandProcessor;
@@ -56,6 +57,7 @@ private:
 	bool                      m_chain         = false;
 	bool                      m_suspended     = false;
 	bool                      m_made_progress = false;
+	bool                      m_batch_safe    = true;
 };
 
 class CommandProcessor {

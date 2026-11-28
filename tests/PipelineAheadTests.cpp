@@ -24,22 +24,14 @@ void Check(bool value, const char *message) {
 }
 
 void TestWorkerCount() {
-  // Small machines keep the old pool, min(threads / 2, 8); larger ones keep four threads free, at most 16 workers.
-  Check(AheadWorkerCount(0) == 1, "no thread count still gives one worker");
-  Check(AheadWorkerCount(1) == 1 && AheadWorkerCount(2) == 1, "one or two threads give one worker");
-  Check(AheadWorkerCount(4) == 2, "4 threads give 2 workers, as before");
-  Check(AheadWorkerCount(6) == 3, "6 threads give 3 workers, as before");
-  Check(AheadWorkerCount(8) == 4, "8 threads give 4 workers, as before");
-  Check(AheadWorkerCount(12) == 8, "12 threads give 8 workers");
-  Check(AheadWorkerCount(16) == 12, "16 threads give 12 workers");
-  Check(AheadWorkerCount(20) == 16, "20 threads give 16 workers");
-  Check(AheadWorkerCount(32) == 16 && AheadWorkerCount(128) == 16, "at most 16 workers");
-  for (uint32_t threads = 1; threads <= 256; threads++) {
-    const auto workers = AheadWorkerCount(threads);
-    Check(workers >= std::min(threads / 2u, 8u), "fewer workers than before");
-    Check(workers <= 16u, "more than 16 workers");
-    Check(threads <= 4 || workers <= threads - 4 || workers == std::min(threads / 2u, 8u),
-          "fewer than four threads left");
+  using Libs::Graphics::StartupWorkerCount;
+  Check(AheadWorkerCount(0)==1 && AheadWorkerCount(8)==1,"small machine budget");
+  Check(AheadWorkerCount(16)==2 && StartupWorkerCount(16)==1,"5800X gameplay budget");
+  Check(AheadWorkerCount(32)==4 && StartupWorkerCount(32)==2,"large machine budget");
+  for(uint32_t threads=1;threads<=256;threads++){
+    Check(AheadWorkerCount(threads)>=1 && AheadWorkerCount(threads)<=4,"ahead cap");
+    Check(StartupWorkerCount(threads)>=1 && StartupWorkerCount(threads)<=2,"startup cap");
+    if(threads>=8)Check(AheadWorkerCount(threads)+StartupWorkerCount(threads)<=threads/2,"guest reservation");
   }
 }
 

@@ -27,7 +27,8 @@ public:
 
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
-	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
+	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size,
+	                                           Common::DirtyPageProvenance::Event event = {});
 	void               MarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
 	// As UnmarkRegionAsGpuModified, but the pages stay read-protected
@@ -70,7 +71,8 @@ public:
 	}
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
-	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
+	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush,
+	                      Common::DirtyPageProvenance::Event event = {}) noexcept {
 		static_assert(std::is_invocable_v<Flush&>);
 		CheckNotInUploadCallback();
 
@@ -83,7 +85,8 @@ public:
 				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
 					return true;
 				}
-				manager->ChangeState<DirtySource::Cpu, true>(manager->GetCpuAddr() + offset, bytes);
+				manager->ChangeState<DirtySource::Cpu, true>(manager->GetCpuAddr() + offset, bytes,
+				                                             event);
 				return false;
 			}();
 			if (should_flush) {
@@ -164,14 +167,22 @@ public:
 	// range_func(address, bytes) or range_func(address, bytes, zero): zero runs need no guest read.
 	template <typename RangeFunc, typename UploadFunc>
 	void ForEachUploadRange(uint64_t vaddr, uint64_t size, bool is_written, RangeFunc&& range_func,
-	                        UploadFunc&& upload_func) {
+	                        UploadFunc&&                         upload_func,
+	                        Common::DirtyPageProvenance::Counts* provenance = nullptr) {
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t> ||
 		              std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t, bool>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
 		CheckNotInUploadCallback();
 		const auto* previous_upload_owner = std::exchange(s_upload_owner, this);
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			// Same acquire proof as IsRangeCpuClean, but per region. A
+			// concurrently dirtied page is published to its generation and
+			// consumed on the next binding, exactly as the existing fast path.
+			// Written bindings still lock every region through upload/mark.
+			if (!is_written && manager->CpuClean()) return;
 			manager->lock.lock();
+			if (provenance)
+				manager->CountCpuProvenance(manager->GetCpuAddr() + offset, bytes, *provenance);
 			manager->ForEachModifiedRange<DirtySource::Cpu, true>(manager->GetCpuAddr() + offset,
 			                                                      bytes, range_func);
 			if (!is_written) {

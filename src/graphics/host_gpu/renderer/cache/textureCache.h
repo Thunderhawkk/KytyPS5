@@ -8,7 +8,9 @@
 #include "common/smallVector.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
+#include "graphics/host_gpu/renderer/cache/mipUploadSpan.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+#include "graphics/host_gpu/renderer/cache/textureAcquisitionMemo.h"
 #include "graphics/host_gpu/renderer/cmdRecorder.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -334,7 +336,8 @@ private:
 	void MaterializeColorClear(ImageId id, const ImageDesc& desc, uint32_t metadata_base_layer);
 	void InitializeImage(ImageId id);
 	[[nodiscard]] bool CanDownload(const Image& image) const;
-	void               UploadImage(Image& image, Buffer& source, uint64_t source_offset);
+	void               UploadImage(Image& image, Buffer& source, uint64_t source_offset,
+	                               uint64_t source_bytes = 0, uint64_t source_skip = 0);
 	void               DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
 	                                 uint64_t destination_size, uint32_t levels);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
@@ -361,15 +364,17 @@ private:
 	[[nodiscard]] bool DownloadImageMemory(ImageId id);
 	[[nodiscard]] bool DownloadQueuedImages();
 
-	GraphicContext&           m_graphics;
-	CommandScheduler&         m_scheduler;
-	TrackingSpinLock          m_lock;
-	PageManager&              m_page_manager;
-	BlitHelper                m_blit_helper;
-	TileManager               m_tiler;
-	BufferCache&              m_buffer_cache;
-	Common::SlotVector<Image> m_slot_images;
-	ImagePageTable            m_image_page_table;
+	GraphicContext&                                                   m_graphics;
+	CommandScheduler&                                                 m_scheduler;
+	TrackingSpinLock                                                  m_lock;
+	PageManager&                                                      m_page_manager;
+	BlitHelper                                                        m_blit_helper;
+	TileManager                                                       m_tiler;
+	BufferCache&                                                      m_buffer_cache;
+	Common::SlotVector<Image>                                         m_slot_images;
+	TextureAcquisition::Memo<ImageViewInfo, vk::Image, vk::ImageView> m_acquisition_memo;
+	Common::TextureRefresh::Retired<>                                 m_retired_texture_keys;
+	ImagePageTable                                                    m_image_page_table;
 	std::map<std::pair<vk::Format, Prospero::ImageType>, ImageId>
 	                                                  m_null_images; // by format and base type
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;

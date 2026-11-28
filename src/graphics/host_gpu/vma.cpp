@@ -16,6 +16,7 @@
 
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "common/memoryDiagnostics.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 
@@ -55,10 +56,40 @@ bool GraphicContext::CreateAllocator() {
 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());
 		return false;
 	}
+	m_memory_diagnostics = Common::MemoryDiagnostics::Start(
+	    ".vma.csv",
+	    "steady_ms,unix_ms,sample_ms,heap,device_local,driver_budget_available,heap_capacity_bytes,"
+	    "heap_usage_bytes,heap_budget_bytes,vma_allocation_bytes,vma_block_bytes,vma_unused_block_"
+	    "bytes,"
+	    "vma_allocation_count,vma_block_count",
+	    [this](std::ofstream& out) {
+		    const auto start   = Common::MemoryDiagnostics::SteadyMs();
+		    const auto unix_ms = Common::MemoryDiagnostics::UnixMs();
+		    VmaBudget  budgets[VK_MAX_MEMORY_HEAPS] {};
+		    // VMA allocator is internally synchronized (no externally-synchronized flag).
+		    // No graphics queue lock or GPU wait; budget refresh may still call the driver.
+		    vmaGetHeapBudgets(allocator, budgets);
+		    const auto duration = Common::MemoryDiagnostics::SteadyMs() - start;
+		    for (uint32_t i = 0; i < physical_device_memory_properties.memoryHeapCount; ++i) {
+			    const auto& heap   = physical_device_memory_properties.memoryHeaps[i];
+			    const auto& budget = budgets[i];
+			    const auto& stats  = budget.statistics;
+			    out << start << ',' << unix_ms << ',' << duration << ',' << i << ','
+			        << int(bool(heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal)) << ','
+			        << int(memory_budget_ext_enabled) << ',' << heap.size << ',' << budget.usage
+			        << ',' << budget.budget << ',' << stats.allocationBytes << ','
+			        << stats.blockBytes << ','
+			        << Common::MemoryDiagnostics::UnusedBlockBytes(stats.blockBytes,
+			                                                       stats.allocationBytes)
+			        << ',' << stats.allocationCount << ',' << stats.blockCount << '\n';
+		    }
+	    });
 	return true;
 }
 
 void GraphicContext::DestroyAllocator() {
+	// Never sample an allocator after it is destroyed.
+	m_memory_diagnostics = {};
 	if (allocator == nullptr) {
 		return;
 	}

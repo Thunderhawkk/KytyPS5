@@ -6,7 +6,9 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/streamingMemoryPressure.h"
 #include "common/upstreamPaths.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -15,8 +17,10 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "graphics/host_gpu/renderer/pipeline/bufferRebindReuse.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -202,8 +206,25 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 	return image.usage.storage ? BindingType::Storage : BindingType::Texture;
 }
 
+static Common::TextureRefresh::Key RefreshKey(const ImageInfo& info) {
+	return {info.data.address,
+	        info.data.size,
+	        static_cast<uint32_t>(info.guest_format),
+	        static_cast<uint32_t>(info.type),
+	        info.extent.width,
+	        info.extent.height,
+	        info.extent.depth,
+	        info.resources.levels,
+	        info.resources.layers,
+	        static_cast<uint32_t>(info.tile_mode),
+	        info.samples};
+}
+
 ImageId TextureCache::InsertImage(const ImageInfo& info, uint32_t resident) {
 	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info, resident);
+	if (GpuActivity::enabled && m_retired_texture_keys.Take(RefreshKey(info))) {
+		m_slot_images[id].refresh_origin.cpu = Common::TextureRefresh::Reason::Recreated;
+	}
 	if (!info.data.Empty()) {
 		RegisterImage(id);
 	} else {
@@ -278,8 +299,7 @@ void TextureCache::ReleaseLevels(uint64_t address, uint64_t size) {
 		if (image == nullptr || !image->held || address <= image->info.data.address) continue;
 		if (image->held->pending != HeldLevels::NotHeld) {
 			// A grow still being bound finishes first; the unmap then takes what it drops.
-			while (!m_scheduler.SparseSent(image->held->pending_batch))
-				std::this_thread::yield();
+			m_scheduler.WaitSparseSent(image->held->pending_batch);
 			CompleteGrows();
 		}
 		const auto first =
@@ -310,7 +330,11 @@ void TextureCache::RegisterImage(ImageId id) {
 	const BucketEntry entry {
 	    .address = data.address, .size = static_cast<uint32_t>(data.size), .id = id};
 	ForEachPage(data.address, data.size, [this, &entry](uint64_t page) {
-		m_image_page_table[page].entries.push_back(entry);
+		auto&      entries = m_image_page_table[page].entries;
+		const auto before  = entries.HeapStorageBytes();
+		entries.push_back(entry);
+		Common::SubsystemMemory::Add(Common::SubsystemMemory::TexturePageEntries,
+		                             entries.HeapStorageBytes() - before);
 	});
 	RestampOwners(image.info.data.address, image.info.data.size);
 	image.registered = true;
@@ -349,6 +373,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 			EXIT("TextureCache: image missing from page owner index\n");
 		}
 		entries.erase(entry);
+		Common::SubsystemMemory::Sub(Common::SubsystemMemory::TexturePageEntries, 0);
 	});
 	m_lru_cache.Free(image.lru_id);
 	const auto accounted = image.AccountedSize();
@@ -399,10 +424,16 @@ void TextureCache::DeleteImage(ImageId id) {
 			m_surface_metas.erase(metadata);
 		}
 	}
+	if (GpuActivity::enabled) m_retired_texture_keys.Remember(RefreshKey(image.info));
 	UnregisterImage(id);
 	if (m_graphics.guest_image_heap != nullptr) m_graphics.guest_image_heap->Forget(id);
 	if (m_scheduler.Active()) {
-		m_scheduler.DeferOperation([this, id] { m_slot_images.erase(id); });
+		const auto bytes = image.AccountedSize();
+		Common::SubsystemMemory::Add(Common::SubsystemMemory::DeferredImages, bytes);
+		m_scheduler.DeferOperation([this, id, bytes] {
+			m_slot_images.erase(id);
+			Common::SubsystemMemory::Sub(Common::SubsystemMemory::DeferredImages, bytes);
+		});
 	} else {
 		m_slot_images.erase(id);
 	}
@@ -721,7 +752,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	PrepareImageCopy(destination);
 	if (source.IsBufferModified()) {
 		if (source.info.data == destination.info.data) {
-			destination.MarkBufferModified();
+			destination.MarkBufferModified(Common::TextureRefresh::Reason::Overlap);
 		}
 		return;
 	}
@@ -902,7 +933,7 @@ bool Publish(TextureCache& cache, Image& image) {
 	    cache.m_buffer_cache.ObtainBuffer(image.info.data.address, image.info.data.size, true);
 	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
 	image.ClearGpuModified();
-	image.MarkBufferModified();
+	image.MarkBufferModified(Common::TextureRefresh::Reason::Overlap);
 	return true;
 }
 
@@ -919,7 +950,7 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 			return;
 		}
 		if (merged) {
-			merged->MarkBufferModified();
+			merged->MarkBufferModified(Common::TextureRefresh::Reason::Overlap);
 		}
 	}
 	cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
@@ -1101,7 +1132,10 @@ bool TextureCache::CanDownload(const Image& image) const {
 	       info.LinearSize() != 0;
 }
 
-void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
+void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset,
+                               uint64_t source_bytes, uint64_t source_skip) {
+	GpuActivity::Scope                 diagnostic(GpuActivity::TextureUpload);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::TextureUploadHostNs);
 	auto&       destination = image.depth_id ? m_slot_images[image.depth_id] : image;
 	const auto& info        = image.info;
 	const auto  binding     = image.depth_id ? BindingType::DepthTarget : UploadBinding(image);
@@ -1109,13 +1143,22 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		// The resident levels, laid out as a texture of their own; after a grow only the new ones.
 		// shortcut: `source` still holds the whole resident range read from guest memory (a third
 		// more than the new finest level); read only the new levels' bytes if the stage time shows.
-		const auto live = info.LevelsFrom(image.held->resident);
+		auto live = info.LevelsFrom(image.held->resident);
 		// A GPU write to the range (buffer-modified) changed every level, not just the grown ones.
-		const auto count  = image.held->upload != 0 && !image.IsBufferModified()
-		                        ? image.held->upload
-		                        : live.resources.levels;
-		const auto linear = m_tiler.Detile(source.Handle(), source_offset, live, count);
-		auto       copies = live.BufferCopies(linear.offset, count);
+		const auto count = image.held->upload != 0 && !image.IsBufferModified()
+		                       ? image.held->upload
+		                       : live.resources.levels;
+		if (source_bytes) {
+			EXIT_IF(!source_skip && source_bytes >= live.data.size);
+			for (uint32_t n = 0; n < count; ++n) {
+				EXIT_IF(live.mip_layout[n].offset < source_skip);
+				live.mip_layout[n].offset -= source_skip;
+			}
+			live.data.size = source_bytes;
+		}
+		const auto linear =
+		    m_tiler.Detile(source.Handle(), source_offset, live, count, source_bytes);
+		auto copies = live.BufferCopies(linear.offset, count);
 		for (auto& copy: copies) {
 			copy.imageSubresource.mipLevel += image.held->resident;
 		}
@@ -1206,12 +1249,60 @@ void TextureCache::InitializeImage(ImageId id) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
-		const auto [source, source_offset] =
-		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
+		const auto origin =
+		    image.refresh_origin.Classify(image.IsCpuDirty(), image.IsBufferModified());
+		const auto index = static_cast<size_t>(origin);
+		const auto bytes = image.info.data.size;
+		auto*      trace = GpuActivity::dispatch_costs;
+		if (GpuActivity::enabled) {
+			GpuActivity::texture_refresh_counts[index].fetch_add(1, std::memory_order_relaxed);
+			GpuActivity::texture_refresh_bytes[index].fetch_add(bytes, std::memory_order_relaxed);
+		}
+		if (trace) {
+			++trace->texture_refresh_counts[index];
+			trace->texture_refresh_bytes[index] += bytes;
+		}
+		const auto start        = trace ? GpuActivity::NowNs() : 0;
+		uint64_t   source_bytes = image.info.data.size, source_skip = 0;
+		// UploadImage already detiles only the newly resident levels. For
+		// ordinary single-layer tiled CPU sources, read just the span
+		// containing those levels. Preserve full sync for any buffer alias.
+		static const bool partial_mip_upload = [] {
+			const char* value = std::getenv("KYTY_MIP_PARTIAL_UPLOAD");
+			return !value || std::string_view(value) != "0";
+		}();
+		if (partial_mip_upload && image.held && image.held->upload && !image.IsBufferModified() &&
+		    image.info.IsTiled() && !image.info.IsVolume() && image.info.resources.layers == 1 &&
+		    image.info.GetColorTransform() == ColorTransform::None && !image.info.HasMetadata() &&
+		    !m_buffer_cache.IsRegionRegistered(image.info.data.address, source_bytes) &&
+		    !m_buffer_cache.IsRegionGpuModified(image.info.data.address, source_bytes) &&
+		    !m_buffer_cache.HasGpuDirtyBytes(image.info.data.address, source_bytes)) {
+			const auto live  = image.info.LevelsFrom(image.held->resident);
+			const auto count = image.held->upload;
+			if (live.data.size == source_bytes) {
+				const auto mips =
+				    std::span<const ImageMipInfo>(live.mip_layout).first(live.resources.levels);
+				if (auto span = MipUploadSpan::NewMipSpan(mips, count, live.first_tail_level,
+				                                          source_bytes)) {
+					if (GpuActivity::enabled)
+						GpuActivity::mip_upload_saved_bytes.fetch_add(source_bytes - span->size,
+						                                              std::memory_order_relaxed);
+					source_bytes = span->size;
+					source_skip  = span->offset;
+				}
+			}
+		}
+		const auto [source, source_offset] = m_buffer_cache.ObtainBufferForImage(
+		    image.info.data.address + source_skip, source_bytes, true);
 		if (source == nullptr) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
-		UploadImage(image, *source, source_offset);
+		if (trace) trace->texture_source_ns += GpuActivity::NowNs() - start;
+		const auto upload_start = trace ? GpuActivity::NowNs() : 0;
+		UploadImage(image, *source, source_offset,
+		            source_bytes == image.info.data.size ? 0 : source_bytes, source_skip);
+		m_buffer_cache.FinishImageUpload(*source);
+		if (trace) trace->texture_record_ns += GpuActivity::NowNs() - upload_start;
 		image.ClearBufferModified();
 	}
 	if (image.IsCpuDirty()) {
@@ -1392,7 +1483,12 @@ void TextureCache::RefreshImage(ImageId id) {
 	}
 	TrackImage(id);
 	if (image.IsMaybeCpuDirty()) {
-		(void)image.ResolveMaybeCpuHash(image.HashGuestEdges());
+		const bool dirty = image.ResolveMaybeCpuHash(image.HashGuestEdges());
+		if (!dirty && !image.IsBufferModified()) {
+			if (GpuActivity::enabled)
+				GpuActivity::texture_alias_clean.fetch_add(1, std::memory_order_relaxed);
+			if (auto* trace = GpuActivity::dispatch_costs) ++trace->texture_alias_clean;
+		}
 	}
 	bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
@@ -1742,6 +1838,49 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 			EXIT("TextureCache: texture requires rediscovery before final acquisition\n");
 		}
 	}
+	const bool storage = desc.type == BindingType::Storage;
+	const auto state   = [&] {
+		return TextureAcquisition::State {
+		    image.registered,
+		    bool(image.backing.image),
+		    image.track_addr == image.info.data.address &&
+		        image.track_addr_end == image.info.data.End(),
+		    !image.IsCpuDirty() && !image.IsBufferModified(),
+		    !image.info.data.Empty() && !image.depth_id && !image.info.IsDepth() &&
+		        !image.info.HasStencil() && !image.binding.needs_rebind && !image.held &&
+		        !image.binding.is_target && m_pending_grows.empty() &&
+		        image.info.metadata.kind == ImageMetadataKind::None &&
+		        desc.info.metadata.kind == ImageMetadataKind::None &&
+		        image.info.metadata.compression == VideoOutCompression::Uncompressed &&
+		        desc.info.metadata.compression == VideoOutCompression::Uncompressed &&
+		        (desc.type == BindingType::Texture || storage),
+		    storage,
+		    image.IsGpuModified()};
+	};
+	const bool incremental = TextureAcquisition::Enabled();
+	auto*      trace       = GpuActivity::dispatch_costs;
+	if (GpuActivity::enabled)
+		GpuActivity::texture_acquisitions.fetch_add(1, std::memory_order_relaxed);
+	if (trace) ++trace->texture_acquisitions;
+	if (incremental) {
+		if (auto view = m_acquisition_memo.Find(image.serial, image.lookup_stamp,
+		                                        image.backing.image, desc.view_info, state())) {
+			// TouchImage and identity validation above still run. Refresh
+			// would only re-check an already fully tracked clean image.
+			// Storage acquisition must still enroll readback and preserve
+			// its GPU ownership (including re-enrollment after downloads).
+			if (storage) {
+				CommitGpuWrite(image);
+				TrackImageDownload(id, image);
+			}
+			if (GpuActivity::enabled)
+				GpuActivity::texture_acquisition_hits.fetch_add(1, std::memory_order_relaxed);
+			if (trace) ++trace->texture_acquisition_hits;
+			return view;
+		}
+	}
+	if (trace && (image.IsCpuDirty() || image.IsBufferModified()))
+		++trace->texture_dirty_acquisitions;
 	// Storage readback also queues the first GPU write since the CPU last wrote the image: an
 	// image rewritten every frame would otherwise be downloaded at every GL2 writeback. GPU data
 	// in the buffer cache over the whole image is not a CPU write. Read before the storage binding
@@ -1754,6 +1893,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 		image.MarkGpuModified();
 	}
 	if (!image.info.data.Empty()) {
+		GpuActivity::DispatchTimer refresh_timer(&GpuActivity::DispatchCosts::texture_refresh_ns);
 		RefreshImage(id);
 		if (image.info.HasStencil() && desc.info.data.address >= image.info.stencil.address &&
 		    desc.info.data.End() <= image.info.stencil.End()) {
@@ -1775,7 +1915,11 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 			break;
 		default: EXIT("TextureCache: invalid texture binding\n");
 	}
-	return image.FindView(desc.view_info);
+	const auto view = image.FindView(desc.view_info);
+	if (incremental)
+		m_acquisition_memo.Remember(image.serial, image.lookup_stamp, image.backing.image,
+		                            desc.view_info, state(), view);
+	return view;
 }
 
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {
@@ -2267,7 +2411,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 		return;
 	}
 	std::scoped_lock lock {m_lock};
-	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+	const auto       invalidate = [&](ImageId, Image& image) {
 		if (image.info.data.address != address) {
 			return;
 		}
@@ -2275,7 +2419,22 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 			image.ClearGpuModified();
 		}
 		image.MarkBufferModified();
-	});
+	};
+	ImagePageTable::PageRange pages {};
+	if (BufferRebindReuse::Enabled() && GuestRange {address, size}.Valid() &&
+	    ImagePageTable::TryGetPageRange(address, size, pages)) {
+		// The original callback accepts only an image whose base is address.
+		// Every such non-empty image is registered in this first page. Do not
+		// walk the rest of a potentially gigabyte-sized write range.
+		ForEachImageWithAddress(address, invalidate);
+		if (GpuActivity::enabled) {
+			GpuActivity::rebind_invalidate_fast.fetch_add(1, std::memory_order_relaxed);
+			GpuActivity::rebind_pages_avoided.fetch_add(pages.last_exclusive - pages.first - 1,
+			                                            std::memory_order_relaxed);
+		}
+	} else {
+		ForEachImageInRegion(address, size, invalidate);
+	}
 }
 
 bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size) {
@@ -2538,7 +2697,27 @@ bool TextureCache::HasHeapImageAt(uint64_t address, ImageId own) {
 
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
-	const uint64_t   tick = m_gc_tick++;
+	namespace M = Common::SubsystemMemory;
+	if (M::Enabled()) {
+		static thread_local uint64_t last = 0;
+		const auto                   now  = Common::MemoryDiagnostics::SteadyMs();
+		if (now - last >= 1000) {
+			last = now;
+			M::Set(M::TextureSlots, m_slot_images.HostStorageBytes(),
+			       m_slot_images.AllocatedCount());
+			uint64_t metadata = 0, views = 0;
+			m_slot_images.ForEach([&](ImageId, const Image& image) {
+				metadata += M::Capacity(image.views) + M::Capacity(image.stencil_ids) +
+				            M::Capacity(image.backing.subresource_states);
+				views += image.views.size();
+				if (image.held) metadata += sizeof(HeldLevels) + M::Capacity(image.held->tails);
+			});
+			M::Set(M::TextureMetadata, metadata, views);
+			M::Set(M::TexturePageTable, m_image_page_table.HostStorageBytes(),
+			       m_image_page_table.AllocatedBucketCount());
+		}
+	}
+	const uint64_t tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}

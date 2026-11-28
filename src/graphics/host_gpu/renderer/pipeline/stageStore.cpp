@@ -18,9 +18,62 @@ namespace Libs::Graphics::Precompile {
 
 namespace {
 
+constexpr uint64_t            MaxStoreBytes  = 2ull << 30;
+constexpr uint32_t            MaxRecordBytes = 64u << 20;
 constexpr std::array<char, 8> Magic {'K', 'Y', 'S', 'T', 'A', 'G', 'E', '1'};
 
 } // namespace
+
+StageStore::~StageStore() {
+	{
+		std::lock_guard lock(m_async_mutex);
+		m_async_stop = true;
+	}
+	m_async_changed.notify_all();
+	if (m_async_worker.joinable()) m_async_worker.join();
+}
+bool StageStore::TryAppendAsync(uint64_t key, std::vector<uint8_t>&& record) {
+	constexpr size_t Budget = 32u << 20;
+	if (!m_writing || record.empty() || record.capacity() > Budget) return false;
+	std::unique_lock lock(m_async_mutex, std::try_to_lock);
+	if (!lock || m_async_stop || m_async_queue.size() >= 128 ||
+	    record.capacity() > Budget - m_async_bytes)
+		return false;
+	if (!m_async_worker.joinable()) {
+		try {
+			m_async_worker = std::thread([this] { RunAsync(); });
+		} catch (const std::system_error&) {
+			return false;
+		}
+	}
+	m_async_bytes += record.capacity();
+	m_async_queue.emplace_back(key, std::move(record));
+	lock.unlock();
+	m_async_changed.notify_one();
+	return true;
+}
+void StageStore::RunAsync() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+	for (;;) {
+		std::pair<uint64_t, std::vector<uint8_t>> job;
+		{
+			std::unique_lock lock(m_async_mutex);
+			m_async_changed.wait(lock, [this] { return m_async_stop || !m_async_queue.empty(); });
+			if (m_async_queue.empty()) return;
+			job = std::move(m_async_queue.front());
+			m_async_queue.pop_front();
+		}
+		const auto capacity = job.second.capacity();
+		Append(job.first, job.second);
+		job.second = {};
+		{
+			std::lock_guard lock(m_async_mutex);
+			m_async_bytes -= capacity;
+		}
+	}
+}
 
 uint64_t StageStore::BuildStamp() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -59,7 +112,9 @@ bool StageStore::Open(const std::filesystem::path& path, std::span<const uint8_t
 		// The index: the frames up to the first one cut short.
 		for (Frame frame; same && file.read(reinterpret_cast<char*>(&frame), sizeof(frame));) {
 			const auto offset = m_end + sizeof(frame);
-			if (offset + frame.compressed > size) break;
+			if (!frame.compressed || !frame.raw || frame.compressed > MaxRecordBytes ||
+			    frame.raw > MaxRecordBytes || offset > size || frame.compressed > size - offset)
+				break;
 			m_index.try_emplace(frame.key, Entry {.offset     = offset,
 			                                      .compressed = frame.compressed,
 			                                      .raw        = frame.raw,
@@ -116,21 +171,23 @@ std::optional<std::vector<uint8_t>> StageStore::Find(uint64_t key) {
 }
 
 void StageStore::Append(uint64_t key, std::span<const uint8_t> record) {
-	if (!m_writing || record.empty()) return;
+	if (!m_writing || record.empty() || record.size() > MaxRecordBytes) return;
 	{
 		std::lock_guard lock(m_mutex);
 		if (m_index.contains(key)) return;
 	}
 	std::vector<uint8_t> bytes(ZSTD_compressBound(record.size()));
 	const auto size = ZSTD_compress(bytes.data(), bytes.size(), record.data(), record.size(), 3);
-	if (ZSTD_isError(size)) return;
+	if (ZSTD_isError(size) || size > MaxRecordBytes) return;
 	bytes.resize(size);
 	const Frame     frame {.compressed = static_cast<uint32_t>(size),
 	                       .raw        = static_cast<uint32_t>(record.size()),
 	                       .key        = key,
 	                       .checksum   = XXH3_64bits(bytes.data(), bytes.size())};
 	std::lock_guard lock(m_mutex);
-	if (m_index.contains(key)) return;
+	if (!m_writing || m_index.contains(key) || m_end > MaxStoreBytes ||
+	    sizeof(frame) + bytes.size() > MaxStoreBytes - m_end)
+		return;
 	m_file.clear();
 	m_file.seekp(static_cast<std::streamoff>(m_end));
 	m_file.write(reinterpret_cast<const char*>(&frame), sizeof(frame));
@@ -146,6 +203,11 @@ void StageStore::Append(uint64_t key, std::span<const uint8_t> record) {
 	                            .raw        = frame.raw,
 	                            .checksum   = frame.checksum});
 	m_end += sizeof(frame) + bytes.size();
+}
+
+bool StageStore::Contains(uint64_t key) {
+	std::lock_guard lock(m_mutex);
+	return m_index.contains(key);
 }
 
 size_t StageStore::Size() {

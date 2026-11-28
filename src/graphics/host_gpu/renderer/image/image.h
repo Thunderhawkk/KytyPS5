@@ -4,6 +4,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/slotVector.h"
+#include "common/textureRefreshProvenance.h"
 #include "common/upstreamPaths.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cmdRecorder.h"
@@ -80,7 +81,7 @@ class Image final {
 public:
 	// `resident` other than NotHeld: held by level, from that level on.
 	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info,
-	      uint32_t resident = HeldLevels::NotHeld);
+	      uint32_t resident = HeldLevels::NotHeld, bool optional_ahead = false);
 	~Image();
 	KYTY_CLASS_NO_COPY(Image);
 
@@ -115,6 +116,7 @@ public:
 	void CopyMip(Image& source, uint32_t mip, uint32_t layer);
 
 	void MarkCpuDirty() {
+		refresh_origin.MarkCpu(Common::TextureRefresh::Reason::CpuWrite, IsCpuDirty());
 		GroupNotice(GroupNotices::Kind::Contents);
 		m_cpu_dirty       = true;
 		m_maybe_cpu_dirty = false;
@@ -124,6 +126,7 @@ public:
 	}
 	// Held by level: the `count` levels from `held->resident` on are new and need their texels.
 	void MarkLevelsDirty(uint32_t count) {
+		refresh_origin.Grow(IsCpuDirty());
 		GroupNotice(GroupNotices::Kind::Contents);
 		held->upload      = IsCpuDirty() && held->upload == 0 ? 0u : held->upload + count;
 		m_cpu_dirty       = true;
@@ -136,6 +139,7 @@ public:
 	[[nodiscard]] bool IsMaybeCpuDirty() const { return m_maybe_cpu_dirty; }
 	void               MarkMaybeCpuDirty() {
 		if (!IsCpuDirty()) {
+			refresh_origin.MarkCpu(Common::TextureRefresh::Reason::CpuAlias, false);
 			GroupNotice(GroupNotices::Kind::Contents);
 			m_maybe_cpu_hash  = HashGuestEdges();
 			m_maybe_cpu_dirty = true;
@@ -167,7 +171,9 @@ public:
 	}
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
-	void               MarkBufferModified() noexcept {
+	void               MarkBufferModified(
+	    Common::TextureRefresh::Reason reason = Common::TextureRefresh::Reason::GpuWrite) noexcept {
+		refresh_origin.buffer = reason;
 		GroupNotice(GroupNotices::Kind::Contents);
 		m_buffer_modified = true;
 		HeapChanged();
@@ -212,15 +218,16 @@ public:
 	static inline std::atomic<uint64_t> serials {0};
 
 	// Unique per image, unlike ImageId: freed slots are reused.
-	const uint64_t               serial = serials.fetch_add(1u, std::memory_order_relaxed) + 1u;
-	ImageInfo                    info;
-	VulkanImage                  backing;
-	std::vector<CachedImageView> views;
-	ImageUsage                   usage;
-	ImageBinding                 binding;
-	GroupNotices*                group_notices = nullptr;
-	uint32_t                     group_image   = 0;
-	bool                         registered    = false;
+	const uint64_t                 serial = serials.fetch_add(1u, std::memory_order_relaxed) + 1u;
+	ImageInfo                      info;
+	VulkanImage                    backing;
+	std::vector<CachedImageView>   views;
+	ImageUsage                     usage;
+	Common::TextureRefresh::Origin refresh_origin;
+	ImageBinding                   binding;
+	GroupNotices*                  group_notices = nullptr;
+	uint32_t                       group_image   = 0;
+	bool                           registered    = false;
 	// New whenever an image is registered or unregistered over this one's pages, or this stencil
 	// record is linked again (TextureCache::RestampOwners): a plain lookup that found this image
 	// finds it again while it stands.

@@ -25,7 +25,9 @@
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/adaptiveFaultWindow.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/stagingBudget.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -1410,6 +1412,11 @@ void CheckDriverCacheFileRoundTrip() {
           "the driver cache file was not written");
   Require(name, "round trip", Libs::Graphics::ReadDriverCacheFile(path, "KytyPC2:test\n", read) && read == payload,
           "the driver cache file did not read back as written");
+  Libs::Graphics::DriverCacheFileReader reader;
+  Require(name, "mapped round trip", reader.Open(path, "KytyPC2:test\n") &&
+      std::ranges::equal(reader.Payload(), payload), "mapped payload mismatch");
+  Require(name, "mapped foreign", !reader.Open(path, "KytyPC2:other\n") &&
+      reader.Payload().empty(), "mapped foreign signature accepted");
   Require(name, "foreign", !Libs::Graphics::ReadDriverCacheFile(path, "KytyPC2:other\n", read) && read.empty(),
           "a driver cache file of another signature was accepted");
   std::vector<char> bytes;
@@ -1424,6 +1431,8 @@ void CheckDriverCacheFileRoundTrip() {
   }
   Require(name, "damaged", !Libs::Graphics::ReadDriverCacheFile(path, "KytyPC2:test\n", read) && read.empty(),
           "a damaged driver cache file was accepted");
+  Require(name, "mapped damaged", !reader.Open(path, "KytyPC2:test\n") &&
+      reader.Payload().empty(), "mapped corrupted data accepted");
   // The driver may fill fewer bytes than it asked for: the file is cut to what was used, and replaces the old one.
   Libs::Graphics::DriverCacheFileWriter writer;
   Require(name, "writer open", writer.Open(path, "KytyPC2:test\n", payload.size() + 4096) &&
@@ -1433,6 +1442,10 @@ void CheckDriverCacheFileRoundTrip() {
   Require(name, "writer finish", writer.Finish(payload.size()), "the driver cache file writer did not finish");
   Require(name, "writer round trip", Libs::Graphics::ReadDriverCacheFile(path, "KytyPC2:test\n", read) && read == payload,
           "a driver cache file filled short did not read back as written");
+  Require(name, "mapped writer round trip", reader.Open(path, "KytyPC2:test\n") &&
+      std::ranges::equal(reader.Payload(), payload), "mapped rewritten data mismatch");
+  reader.Close();
+  Require(name, "mapped closed", reader.Payload().empty(), "mapping exposed after close");
   Require(name, "writer too long", !writer.Finish(1) && !Libs::Graphics::DriverCacheFileWriter().Finish(1),
           "a closed driver cache file writer finished again");
   std::error_code error;
@@ -2941,8 +2954,14 @@ public:
     scheduler.Begin(registers, user_config, shaders);
     auto &resources = context;
     auto &cache = resources.GetBufferCache();
-    constexpr std::array<std::pair<MemoryUsage, uint64_t>, 4> utilities{{
-        {MemoryUsage::Upload, 256ull << 20},
+    // The upload ring owns the geometry share of the configured staging budget.
+    const char* staging_env = std::getenv("KYTY_STAGING_MB");
+    const auto requested_mb = staging_env ? std::strtoull(staging_env, nullptr, 10) : 0ull;
+    const auto total_mb = requested_mb >= 16 && requested_mb <= 4096 ? requested_mb : 256ull;
+    const auto geometry_mb = Libs::Graphics::StagingBudget::Enabled()
+                                 ? total_mb - total_mb / 4 : total_mb;
+    const std::array<std::pair<MemoryUsage, uint64_t>, 4> utilities{{
+        {MemoryUsage::Upload, geometry_mb << 20},
         {MemoryUsage::Stream, 64ull << 20},
         {MemoryUsage::Download, 64ull << 20},
         {MemoryUsage::DeviceLocal, 128ull << 20},
@@ -2955,7 +2974,7 @@ public:
               utility.Usage() == utilities[i].first &&
                   utility.Size() == utilities[i].second &&
                   utility.Handle() != nullptr,
-              "BufferCache utility buffer does not match the fixed layout");
+              "BufferCache utility buffer does not match its configured capacity");
     }
     for (size_t i = 0; i < handles.size(); i++) {
       for (size_t j = i + 1; j < handles.size(); j++) {
@@ -4380,7 +4399,7 @@ public:
             "write invalidation without a remaining copy did not establish CPU "
             "ownership");
 
-    // A write fault opens the 512 KB around it, else the 256 KB, else the 64 KB, else the byte.
+    // Exercise both adaptive promotion and the legacy fixed-window policy.
     constexpr uintptr_t window_base = 0x0000000200800000ull;
     constexpr uint64_t window_size = 0x200000;
     constexpr uint64_t second = window_base + 0x40000;
@@ -4402,20 +4421,43 @@ public:
     });
     const bool window_clean =
         !buffer_cache.IsRegionCpuModified(window_base, window_size);
-    Require("GpuCommandLane", "fault window sizes",
-            window_clean &&
-                resources.HandleFault(PageFaultAccess::Write, window_base + 0x5000) &&
-                resources.HandleFault(PageFaultAccess::Write, second + 0x5000) &&
-                resources.HandleFault(PageFaultAccess::Write, window_base + 0x105000) &&
-                buffer_cache.IsRegionCpuModified(window_base + 0x3f000, 0x1000) &&
-                !buffer_cache.IsRegionCpuModified(window_base + 0x80000, 0x1000) &&
-                buffer_cache.IsRegionCpuModified(second + 0xf000, 0x1000) &&
-                !buffer_cache.IsRegionCpuModified(second + 0x10000, 0x1000) &&
-                buffer_cache.IsRegionGpuModified(second + 0x20000, 4) &&
-                buffer_cache.IsRegionCpuModified(window_base + 0x17f000, 0x1000) &&
-                !buffer_cache.IsRegionCpuModified(window_base + 0x180000, 0x1000),
-            "a write fault did not open exactly its clean 512 KB, its 256 KB next to "
-            "GPU-written bytes, or opened past the 64 KB next to them");
+    if (Libs::Graphics::AdaptiveFaultWindow::Enabled()) {
+      Require("GpuCommandLane", "adaptive cold fault ownership",
+              window_clean &&
+                  resources.HandleFault(PageFaultAccess::Write, window_base + 0x5000) &&
+                  resources.HandleFault(PageFaultAccess::Write, second + 0x5000) &&
+                  resources.HandleFault(PageFaultAccess::Write, window_base + 0x105000) &&
+                  buffer_cache.IsRegionCpuModified(window_base + 0x5000, 0x1000) &&
+                  !buffer_cache.IsRegionCpuModified(window_base + 0x4000, 0x1000) &&
+                  buffer_cache.IsRegionCpuModified(second + 0x5000, 0x1000) &&
+                  !buffer_cache.IsRegionCpuModified(second + 0x6000, 0x1000) &&
+                  buffer_cache.IsRegionGpuModified(second + 0x20000, 4) &&
+                  !buffer_cache.IsRegionCpuModified(window_base + 0x104000, 0x1000),
+              "isolated adaptive faults must not expand or invalidate GPU-owned bytes");
+      Require("GpuCommandLane", "adaptive sequential promotion",
+              resources.HandleFault(PageFaultAccess::Write, window_base + 0x106000) &&
+                  resources.HandleFault(PageFaultAccess::Write, window_base + 0x107000) &&
+                  buffer_cache.IsRegionCpuModified(window_base + 0x104000, 0x1000) &&
+                  buffer_cache.IsRegionCpuModified(window_base + 0x107000, 0x1000) &&
+                  !buffer_cache.IsRegionCpuModified(window_base + 0x108000, 0x1000) &&
+                  buffer_cache.IsRegionGpuModified(second + 0x20000, 4),
+              "adjacent adaptive faults must promote to a safe 16 KiB window");
+    } else {
+      Require("GpuCommandLane", "fault window sizes",
+              window_clean &&
+                  resources.HandleFault(PageFaultAccess::Write, window_base + 0x5000) &&
+                  resources.HandleFault(PageFaultAccess::Write, second + 0x5000) &&
+                  resources.HandleFault(PageFaultAccess::Write, window_base + 0x105000) &&
+                  buffer_cache.IsRegionCpuModified(window_base + 0x3f000, 0x1000) &&
+                  !buffer_cache.IsRegionCpuModified(window_base + 0x80000, 0x1000) &&
+                  buffer_cache.IsRegionCpuModified(second + 0xf000, 0x1000) &&
+                  !buffer_cache.IsRegionCpuModified(second + 0x10000, 0x1000) &&
+                  buffer_cache.IsRegionGpuModified(second + 0x20000, 4) &&
+                  buffer_cache.IsRegionCpuModified(window_base + 0x17f000, 0x1000) &&
+                  !buffer_cache.IsRegionCpuModified(window_base + 0x180000, 0x1000),
+              "a write fault did not open exactly its clean 512 KB, its 256 KB next to "
+              "GPU-written bytes, or opened past the 64 KB next to them");
+    }
     resources.UnmapMemory(window_base, window_size);
     Require("GpuCommandLane", "fault window release",
             Libs::LibKernel::Memory::KernelMunmap(window_base, window_size) == 0 &&
@@ -7440,9 +7482,16 @@ public:
 
   void CheckLargeSparseImageUpload() {
     constexpr const char *name = "LargeSparseImageUpload";
-    constexpr uint64_t size = 576ull << 20, ring_size = 256ull << 20, page = 0x10000;
+    constexpr uint64_t size = 576ull << 20, page = 0x10000;
     constexpr uint64_t base = 0x0000000250000000ull;
-    constexpr std::array<uint64_t, 3> mapped_offsets{0, ring_size, size - page};
+    const char* staging_env = std::getenv("KYTY_STAGING_MB");
+    const auto requested_mb = staging_env ? std::strtoull(staging_env, nullptr, 10) : 0ull;
+    const auto total_mb = requested_mb >= 16 && requested_mb <= 4096 ? requested_mb : 256ull;
+    const uint64_t ring_size = (Libs::Graphics::StagingBudget::Enabled()
+                                  ? total_mb - total_mb / 4 : total_mb) << 20;
+    Require(name, "oversized fixture", ring_size < size,
+            "staging capacity must be smaller than the oversized test upload");
+    const std::array<uint64_t, 3> mapped_offsets{0, ring_size, size - page};
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     auto &scheduler = context.GetCommandScheduler();
@@ -7473,15 +7522,21 @@ public:
     auto &cache = context.GetBufferCache();
     // Exercise the ordinary ring before requesting the captured 576-MiB footprint.
     const auto ring_slice = cache.ObtainBufferForImage(base, page);
+    Require(name, "fixed ring identity", ring_slice.first == &cache.GetUtilityBuffer(MemoryUsage::Upload) &&
+        ring_slice.first->Size() == ring_size,
+        "ordinary image upload did not use the configured geometry ring");
+    const auto ring_handle = ring_slice.first->Handle();
     auto readback = CreateHostBuffer(name, 8u * sizeof(u32),
         vk::BufferUsageFlagBits::eTransferDst, {});
     const vk::BufferCopy small_copy{ring_slice.second, 0, sizeof(u32)};
     scheduler.Current().Handle().copyBuffer(ring_slice.first->Handle(), readback.buffer, 1, &small_copy);
     const auto large = cache.ObtainBufferForImage(base, size);
     Require(name, "temporary image source", large.first != nullptr && large.first != ring_slice.first &&
-        large.first->Size() == size && ring_slice.first->Size() == ring_size,
+        large.first->Size() == size && ring_slice.first->Size() == ring_size &&
+        ring_slice.first->Handle() == ring_handle &&
+        &cache.GetUtilityBuffer(MemoryUsage::Upload) == ring_slice.first,
         "oversized image upload resized the ring or truncated its source");
-    constexpr std::array<uint64_t, 5> probes{0, page, ring_size - 4u, ring_size, size - 4u};
+    const std::array<uint64_t, 5> probes{0, page, ring_size - 4u, ring_size, size - 4u};
     std::array<vk::BufferCopy, probes.size()> copies{};
     for (u32 index = 0; index < probes.size(); ++index)
       copies[index] = {large.second + probes[index], (index + 1u) * sizeof(u32), sizeof(u32)};
@@ -7632,10 +7687,16 @@ public:
       scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
           vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0, nullptr);
       scheduler.Finish();
-      Require(name, "mapped data and zeros elsewhere",
-          ReadBuffer(name, readback, probes.size()) ==
-              std::vector<u32>{0x5a000000u, 0xa5000000u, 0x5a000001u, 0x5a000002u, 0xa5000002u, 0u, 0u,
-                               0x5a000003u, 0u},
+      const auto actual = ReadBuffer(name, readback, probes.size());
+      const std::vector<u32> expected{0x5a000000u, 0xa5000000u, 0x5a000001u,
+          0x5a000002u, 0xa5000002u, 0u, 0u, 0x5a000003u, 0u};
+      for (size_t i = 0; i < probes.size(); ++i) {
+        if (actual[i] != expected[i]) {
+          std::fprintf(stderr, "%s: offset 0x%" PRIx64 " expected %08x got %08x\n",
+                       name, probes[i], expected[i], actual[i]);
+        }
+      }
+      Require(name, "mapped data and zeros elsewhere", actual == expected,
           "mapped pages lost their data, or a page on the zero page read non-zero");
       DestroyBuffer(&readback);
       context.UnmapMemory(base, reserved); // the whole pool, as the game's teardown: the buffer and its page watchers go
@@ -17990,7 +18051,8 @@ public:
                   tail3 == std::vector<u32>{tail_gpu_value} &&
                   tail4 == std::vector<u32>{tail_backing_value},
               "expanding a shared mip tail lost GPU writes or the added mip's backing bytes");
-      PreparedBindings mipped_prepared{};
+      PreparedBindings mipped_prepared{
+          .data_upload_memo = decltype(PreparedBindings::data_upload_memo){}};
       ShaderRecompiler::IR::CompiledShaderInfo mipped_program{};
       mipped_program.info.images.push_back(storage_resource);
       mipped_program.info.images.push_back(mipped_storage_resource);
@@ -18548,7 +18610,8 @@ public:
       split_program.stage = split_ir.stage;
       split_program.info = std::move(split_ir.info);
       split_program.bindings = std::move(split_ir.bindings);
-      PreparedBindings split_bindings{};
+      PreparedBindings split_bindings{
+          .data_upload_memo = decltype(PreparedBindings::data_upload_memo){}};
       ShaderRecompiler::IR::ResourceSnapshot split_snapshot;
       ShaderStageRuntime split_runtime{&split_program, &split_snapshot};
       split_bindings.runtime = &split_runtime;
@@ -18602,7 +18665,8 @@ public:
       disjoint_depth.depth_test_enable = true;
       disjoint_depth.depth_write_enable = true;
       disjoint_depth.depth_compare_op = vk::CompareOp::eAlways;
-      PreparedBindings disjoint_binding{};
+      PreparedBindings disjoint_binding{
+          .data_upload_memo = decltype(PreparedBindings::data_upload_memo){}};
       disjoint_binding.runtime = &sampled_runtime;
       disjoint_binding.images.push_back(
           {disjoint_depth_id, disjoint_sampled_view, disjoint_sampled_desc});
@@ -18643,7 +18707,8 @@ public:
       depth_views_program.bindings = std::move(depth_views_ir.bindings);
       ShaderRecompiler::IR::ResourceSnapshot depth_views_snapshot;
       ShaderStageRuntime depth_views_runtime{&depth_views_program, &depth_views_snapshot};
-      PreparedBindings depth_views_binding{};
+      PreparedBindings depth_views_binding{
+          .data_upload_memo = decltype(PreparedBindings::data_upload_memo){}};
       depth_views_binding.runtime = &depth_views_runtime;
       depth_views_binding.images.push_back(
           {disjoint_depth_id, overlapping_view, overlapping_sampled_desc});
@@ -57469,6 +57534,19 @@ void CheckPm4RewindResume(RenderContext &renderer) {
 int main(int argc, char **argv) {
   using namespace Libs::Graphics;
 
+  // The fixed 576 MiB regression fixture must exercise the temporary upload
+  // path, even when the caller has configured a multi-GiB staging ring.
+  // Set before any runtime context or cached budget is initialized. Focused
+  // modes other than the image fixture retain their caller-selected budget.
+  if (argc == 1 || (argc == 2 && std::strcmp(argv[1], "--image-upload-only") == 0)) {
+#if defined(_WIN32)
+    const int staging_result = _putenv_s("KYTY_STAGING_MB", "256");
+#else
+    const int staging_result = setenv("KYTY_STAGING_MB", "256", 1);
+#endif
+    Require("LargeSparseImageUpload", "test staging configuration", staging_result == 0,
+            "could not establish the test-local staging budget");
+  }
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   EnsureConfigInitialized();
   CheckLeastRecentlyUsedCacheOrdering();
@@ -58472,6 +58550,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--rewind-only") == 0) {
     VulkanHarness vulkan;
     CheckPm4RewindResume(vulkan.RuntimeRenderer());
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--sparse-game-buffer-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckSparseGameBuffer();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--image-upload-only") == 0) {

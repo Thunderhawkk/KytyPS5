@@ -7,6 +7,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/upstreamPaths.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/nullPrtWorkaround.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
@@ -22,6 +23,7 @@
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "kernel/memory.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
@@ -691,7 +693,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		    properties12.maxPerStageDescriptorUpdateAfterBindSampledImages >= HeapImages &&
 		    properties12.maxPerStageUpdateAfterBindResources >= HeapImages + 1u &&
 		    properties12.maxUpdateAfterBindDescriptorsInAllPools >=
-		        HeapImages + 1u + HeapSamplers &&
+		        HeapImages + 1u + HeapSamplers + ShaderRecompiler::IR::ImageHeapCapacity &&
 		    properties12.maxDescriptorSetUpdateAfterBindSamplers >= HeapSamplers &&
 		    properties12.maxPerStageDescriptorUpdateAfterBindSamplers >= HeapSamplers;
 		// KYTY_IMAGE_HEAP=0 leaves the heap off: upstream's per-draw descriptor tables.
@@ -1172,7 +1174,7 @@ static vk::Device VulkanCreateDeviceChains(GraphicContext& graphics, vk::Surface
 		    properties12.maxPerStageDescriptorUpdateAfterBindSampledImages >= HeapImages &&
 		    properties12.maxPerStageUpdateAfterBindResources >= HeapImages + 1u &&
 		    properties12.maxUpdateAfterBindDescriptorsInAllPools >=
-		        HeapImages + 1u + HeapSamplers &&
+		        HeapImages + 1u + HeapSamplers + ShaderRecompiler::IR::ImageHeapCapacity &&
 		    properties12.maxDescriptorSetUpdateAfterBindSamplers >= HeapSamplers &&
 		    properties12.maxPerStageDescriptorUpdateAfterBindSamplers >= HeapSamplers;
 		// KYTY_IMAGE_HEAP=0 leaves the heap off: upstream's per-draw descriptor tables.
@@ -1997,6 +1999,7 @@ WindowContext::~WindowContext() {
 	Fsr::Shutdown();
 
 	if (graphic_ctx.device != nullptr) {
+		GpuActivity::Scope diagnostic(GpuActivity::DeviceIdle);
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
 		graphic_ctx.DestroyAllocator();
 		graphic_ctx.device.destroy(nullptr);

@@ -2,7 +2,9 @@
 
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/adaptiveFaultWindow.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/memory.h"
@@ -82,24 +84,31 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		return true;
 	}
 	if (access == PageFaultAccess::Write) {
-		// A game writes its frame's data a page after the other, each page a fault (Marvel's
-		// Wolverine: 137,000 a second at its title, most of it a ring of skinning data that its job
-		// threads copy ~19 MB a frame into). One write fault opens the 512 KB around it for the
-		// buffer cache, else the 256 KB, else the 64 KB, unless a shader wrote in there (that would
-		// be a read back of all of it); a page opened without a write is uploaded again unchanged
-		// (512 KB: a quarter fewer faults for a fifth more upload at the cabin title; a megabyte
-		// cost frames). The texture cache keeps the byte.
-		auto begin = fault_vaddr, size = fault_size;
-		for (const uint64_t window:
-		     {uint64_t {512} << 10u, uint64_t {256} << 10u, uint64_t {64} << 10u}) {
-			const auto start = fault_vaddr & ~(window - 1u);
-			if (IsMapped(start, window) && !m_buffer_cache.IsRegionGpuModified(start, window)) {
-				begin = start;
-				size  = window;
-				break;
-			}
+		// Large windows reduce CPU fault overhead for streaming writes but
+		// amplify uploads on scattered writes. Learn only from observed
+		// adjacent fault ranges. Predictor state never grants permission:
+		// every wider candidate must still pass mapping and GPU ownership
+		// checks, and InvalidateRegion rechecks GPU ownership under lock.
+		static_assert(AdaptiveFaultWindow::Page == TRACKER_PAGE_SIZE);
+		static_assert(AdaptiveFaultWindow::Region == TRACKER_REGION_SIZE);
+		const auto safe = [this](uint64_t start, uint64_t window) noexcept {
+			return IsMapped(start, window) && !m_buffer_cache.IsRegionGpuModified(start, window);
+		};
+		const auto selection = [&] {
+			if (!AdaptiveFaultWindow::Enabled())
+				return AdaptiveFaultWindow::Legacy(fault_vaddr, safe);
+			thread_local AdaptiveFaultWindow::Predictor predictor;
+			return predictor.Select(fault_vaddr, safe);
+		}();
+		if (GpuActivity::enabled) {
+			GpuActivity::fault_windows[selection.tier].fetch_add(1, std::memory_order_relaxed);
+			if (selection.rejected)
+				GpuActivity::fault_window_rejections.fetch_add(selection.rejected,
+				                                               std::memory_order_relaxed);
 		}
-		m_buffer_cache.InvalidateMemory(begin, size);
+		m_buffer_cache.InvalidateMemory(selection.begin, selection.size,
+		                                {Common::DirtyPageProvenance::Reason::Fault, fault_vaddr});
+		// Texture and image-heap invalidation remain on the exact fault byte.
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 		m_guest_image_heap.InvalidateMemory(fault_vaddr, fault_size);
@@ -179,7 +188,7 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 	// pages): it holds the zeros of then, and no write protection watches the new pages. Mark them
 	// CPU-written so the next use uploads them.
 	if (m_buffer_cache.HoldsRegion(vaddr, size)) {
-		m_buffer_cache.InvalidateMemory(vaddr, size);
+		m_buffer_cache.InvalidateMemory(vaddr, size, {Common::DirtyPageProvenance::Reason::Map});
 	}
 }
 
@@ -202,7 +211,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 	if (!mapped && !m_command_scheduler.HasPendingPriorityOperations() &&
 	    !m_buffer_cache.HoldsRegion(vaddr, size) && !m_texture_cache.HoldsRegion(vaddr, size) &&
 	    m_image_heap.Empty()) {
-		m_buffer_cache.InvalidateMemory(vaddr, size);
+		m_buffer_cache.InvalidateMemory(vaddr, size, {Common::DirtyPageProvenance::Reason::Unmap});
 		return;
 	}
 	const auto unmap = [this, vaddr, size] {
@@ -230,7 +239,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			}
 			m_command_scheduler.WaitPriorityOperations(tick);
 		}
-		m_buffer_cache.InvalidateMemory(vaddr, size);
+		m_buffer_cache.InvalidateMemory(vaddr, size, {Common::DirtyPageProvenance::Reason::Unmap});
 		m_texture_cache.UnmapMemory(vaddr, size);
 		m_image_heap.UnmapMemory(vaddr, size);
 		std::lock_guard lock(m_mapped_ranges_mutex);
@@ -274,6 +283,8 @@ void RenderContext::RunGarbageCollector() {
 	m_texture_cache.RunGarbageCollector();
 	m_guest_image_heap.NextFrame();
 	m_buffer_cache.RunGarbageCollector();
+	m_pipeline_cache.SampleMemoryDiagnostics();
+	m_command_scheduler.SampleMemoryDiagnostics();
 }
 
 void RenderContext::AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id) {

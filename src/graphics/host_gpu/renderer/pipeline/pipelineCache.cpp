@@ -6,17 +6,22 @@
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/subsystemMemory.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/computeAhead.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/computeDispatchFastPath.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
+#include "graphics/host_gpu/renderer/pipeline/aheadMemoryReclaimer.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineAhead.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderPrecompile.h"
@@ -127,6 +132,65 @@ static std::vector<uint32_t> StageProgramKey(ShaderType stage, uint64_t hash,
 	    static_cast<uint32_t>(code_size),   static_cast<uint32_t>(back_code_size)};
 	key.insert(key.end(), static_key.begin(), static_key.end());
 	return key;
+}
+
+// Plan-only records are independent of driver-pipeline and specialization
+// success. Same build/profile store, separate key domain, exact key check.
+static uint64_t PlanOnlyKey(std::span<const uint32_t> key) {
+	return XXH3_64bits_withSeed(key.data(), key.size_bytes(), 0x504c414e4f4e4c59ull);
+}
+static bool LoadPlanOnly(Precompile::StageStore& store, const std::vector<uint32_t>& key,
+                         ShaderRecompiler::IR::ResourcePlan& plan) {
+	namespace IR = ShaderRecompiler::IR;
+	auto bytes   = store.Find(PlanOnlyKey(key));
+	if (!bytes) return false;
+	IR::Reader            reader {*bytes};
+	uint64_t              magic = 0;
+	std::vector<uint32_t> saved_key;
+	std::vector<uint8_t>  packed;
+	IR::IoAll(reader, magic, saved_key, packed);
+	if (!reader.ok || !reader.bytes.empty() || magic != 0x504c414e4f4e4c59ull || saved_key != key)
+		return false;
+	try {
+		Common::ScopedExitThrows throws;
+		IR::ResourcePlan         candidate;
+		if (!IR::LoadResourcePlan(packed, candidate)) return false;
+		plan = std::move(candidate);
+		return true;
+	} catch (const Common::ExitException&) {
+		return false;
+	}
+}
+static void SavePlanOnly(Precompile::StageStore* store, const std::vector<uint32_t>& key,
+                         const ShaderRecompiler::IR::ResourcePlan& plan, bool offline) {
+	namespace IR = ShaderRecompiler::IR;
+	if (!store || !store->Writing() || store->Contains(PlanOnlyKey(key))) return;
+	try {
+		Common::ScopedExitThrows throws;
+		auto                     packed = IR::SaveResourcePlan(plan);
+		if (packed.empty()) return;
+		uint64_t   magic = 0x504c414e4f4e4c59ull;
+		IR::Writer writer;
+		IR::IoAll(writer, magic, key, packed);
+		if (writer.ok) {
+			if (offline)
+				store->Append(PlanOnlyKey(key), writer.bytes);
+			else
+				(void)store->TryAppendAsync(PlanOnlyKey(key), std::move(writer.bytes));
+		}
+	} catch (const Common::ExitException&) {
+	}
+}
+
+static void AppendCalleeIdentity(std::vector<uint32_t>&                 key,
+                                 std::span<const std::vector<uint32_t>> callees) {
+	key.push_back(0x43414c4cu);
+	key.push_back(static_cast<uint32_t>(callees.size()));
+	for (const auto& callee: callees) {
+		const auto hash = XXH3_64bits(callee.data(), callee.size() * sizeof(uint32_t));
+		key.insert(key.end(), {static_cast<uint32_t>(callee.size()), static_cast<uint32_t>(hash),
+		                       static_cast<uint32_t>(hash >> 32)});
+	}
 }
 
 // A stage store record of this program: its plan bytes, SPIR-V and compiled info. False: none, or
@@ -260,6 +324,27 @@ bool DriverCacheFileWriter::Finish(size_t payload_size) {
 	return !error;
 }
 
+bool DriverCacheFileReader::Open(const std::filesystem::path& path, std::string_view signature) {
+	Close();
+	if (!m_file.Open(path, std::numeric_limits<uint32_t>::max())) return false;
+	const auto size = m_file.Size();
+	if (signature.size() > size || size - signature.size() <= sizeof(uint64_t) ||
+	    std::memcmp(m_file.Data(), signature.data(), signature.size()) != 0) {
+		Close();
+		return false;
+	}
+	uint64_t hash = 0;
+	std::memcpy(&hash, m_file.Data() + signature.size(), sizeof(hash));
+	const auto                     prefix = signature.size() + sizeof(hash);
+	const std::span<const uint8_t> payload(m_file.Data() + prefix, size_t(size - prefix));
+	if (XXH3_64bits(payload.data(), payload.size()) != hash) {
+		Close();
+		return false;
+	}
+	m_payload = payload;
+	return true;
+}
+
 bool ReadDriverCacheFile(const std::filesystem::path& path, std::string_view signature,
                          std::vector<uint8_t>& payload) {
 	payload.clear();
@@ -301,49 +386,44 @@ namespace {
 // other page takes TryReadBufferBacking as before. Page 0 is never kept (GuestRange treats address
 // 0 as no range).
 struct GuestPageReadCache {
-	static constexpr size_t Capacity = 16;
+	static constexpr size_t Sets = 16, Ways = 4;
 	struct Entry {
-		uint64_t       page    = 0;
+		uint64_t       page = 0, epoch = 0;
 		const uint8_t* backing = nullptr;
 	};
-	std::array<Entry, Capacity> entries {};
-	size_t                      count = 0;
-	size_t                      next  = 0;
-
-	void Clear() { count = next = 0; }
-	// True when the page is GPU-clean and the words were copied from its backing.
+	std::array<std::array<Entry, Ways>, Sets> entries {};
+	std::array<uint8_t, Sets>                 next {};
+	uint64_t                                  epoch = 1;
+	void                                      Clear() {
+		if (++epoch == 0) {
+			entries = {};
+			epoch   = 1;
+		}
+	}
 	bool Read(uint64_t address, std::span<uint32_t> values) {
-		const uint8_t* at = Locate(address, values.size_bytes());
-		if (at == nullptr) return false;
+		const auto* at = Locate(address, values.size_bytes());
+		if (!at) return false;
 		std::memcpy(values.data(), at, values.size_bytes());
 		return true;
 	}
-	// The backing bytes of [address, address + bytes) when they lie on one GPU-clean page, else
-	// nullptr.
 	const uint8_t* Locate(uint64_t address, size_t bytes) {
 		const auto page = address & ~(TRACKER_PAGE_SIZE - 1u);
-		if (page == 0 || bytes == 0 ||
-		    ((address + bytes - 1u) & ~(TRACKER_PAGE_SIZE - 1u)) != page) {
-			return nullptr;
-		}
-		const Entry* entry = nullptr;
-		for (size_t i = 0; i < count; i++) {
-			if (entries[i].page == page) {
-				entry = &entries[i];
+		if (!page || !bytes || bytes > TRACKER_PAGE_SIZE - (address - page)) return nullptr;
+		const auto number = page / TRACKER_PAGE_SIZE;
+		const auto index  = (number ^ (number >> 8u)) & (Sets - 1);
+		auto&      set    = entries[index];
+		for (const auto& entry: set)
+			if (entry.epoch == epoch && entry.page == page)
+				return entry.backing ? entry.backing + (address - page) : nullptr;
+		auto* slot = &set[next[index]++ % Ways];
+		for (auto& entry: set)
+			if (entry.epoch != epoch) {
+				slot = &entry;
 				break;
 			}
-		}
-		if (entry == nullptr) {
-			auto& slot = count < Capacity ? entries[count++] : entries[next++ % Capacity];
-			slot  = {.page = page,
-			         .backing =
-			             Libs::LibKernel::Memory::FindGpuCleanBacking(page, TRACKER_PAGE_SIZE)};
-			entry = &slot;
-		}
-		if (entry->backing == nullptr) {
-			return nullptr;
-		}
-		return entry->backing + (address - page);
+		*slot = {page, epoch,
+		         Libs::LibKernel::Memory::FindGpuCleanBacking(page, TRACKER_PAGE_SIZE)};
+		return slot->backing ? slot->backing + (address - page) : nullptr;
 	}
 };
 
@@ -360,10 +440,50 @@ bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t>
 	    cache != nullptr && cache->Read(address, values)) {
 		return true;
 	}
+	// A bulk descriptor table often lies in one contiguous, GPU-clean
+	// backing run. Prove the complete range before copying it; no cached
+	// pointer is retained across lookups. Noncontiguous or dirty ranges
+	// still use the authoritative sparse/readback path below.
+	static const bool bulk = [] {
+		const auto* v = std::getenv("KYTY_BULK_SHADER_READ");
+		return !v || v[0] != '0';
+	}();
+	if (bulk && userdata && values.size_bytes() >= TRACKER_PAGE_SIZE &&
+	    values.size_bytes() <= 4ull * 1024 * 1024 && Libs::Graphics::GuestGpu::IsGpuThread()) {
+		if (const auto* bytes =
+		        Libs::LibKernel::Memory::FindGpuCleanBacking(address, values.size_bytes())) {
+			std::memcpy(values.data(), bytes, values.size_bytes());
+			if (GpuActivity::enabled) {
+				GpuActivity::bulk_shader_read_hits.fetch_add(1, std::memory_order_relaxed);
+				GpuActivity::bulk_shader_read_bytes.fetch_add(values.size_bytes(),
+				                                              std::memory_order_relaxed);
+			}
+			return true;
+		}
+		if (GpuActivity::enabled)
+			GpuActivity::bulk_shader_read_fallbacks.fetch_add(1, std::memory_order_relaxed);
+	}
 	// Scalar and unformatted buffer dependencies use the same backing as native raw loads.
 	// Image synchronization belongs to formatted buffer bindings, not these reads.
 	return !values.empty() && Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(),
 	                                                                        values.size_bytes());
+}
+
+// A strict replay comparison can read the same clean backing bytes in
+// place. A refused span falls back to the normal authoritative reader.
+const uint32_t* PeekShaderGuestMemory(void* userdata, uint64_t address, size_t words) {
+	static const bool enabled = [] {
+		const auto* v = std::getenv("KYTY_SRT_PEEK_REPLAY");
+		return !v || v[0] != '0';
+	}();
+	if (!enabled || !userdata || !words || words > 1024 * 1024) return nullptr;
+	const auto bytes = words * 4u;
+	if (const auto* at = static_cast<GuestPageReadCache*>(userdata)->Locate(address, bytes))
+		return reinterpret_cast<const uint32_t*>(at);
+	if (bytes >= TRACKER_PAGE_SIZE && Libs::Graphics::GuestGpu::IsGpuThread())
+		return reinterpret_cast<const uint32_t*>(
+		    Libs::LibKernel::Memory::FindGpuCleanBacking(address, bytes));
+	return nullptr;
 }
 
 // The ahead scanner materializes a draw's or dispatch's resources before the GPU thread reaches it,
@@ -372,14 +492,74 @@ bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t>
 // read gives the same words through the page cache's clean-only reader: a page the GPU has written
 // refuses, and the draw materializes as before. The same program is the stage, shader hash and
 // static key, as Ahead::ready keys a plan both threads use.
+namespace Mem = Common::SubsystemMemory;
+namespace IR  = ShaderRecompiler::IR;
+
+static uint64_t ShaderInfoBytes(const IR::ShaderInfo& info) {
+	return Mem::Capacity(info.buffers) + Mem::Capacity(info.images) + Mem::Capacity(info.samplers) +
+	       Mem::Capacity(info.sampled_pairs) + Mem::Capacity(info.address_bases) +
+	       Mem::Capacity(info.inputs) + Mem::Capacity(info.outputs) +
+	       Mem::Capacity(info.user_data_registers) + Mem::Capacity(info.indirect_store_roots);
+}
+static uint64_t SpecializationBytes(const IR::ResourceSpecialization& spec) {
+	return Mem::Capacity(spec.buffers) + Mem::Capacity(spec.images) + Mem::Capacity(spec.samplers);
+}
+static uint64_t SnapshotBytes(const IR::ResourceSnapshot& snap) {
+	uint64_t bytes = Mem::Capacity(snap.buffers) + Mem::Capacity(snap.images) +
+	                 Mem::Capacity(snap.samplers) + Mem::Capacity(snap.flattened_srt) +
+	                 Mem::Capacity(snap.gpu_fills) + Mem::Capacity(snap.user_data) +
+	                 Mem::Capacity(snap.specialization_reads) + Mem::Capacity(snap.buffer_writes) +
+	                 Mem::Capacity(snap.buffer_write_ranges) + Mem::Capacity(snap.image_groups);
+	for (const auto& group: snap.image_groups)
+		bytes += Mem::Capacity(group);
+	for (const auto& range: snap.buffer_write_ranges)
+		bytes += Mem::Capacity(range);
+	return bytes;
+}
+static uint64_t PlanBytes(const IR::ResourcePlan& plan) {
+	uint64_t bytes = plan.value_storage.size() * sizeof(IR::Inst) +
+	                 Mem::Capacity(plan.memory_info) + Mem::Capacity(plan.descriptor_sources) +
+	                 Mem::Capacity(plan.selector_groups) + Mem::Capacity(plan.control_flow) +
+	                 Mem::HashPayload(plan.control_phi_predecessors) +
+	                 Mem::Capacity(plan.srt_reads) + Mem::Capacity(plan.srt_read_host) +
+	                 Mem::Capacity(plan.descriptor_fetch) + Mem::Capacity(plan.source_reads) +
+	                 ShaderInfoBytes(plan.info) + Mem::Capacity(plan.buffer_stores) +
+	                 Mem::Capacity(plan.srt_fill_address);
+	for (const auto& block: plan.control_flow)
+		bytes += Mem::Capacity(block.successors) + Mem::Capacity(block.sources) +
+		         Mem::Capacity(block.images) + Mem::Capacity(block.srt_reads);
+	for (const auto& [key, values]: plan.control_phi_predecessors)
+		bytes += Mem::Capacity(values);
+	for (const auto& store: plan.buffer_stores)
+		bytes += Mem::Capacity(store.values);
+	return bytes;
+}
+static uint64_t ScratchBytes(const IR::ResourcePlan& plan) {
+	uint64_t bytes = Mem::Capacity(plan.srt_scratch) + Mem::Capacity(plan.srt_output_index) +
+	                 Mem::Capacity(plan.srt_fills) + Mem::Capacity(plan.active_sources) +
+	                 Mem::Capacity(plan.active_images) + Mem::Capacity(plan.visited_blocks) +
+	                 Mem::Capacity(plan.reachable_blocks) + Mem::Capacity(plan.pending_blocks) +
+	                 Mem::Capacity(plan.material_keys) + Mem::Capacity(plan.selector_keys) +
+	                 Mem::Capacity(plan.trace.ops) + Mem::Capacity(plan.trace.immediates) +
+	                 Mem::Capacity(plan.trace.seeds) + Mem::Capacity(plan.trace.visited) +
+	                 Mem::Capacity(plan.trace.active) + Mem::Capacity(plan.trace.active_images) +
+	                 Mem::Capacity(plan.trace_values) + Mem::Capacity(plan.trace_ok);
+	for (const auto& ctx: plan.evaluation_contexts)
+		bytes += sizeof(ctx) + Mem::Capacity(ctx.values);
+	for (const auto& key: plan.selector_keys)
+		bytes += Mem::Capacity(key.values);
+	return bytes + IR::IndirectImageReuseBytes(plan);
+}
+
 struct AheadResult {
-	ShaderType                             stage = ShaderType::Unknown;
-	uint64_t                               hash  = 0;
-	std::vector<uint32_t>                  static_key, user_data, workgroup_counts, workgroup_size;
-	uint64_t                               shader_base = 0, indirect_args_address = 0;
-	bool                                   guest_image_heap = false;
-	ShaderRecompiler::IR::SrtReadLog       log;
-	ShaderRecompiler::IR::ResourceSnapshot resources;
+	uint64_t              retained_bytes = 0; // immutable while in the published result cache
+	ShaderType            stage          = ShaderType::Unknown;
+	uint64_t              hash           = 0;
+	std::vector<uint32_t> static_key, user_data, workgroup_counts, workgroup_size;
+	uint64_t              shader_base = 0, indirect_args_address = 0;
+	bool                  guest_image_heap = false;
+	ShaderRecompiler::IR::SrtReadLog             log;
+	ShaderRecompiler::IR::ResourceSnapshot       resources;
 	ShaderRecompiler::IR::ResourceSpecialization specialization;
 
 	static uint64_t Key(ShaderType stage, uint64_t hash, std::span<const uint32_t> static_key,
@@ -406,8 +586,36 @@ struct AheadResult {
 	}
 };
 
+static uint64_t AheadResultBytes(const AheadResult& r) {
+	return sizeof(r) + Mem::Capacity(r.static_key) + Mem::Capacity(r.user_data) +
+	       Mem::Capacity(r.workgroup_counts) + Mem::Capacity(r.workgroup_size) +
+	       r.log.HostStorageBytes() + SnapshotBytes(r.resources) +
+	       SpecializationBytes(r.specialization);
+}
+
 class AheadResults {
 public:
+	void StartReclaimer() {
+		if (AheadMemory::Enabled()) m_reclaimer.Start();
+	}
+	void StopReclaimer() { m_reclaimer.Stop(); }
+
+	void SampleMemoryDiagnostics() {
+		std::unique_lock lock(m_mutex, std::try_to_lock);
+		if (!lock.owns_lock()) return;
+
+		uint64_t queued = Mem::HashPayload(m_results) + Mem::HashPayload(m_passed) +
+		                  m_order.size() * sizeof(uint64_t);
+		for (const auto& [key, result]: m_results)
+			if (result) queued += AheadResultBytes(*result);
+		Mem::Set(Mem::AheadResults, queued, m_results.size());
+		if (!AheadMemory::Enabled()) {
+			uint64_t spent = Mem::Capacity(m_spent);
+			for (const auto& result: m_spent)
+				if (result) spent += AheadResultBytes(*result);
+			Mem::Set(Mem::AheadSpent, spent, m_spent.size());
+		}
+	}
 	void Publish(std::unique_ptr<AheadResult> result) {
 		const auto key = AheadResult::Key(result->stage, result->hash, result->static_key,
 		                                  result->user_data, result->shader_base,
@@ -417,13 +625,28 @@ public:
 		static thread_local std::vector<std::unique_ptr<AheadResult>> doomed;
 		{
 			std::lock_guard lock(m_mutex);
-			doomed.swap(m_spent);
+			if (!AheadMemory::Enabled()) doomed.swap(m_spent);
+			const auto     previous = m_results.find(key);
+			const uint64_t old_bytes =
+			    previous == m_results.end() ? 0 : previous->second->retained_bytes;
+			// Refuse only speculative snapshots, never live resources. Keep the
+			// old snapshot on a refused replacement and let live validation decide.
+			if (AheadMemory::Enabled()) {
+				const auto bytes = AheadResultBytes(*result);
+				if (!AheadMemory::Fits(m_queued_bytes - old_bytes, bytes, QueuedByteLimit)) {
+					Mem::Add(Mem::AheadDroppedResults, bytes);
+					return; // result is destroyed after the lock guard
+				}
+			}
 			auto& slot = m_results[key];
 			if (slot) {
 				Hold(*slot, -1);
+				m_queued_bytes -= slot->retained_bytes;
 				doomed.push_back(std::move(slot));
 			}
 			Hold(*result, 1);
+			result->retained_bytes = AheadMemory::Enabled() ? AheadResultBytes(*result) : 0;
+			m_queued_bytes += result->retained_bytes;
 			slot = std::move(result);
 			m_order.push_back(key);
 			// The oldest go first: the GPU thread takes a result within a frame or two, or never
@@ -431,6 +654,7 @@ public:
 			while (m_order.size() > Capacity) {
 				if (const auto found = m_results.find(m_order.front()); found != m_results.end()) {
 					Hold(*found->second, -1);
+					m_queued_bytes -= found->second->retained_bytes;
 					doomed.push_back(std::move(found->second));
 					m_results.erase(found);
 				}
@@ -467,6 +691,7 @@ public:
 			}
 			result = std::move(found->second);
 			Hold(*result, -1);
+			m_queued_bytes -= result->retained_bytes;
 			m_results.erase(found);
 			m_count.store(m_results.size(), std::memory_order_relaxed);
 		}
@@ -485,11 +710,15 @@ public:
 			std::swap(specialization, result->specialization);
 			std::swap(log, result->log);
 		}
-		// What is left of the result, and what it swapped out, is the scanner's to free (Publish):
-		// a result's dozens of small blocks cost the GPU thread more than a millisecond a frame at
-		// Marvel's Wolverine's Trask outpost.
-		std::lock_guard lock(m_mutex);
-		m_spent.push_back(std::move(result));
+		// After the swap, the result owns only retired CPU data, not the
+		// renderer's current snapshot. Reclaim independently of Publish.
+		if (AheadMemory::Enabled()) {
+			const auto bytes = AheadResultBytes(*result);
+			if (!m_reclaimer.TryEnqueue(result, bytes)) result.reset();
+		} else {
+			std::lock_guard lock(m_mutex);
+			m_spent.push_back(std::move(result));
+		}
 		return taken;
 	}
 	// The scanner, before it materializes: true when the GPU thread already passed this draw in the
@@ -525,9 +754,17 @@ private:
 	}
 	// shortcut: 8192 results, about a frame of the fight's materializations; raise it if taken
 	// results fall short of the scanner's.
-	static constexpr size_t Capacity    = 8192u;
-	size_t                  m_big_bytes = 0; // logs over 64 KB held, under the mutex
-	std::mutex              m_mutex;
+	static constexpr size_t             Capacity        = 8192u;
+	static constexpr uint64_t           QueuedByteLimit = 128ull << 20;
+	uint64_t                            m_queued_bytes  = 0;
+	AheadMemory::Reclaimer<AheadResult> m_reclaimer {
+	    64ull << 20, 512, [](const auto& stats) {
+		    Mem::Set(Mem::AheadSpent, stats.bytes, stats.count);
+		    Mem::Set(Mem::AheadReclaimed, stats.freed_bytes, stats.freed_count);
+		    Mem::Set(Mem::AheadInlineReclaim, stats.inline_bytes, stats.inline_count);
+	    }};
+	size_t     m_big_bytes = 0; // logs over 64 KB held, under the mutex
+	std::mutex m_mutex;
 	std::unordered_map<uint64_t, std::unique_ptr<AheadResult>> m_results;
 	std::deque<uint64_t>                                       m_order;
 	std::atomic<size_t>                                        m_count {0};
@@ -741,12 +978,20 @@ struct PipelineCache::ProgramCache {
 			// every time. So does every draw while the resident image heap is attached, which
 			// acquires its views as it materializes. A check that walked and found the draw changed
 			// hands its walk to the materialization.
-			const std::vector<uint32_t>* walked = nullptr;
-			if (HasCalls || runtime.image_heap != nullptr ||
-			    !read_log.Repeats(runtime, resource_plan, &walked)) {
+			const std::vector<uint32_t>* walked  = nullptr;
+			const bool                   repeats = [&] {
+				GpuActivity::DispatchTimer phase(&GpuActivity::DispatchCosts::program_repeat_ns);
+				return !HasCalls && runtime.image_heap == nullptr &&
+				       read_log.Repeats(runtime, resource_plan, &walked, PeekShaderGuestMemory);
+			}();
+			if (!repeats) {
 				const bool log = !HasCalls;
 				if (!log) read_log.Clear();
-				if (!log || runtime.image_heap != nullptr || !take(*this)) {
+				const bool taken = [&] {
+					GpuActivity::DispatchTimer phase(&GpuActivity::DispatchCosts::program_ahead_ns);
+					return log && runtime.image_heap == nullptr && take(*this);
+				}();
+				if (!taken) {
 					EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
 					    resource_plan, log ? read_log.Recording(runtime) : runtime, resources,
 					    specialization, walked));
@@ -755,18 +1000,27 @@ struct PipelineCache::ProgramCache {
 			}
 			// A repeated draw kept its specialization: the buffer table variant is chosen per call.
 			specialization.buffer_table = ShaderRecompiler::IR::BufferTableWanted(resource_plan);
-			for (auto& candidate: permutations) {
+			const auto matches          = [&](const Permutation& candidate) {
 				const auto& layout = candidate.program.bindings;
 				if (layout.push_data_start_dword !=
 				        ShaderRecompiler::IR::PushData::StartFor(push_data_cursor,
 				                                                 layout.ShaderDataDwords()) ||
 				    candidate.specialization != specialization) {
-					continue;
+					return false;
 				}
 				if constexpr (HasCalls) {
-					if (!std::ranges::equal(candidate.function_code, FunctionCode())) continue;
+					if (!std::ranges::equal(candidate.function_code, FunctionCode())) return false;
 				}
-				return &candidate;
+				return true;
+			};
+			// Retain an index, not an address into a reallocating vector.
+			if (last_permutation < permutations.size() && matches(permutations[last_permutation]))
+				return &permutations[last_permutation];
+			for (size_t i = 0; i < permutations.size(); ++i) {
+				if (i != last_permutation && matches(permutations[i])) {
+					last_permutation = i;
+					return &permutations[i];
+				}
 			}
 			return nullptr;
 		}
@@ -776,7 +1030,8 @@ struct PipelineCache::ProgramCache {
 		ShaderRecompiler::IR::ResourceSnapshot          resources;
 		ShaderRecompiler::IR::ResourceSpecialization    specialization;
 		std::vector<Permutation>                        permutations;
-		bool                                            skip_dispatch = false;
+		size_t                                          last_permutation = SIZE_MAX;
+		bool                                            skip_dispatch    = false;
 		ShaderRecompiler::IR::SrtReadLog                read_log;
 	};
 
@@ -803,7 +1058,12 @@ struct PipelineCache::ProgramCache {
 	                               ShaderRecompiler::TranslateResult            translated,
 	                               ShaderRecompiler::IR::ResourceSpecialization specialization,
 	                               uint32_t                  push_data_start_dword,
-	                               std::span<const uint32_t> function_code) {
+	                               std::span<const uint32_t> function_code,
+	                               const ShaderParams* persist_params, ShaderType persist_stage,
+	                               const std::vector<uint32_t>&              persist_static_key,
+	                               const ShaderRecompiler::IR::ResourcePlan* persist_plan) {
+		GpuActivity::DispatchTimer         compile_timer(&GpuActivity::DispatchCosts::compile_ns);
+		GpuActivity::Scope                 diagnostic(GpuActivity::ShaderCompile);
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 		                                         Common::DebugCounters::Counter::ShaderCompileNs,
 		                                         Common::DebugCounters::Peak::ShaderCompileNs);
@@ -823,12 +1083,42 @@ struct PipelineCache::ProgramCache {
 			LOGF("%s SPIR-V words=%" PRIu64 " wave_size=%u\n", options.dump_label,
 			     static_cast<uint64_t>(result.spirv.size()), options.wave_size);
 		}
+		auto compiled_info = std::move(result.program).TakeCompiledInfo();
+		// Live compilation is authoritative. Persist only a checked no-call
+		// program, using the same key and serialized layout as the offline store.
+		if (persist_params && persist_plan && owner && owner->m_stage_store &&
+		    owner->m_stage_store->Writing()) {
+			namespace IR       = ShaderRecompiler::IR;
+			const auto& params = *persist_params;
+			const auto  cursor = compiled_info.bindings.UsesPushData() ? push_data_start_dword
+			                                                           : IR::PushData::NoStart;
+			const auto  key    = Precompile::StageKey(
+			    persist_stage, params.hash, params.user_data_count, params.code.size(),
+			    params.back_code.size(), persist_static_key, cursor, specialization);
+			if (!owner->m_stage_store->Contains(key) &&
+			    Precompile::CodeHash(params.code, params.back_code) == params.hash) {
+				try {
+					Common::ScopedExitThrows throws;
+					auto                     plan = IR::SaveResourcePlan(*persist_plan);
+					if (!plan.empty()) {
+						IR::Writer writer;
+						IR::IoAll(writer, persist_stage, params.hash, persist_static_key, plan,
+						          result.spirv, compiled_info);
+						if (writer.ok)
+							(void)owner->m_stage_store->TryAppendAsync(key,
+							                                           std::move(writer.bytes));
+					}
+				} catch (const Common::ExitException&) {
+					// Cache failure cannot invalidate the live module.
+				}
+			}
+		}
 		const auto id = ++next_shader_id;
 		specialization_of.emplace(id, specialization);
 		return {
 		    .function_code  = {function_code.begin(), function_code.end()},
 		    .specialization = std::move(specialization),
-		    .program        = std::move(result.program).TakeCompiledInfo(),
+		    .program        = std::move(compiled_info),
 		    .handle         = {.id         = id,
 		                       .module     = module,
 		                       .spirv_hash = XXH3_64bits(result.spirv.data(),
@@ -854,14 +1144,19 @@ struct PipelineCache::ProgramCache {
 		lookup_key.hash            = params.hash;
 		lookup_key.user_data_count = params.user_data_count;
 		lookup_key.code_size       = static_cast<uint32_t>(params.code.size());
+		bool ahead_key_differs     = false;
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			auto keyed          = input_info;
 			keyed.async_compute = input_info.async_compute && QueueKeyed(params);
+			ahead_key_differs   = keyed.async_compute != input_info.async_compute;
 			BuildStageStaticKey(keyed, lookup_key.static_state);
 		} else {
 			BuildStageStaticKey(input_info, lookup_key.static_state);
 		}
-		auto entry = programs.find(lookup_key);
+		auto entry = [&]() -> decltype(programs)::iterator {
+			GpuActivity::DispatchTimer lookup(&GpuActivity::DispatchCosts::lookup_ns);
+			return programs.find(lookup_key);
+		}();
 		t_page_read_cache.Clear(); // valid within this lookup only
 		ShaderRecompiler::IR::SrtRuntime runtime {
 		    .user_data                  = user_data,
@@ -885,23 +1180,24 @@ struct PipelineCache::ProgramCache {
 			if (cached.call_source) {
 				source_changed = cached.RefreshCallSource(runtime);
 				if (!source_changed) {
-					permutation = cached.FindPermutation<true>(runtime, push_data_cursor,
-					                                           [](SourceEntry&) { return false; });
+					permutation = cached.template FindPermutation<true>(
+					    runtime, push_data_cursor, [](SourceEntry&) { return false; });
 				}
 			} else {
-				permutation = cached.FindPermutation<false>(
+				permutation = cached.template FindPermutation<false>(
 				    runtime, push_data_cursor, [&](SourceEntry& source) {
 					    if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-						    std::vector<uint32_t> static_key;
-						    BuildStageStaticKey(input_info, static_key);
-						    return ahead_results.Take(stage, params.hash, static_key, runtime,
-						                              source.resources, source.specialization,
-						                              source.read_log);
-					    } else {
-						    return ahead_results.Take(stage, params.hash, lookup_key.static_state,
-						                              runtime, source.resources,
-						                              source.specialization, source.read_log);
+						    if (ahead_key_differs) {
+							    std::vector<uint32_t> static_key;
+							    BuildStageStaticKey(input_info, static_key);
+							    return ahead_results.Take(stage, params.hash, static_key, runtime,
+							                              source.resources, source.specialization,
+							                              source.read_log);
+						    }
 					    }
+					    return ahead_results.Take(stage, params.hash, lookup_key.static_state,
+					                              runtime, source.resources, source.specialization,
+					                              source.read_log);
 				    });
 			}
 			if (permutation != nullptr) {
@@ -931,20 +1227,37 @@ struct PipelineCache::ProgramCache {
 				std::vector<uint32_t> ready_key;
 				BuildStageStaticKey(input_info, ready_key);
 				if (entry == programs.end()) {
-					if (auto plan = owner->TakeReadyPlan(stage, params.hash, ready_key)) {
+					GpuActivity::DispatchTimer plan_phase(
+					    &GpuActivity::DispatchCosts::program_plan_ns);
+					auto plan = owner->TakeReadyPlan(stage, params.hash, ready_key);
+					if (!plan && owner->m_stage_index_ready.load(std::memory_order_acquire)) {
+						auto stored = std::make_unique<ShaderRecompiler::IR::ResourcePlan>();
+						if (owner->StorePlan(stage, params, ready_key, options, *stored))
+							plan = std::move(stored);
+					}
+					if (plan) {
 						entry = programs.try_emplace(lookup_key, std::move(*plan), nullptr).first;
-						EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
-						    entry->second.resource_plan, runtime, entry->second.resources,
-						    entry->second.specialization));
+						if (!ShaderRecompiler::IR::MaterializeResources(
+						        entry->second.resource_plan, runtime, entry->second.resources,
+						        entry->second.specialization)) {
+							programs.erase(entry);
+							entry =
+							    programs.end(); // original live translation remains authoritative
+						}
 					}
 				}
 				std::vector<uint32_t>                    spirv;
 				ShaderRecompiler::IR::CompiledShaderInfo info;
-				if (entry != programs.end() &&
-				    owner->TakeReadyModule(stage, params.hash, ready_key,
-				                           entry->second.specialization, push_data_cursor, spirv,
-				                           info)) {
-					LOGF("Shader build: %s hash=0x%016" PRIx64 " from a worker\n", stage_name,
+				GpuActivity::DispatchTimer               module_phase(
+				    &GpuActivity::DispatchCosts::program_module_ns);
+				if ((entry != programs.end() &&
+				     owner->TakeReadyModule(stage, params.hash, ready_key,
+				                            entry->second.specialization, push_data_cursor, spirv,
+				                            info)) ||
+				    (entry != programs.end() &&
+				     owner->StoreModule(stage, params, ready_key, options, push_data_cursor,
+				                        entry->second.specialization, spirv, info, false))) {
+					LOGF("Shader build: %s hash=0x%016" PRIx64 " from prepared stage\n", stage_name,
 					     params.hash);
 					if (!ValidateShaderSpirv(options.dump_label, options.shader_hash, spirv,
 					                         options.profile->maintenance8)) {
@@ -975,8 +1288,10 @@ struct PipelineCache::ProgramCache {
 		}
 		DumpShaderOriginal(stage_name, options.shader_hash, params.code);
 		ShaderRecompiler::ShaderSource source;
-		if (entry == programs.end())
+		if (entry == programs.end()) {
+			GpuActivity::DispatchTimer phase(&GpuActivity::DispatchCosts::program_decode_ns);
 			source = ShaderRecompiler::PrepareShaderSource(params.code, options);
+		}
 		if (source.unsupported_call_pc != UINT32_MAX) {
 			PipelineCacheLog(
 			    "!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
@@ -993,24 +1308,92 @@ struct PipelineCache::ProgramCache {
 			ShaderRecompiler::RefreshShaderSource(source, runtime);
 			std::vector<uint32_t> ready_key;
 			BuildStageStaticKey(input_info, ready_key);
+			auto linked_index_key =
+			    StageProgramKey(stage, params.hash, params.user_data_count, params.code.size(),
+			                    params.back_code.size(), ready_key);
 			AppendLinkedKey(ready_key, source.linked->code);
-			if (auto plan = owner->TakeReadyPlan(stage, params.hash, ready_key)) {
-				plan->source_reads =
-				    source.reads; // the draw's reads, not the precompile's stand-in addresses
-				entry = programs
-				            .try_emplace(
-				                lookup_key, std::move(*plan),
-				                std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source)))
-				            .first;
-				EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
-				    entry->second.resource_plan, runtime, entry->second.resources,
-				    entry->second.specialization));
+			auto callees = CalleeShaders(source);
+			if (!callees.empty()) AppendCalleeIdentity(linked_index_key, callees);
+			auto linked_plan = owner->TakeReadyPlan(stage, params.hash, ready_key);
+			if (!linked_plan && owner->m_stage_store &&
+			    Precompile::CodeHash(params.code, params.back_code) == params.hash) {
+				auto       stored = std::make_unique<ShaderRecompiler::IR::ResourcePlan>();
+				const auto key =
+				    StageProgramKey(stage, params.hash, params.user_data_count, params.code.size(),
+				                    params.back_code.size(), ready_key);
+				bool loaded = LoadPlanOnly(*owner->m_stage_store, key, *stored);
+				if (!loaded && !callees.empty() &&
+				    owner->m_stage_index_ready.load(std::memory_order_acquire)) {
+					const auto  found = owner->m_stage_index.find(linked_index_key);
+					StoredStage saved;
+					if (found != owner->m_stage_index.end() &&
+					    ReadStoredStage(*owner->m_stage_store, found->second, stage, params.hash,
+					                    ready_key, saved)) {
+						try {
+							Common::ScopedExitThrows throws;
+							loaded = ShaderRecompiler::IR::LoadResourcePlan(saved.plan, *stored);
+						} catch (const Common::ExitException&) {
+						}
+					}
+				}
+				if (loaded) {
+					linked_plan = std::move(stored);
+					std::printf("SHADER_PLAN linked disk reuse: 0x%016" PRIx64 "\n", params.hash);
+				}
+			}
+			ShaderRecompiler::IR::ResourceSnapshot       linked_resources;
+			ShaderRecompiler::IR::ResourceSpecialization linked_specialization;
+			if (linked_plan) {
+				linked_plan->source_reads = source.reads;
+				if (!ShaderRecompiler::IR::MaterializeResources(
+				        *linked_plan, runtime, linked_resources, linked_specialization))
+					linked_plan.reset();
+			}
+			if (auto plan = std::move(linked_plan)) {
+				entry                        = programs
+				                                   .try_emplace(
+				                                       lookup_key, std::move(*plan),
+				                                       std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source)))
+				                                   .first;
+				entry->second.resources      = std::move(linked_resources);
+				entry->second.specialization = std::move(linked_specialization);
 				std::vector<uint32_t>                    spirv;
 				ShaderRecompiler::IR::CompiledShaderInfo info;
+				const auto                               from_store = [&] {
+					if (!owner->m_stage_store || callees.empty() ||
+					    Precompile::CodeHash(params.code, params.back_code) != params.hash)
+						return false;
+					Precompile::StageRecord record {.stage           = stage,
+					                                .shader_hash     = params.hash,
+					                                .user_data_count = params.user_data_count,
+					                                .callees         = callees,
+					                                .input = Precompile::RecordedInput(input_info),
+					                                .push_data_cursor = push_data_cursor,
+					                                .specialization = entry->second.specialization};
+					record.code.resize(params.code.size());
+					record.back_code.resize(params.back_code.size());
+					StoredStage saved;
+					bool        found = ReadStoredStage(*owner->m_stage_store, record.Key(), stage,
+					                                    params.hash, ready_key, saved);
+					if (!found && push_data_cursor != ShaderRecompiler::IR::PushData::NoStart) {
+						record.push_data_cursor = ShaderRecompiler::IR::PushData::NoStart;
+						found = ReadStoredStage(*owner->m_stage_store, record.Key(), stage,
+						                        params.hash, ready_key, saved);
+					}
+					if (!found || saved.info.bindings.push_data_start_dword !=
+					                  ShaderRecompiler::IR::PushData::StartFor(
+					                      push_data_cursor, saved.info.bindings.ShaderDataDwords()))
+						return false;
+					spirv = std::move(saved.spirv);
+					info  = std::move(saved.info);
+					std::printf("SHADER_MODULE linked disk reuse: 0x%016" PRIx64 "\n", params.hash);
+					return true;
+				};
 				if (owner->TakeReadyModule(stage, params.hash, ready_key,
 				                           entry->second.specialization, push_data_cursor, spirv,
-				                           info)) {
-					LOGF("Shader build: %s hash=0x%016" PRIx64 " with calls from a worker\n",
+				                           info) ||
+				    from_store()) {
+					LOGF("Shader build: %s hash=0x%016" PRIx64 " with calls from prepared stage\n",
 					     stage_name, params.hash);
 					if (!ValidateShaderSpirv(options.dump_label, options.shader_hash, spirv,
 					                         options.profile->maintenance8)) {
@@ -1047,35 +1430,50 @@ struct PipelineCache::ProgramCache {
 		}
 		auto* current = entry == programs.end() ? &source : entry->second.call_source.get();
 		ShaderRecompiler::TranslateResult translated;
-		if (current != nullptr) {
-			if (!current->calls.empty()) {
-				if (entry == programs.end())
-					ShaderRecompiler::RefreshShaderSource(*current, runtime);
-				translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
-				translated.program.source_reads = current->reads;
+		{
+			GpuActivity::DispatchTimer translation(&GpuActivity::DispatchCosts::translate_ns);
+			if (current != nullptr) {
+				if (!current->calls.empty()) {
+					if (entry == programs.end())
+						ShaderRecompiler::RefreshShaderSource(*current, runtime);
+					translated =
+					    ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
+					translated.program.source_reads = current->reads;
+				} else {
+					translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
+				}
 			} else {
-				translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
+				translated = ShaderRecompiler::TranslateProgram(params.code, options);
 			}
-		} else {
-			translated = ShaderRecompiler::TranslateProgram(params.code, options);
 		}
 		if (entry == programs.end()) {
-			auto retained =
+			GpuActivity::DispatchTimer phase(&GpuActivity::DispatchCosts::program_extract_ns);
+			auto                       retained =
 			    !source.calls.empty()
 			        ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
 			        : nullptr;
-			entry = programs
-			            .try_emplace(lookup_key,
-			                         ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
-			                         std::move(retained))
-			            .first;
+			const auto started  = GpuActivity::NowNs();
+			auto       plan     = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+			const auto duration = GpuActivity::NowNs() - started;
+			if (owner && (retained || duration >= 20000000) &&
+			    Precompile::CodeHash(params.code, params.back_code) == params.hash) {
+				std::vector<uint32_t> key;
+				BuildStageStaticKey(input_info, key);
+				if (retained) AppendLinkedKey(key, retained->linked->code);
+				SavePlanOnly(owner->m_stage_store.get(),
+				             StageProgramKey(stage, params.hash, params.user_data_count,
+				                             params.code.size(), params.back_code.size(), key),
+				             plan, false);
+			}
+			entry = programs.try_emplace(lookup_key, std::move(plan), std::move(retained)).first;
 			EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(entry->second.resource_plan,
 			                                                    runtime, entry->second.resources,
 			                                                    entry->second.specialization));
 		} else if (source_changed) {
+			GpuActivity::DispatchTimer phase(&GpuActivity::DispatchCosts::program_extract_ns);
 			entry->second.resource_plan =
 			    ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
-			if (const auto* permutation = entry->second.FindPermutation<true>(
+			if (const auto* permutation = entry->second.template FindPermutation<true>(
 			        runtime, push_data_cursor, [](SourceEntry&) { return false; })) {
 				input_info.stage = {.program   = &permutation->program,
 				                    .resources = &entry->second.resources};
@@ -1085,10 +1483,18 @@ struct PipelineCache::ProgramCache {
 		}
 		// The GPU thread compiles this itself: a precompile still running is needed now, not in the
 		// background.
-		if (owner != nullptr && owner->m_precompiler != nullptr) owner->m_precompiler->Hurry();
+		if (owner != nullptr && owner->m_precompiler != nullptr) {
+			const auto* hurry = std::getenv("KYTY_PRECOMPILE_HURRY");
+			if (hurry && hurry[0] != '0') owner->m_precompiler->Hurry();
+		}
+		std::vector<uint32_t> persist_key;
+		const bool persist = owner && owner->m_stage_store && owner->m_stage_store->Writing() &&
+		                     entry->second.call_source == nullptr;
+		if (persist) BuildStageStaticKey(input_info, persist_key);
 		entry->second.permutations.push_back(CompilePermutation(
 		    stage_name, options, std::move(translated), entry->second.specialization,
-		    push_data_cursor, entry->second.FunctionCode()));
+		    push_data_cursor, entry->second.FunctionCode(), persist ? &params : nullptr, stage,
+		    persist_key, persist ? &entry->second.resource_plan : nullptr));
 		const auto& permutation = entry->second.permutations.back();
 		input_info.stage = {.program = &permutation.program, .resources = &entry->second.resources};
 		if (entry->second.call_source == nullptr) {
@@ -1143,7 +1549,8 @@ struct PipelineCache::ProgramCache {
 	            const ShaderRecompiler::IR::ResourceSpecialization& specialization,
 	            const ShaderProgram& handle, std::vector<std::vector<uint32_t>> callees = {}) {
 		if (journal == nullptr) return;
-		const auto*             program = input_info.stage.program;
+		GpuActivity::DispatchTimer phase(&GpuActivity::DispatchCosts::program_record_ns);
+		const auto*                program = input_info.stage.program;
 		Precompile::StageRecord record {.stage           = stage,
 		                                .shader_hash     = params.hash,
 		                                .user_data_count = params.user_data_count,
@@ -1306,15 +1713,23 @@ void PipelineCache::InitializeDriverCache() {
 	} else {
 		PipelineCacheLog("Vulkan pipeline cache: initializing {}", path);
 	}
-	std::vector<uint8_t> initial_data;
+	const auto            started = Common::MemoryDiagnostics::SteadyMs();
+	DriverCacheFileReader reader;
+	std::vector<uint8_t>  legacy_data;
+	const char*           option = std::getenv("KYTY_PIPELINE_CACHE_MMAP");
+	const bool            mapped = option == nullptr || std::string_view(option) != "0";
+	const auto signature         = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
 	if (cache_exists &&
-	    !ReadDriverCacheFile(m_driver_cache_path,
-	                         DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties()),
-	                         initial_data)) {
-		PipelineCacheLog("Vulkan pipeline cache: invalidating {} (driver, data or size mismatch)",
-		                 path);
+	    !(mapped ? reader.Open(m_driver_cache_path, signature)
+	             : ReadDriverCacheFile(m_driver_cache_path, signature, legacy_data))) {
+		PipelineCacheLog(
+		    "Vulkan pipeline cache: invalidating {} (driver, data, size or read mismatch)", path);
 	}
-
+	auto       initial_data = mapped ? reader.Payload() : std::span<const uint8_t>(legacy_data);
+	const auto validated_ms = Common::MemoryDiagnostics::SteadyMs() - started;
+	Mem::Live  input_memory, mapped_memory;
+	input_memory.Start(Mem::DriverCacheInput, legacy_data.capacity());
+	if (mapped) mapped_memory.Start(Mem::DriverCacheMappedInput, initial_data.size());
 	vk::PipelineCacheCreateInfo create {};
 	create.initialDataSize = initial_data.size();
 	create.pInitialData    = initial_data.empty() ? nullptr : initial_data.data();
@@ -1322,7 +1737,9 @@ void PipelineCache::InitializeDriverCache() {
 	if (result != vk::Result::eSuccess && !initial_data.empty()) {
 		PipelineCacheLog("Vulkan pipeline cache: driver rejected {} ({}); starting empty", path,
 		                 vk::to_string(result));
-		initial_data.clear();
+		initial_data = {};
+		reader.Close();
+		mapped_memory.Clear();
 		create.initialDataSize = 0;
 		create.pInitialData    = nullptr;
 		result = m_graphics.device.createPipelineCache(&create, nullptr, &m_driver_cache);
@@ -1333,9 +1750,15 @@ void PipelineCache::InitializeDriverCache() {
 		return;
 	}
 	m_driver_cache_loaded_bytes = initial_data.size();
-	if (!initial_data.empty()) {
+	const auto driver_ms        = Common::MemoryDiagnostics::SteadyMs() - started - validated_ms;
+	reader.Close();
+	mapped_memory.Clear();
+	Mem::Set(Mem::DriverCacheSerialized, m_driver_cache_loaded_bytes, 1);
+	PipelineCacheLog("Vulkan pipeline cache: input={} validate_ms={} driver_ms={}",
+	                 mapped ? "mapped" : "heap", validated_ms, driver_ms);
+	if (m_driver_cache_loaded_bytes != 0) {
 		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
-		                 static_cast<double>(initial_data.size()) / 1'000'000.0, path);
+		                 static_cast<double>(m_driver_cache_loaded_bytes) / 1'000'000.0, path);
 	} else {
 		PipelineCacheLog("Vulkan pipeline cache: initialized empty");
 	}
@@ -1345,7 +1768,12 @@ void PipelineCache::CheckpointDriverCache() {
 	if (m_driver_cache == nullptr) {
 		return;
 	}
-	m_driver_cache_dirty = true;
+	m_driver_cache_dirty                = true;
+	static const bool save_on_exit_only = [] {
+		const char* value = std::getenv("KYTY_CACHE_SAVE_ON_EXIT_ONLY");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	if (save_on_exit_only) return;
 	if (std::chrono::steady_clock::now() < m_next_driver_cache_save) {
 		return;
 	}
@@ -1414,6 +1842,7 @@ std::function<void()> PipelineCache::SnapshotDriverCache() {
 	}
 	// Pipelines made from here on mark the cache dirty again; a failed write keeps it dirty.
 	m_driver_cache_dirty = false;
+	Mem::Set(Mem::DriverCacheSerialized, size, 1);
 	return [this, writer = std::move(writer), size, path = m_driver_cache_path,
 	        marked = std::move(marked)]() mutable {
 		if (!writer->Finish(size)) {
@@ -1499,17 +1928,29 @@ public:
 		// the draw's on the take.
 		if (!record.callees.empty()) AppendLinkedKey(static_key, source.linked->code);
 		// The reuse store: the GPU thread's lookup of this permutation takes the plan and module
-		// (Ahead::ready).
-		if (keep)
-			m_cache.NoteReadyPlan(record.stage, record.shader_hash, static_key, translated.program);
-		// The stage store (the launcher's precompile): the plan as the reuse store takes it. A plan
-		// that cannot be extracted or stored leaves the stage to be translated again on start.
+		// (Ahead::ready). The stage store (the launcher's precompile): the plan as the reuse store
+		// takes it. A plan that cannot be extracted or stored leaves the stage to be translated
+		// again on start.
 		std::vector<uint8_t> plan;
-		if (store != nullptr && store->Writing()) {
+		if (keep || (store != nullptr && store->Writing())) {
 			try {
 				Common::ScopedExitThrows throws;
-				plan = ShaderRecompiler::IR::SaveResourcePlan(
-				    ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
+				const auto               started = GpuActivity::NowNs();
+				auto extracted      = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+				const auto duration = GpuActivity::NowNs() - started;
+				if (!record.callees.empty() || duration >= 20000000) {
+					SavePlanOnly(store,
+					             StageProgramKey(record.stage, record.shader_hash,
+					                             record.user_data_count, record.code.size(),
+					                             record.back_code.size(), static_key),
+					             extracted, Config::PrecompileOnly());
+				}
+				if (store && store->Writing())
+					plan = ShaderRecompiler::IR::SaveResourcePlan(extracted);
+				if (keep)
+					m_cache.NoteReadyPlan(
+					    record.stage, record.shader_hash, static_key,
+					    std::make_unique<ShaderRecompiler::IR::ResourcePlan>(std::move(extracted)));
 			} catch (const Common::ExitException& error) {
 				LOGF("SHADER_PRECOMPILE stage store: no plan of %016" PRIx64 ": %s\n", record.Key(),
 				     error.message.c_str());
@@ -1685,7 +2126,20 @@ void PipelineCache::InitializePrecompile() {
 	        StageStoreHeader(properties, m_program_cache->profile, m_graphics.SplitsFragmentSet());
 	    !header.empty()) {
 		m_stage_store = std::make_unique<Precompile::StageStore>();
-		if (m_stage_store->Open(with(".stages"), header, Config::PrecompileOnly())) {
+		// Open the existing offline store read-only first, preserving it across builds.
+		// A matching gameplay sidecar accepts background-compiled stage records.
+		bool opened = m_stage_store->Open(with(".stages"), header, false);
+		if (opened) {
+			m_stage_store = std::make_unique<Precompile::StageStore>();
+			opened        = m_stage_store->Open(with(".stages"), header, true);
+		}
+		if (!opened) {
+			m_stage_store = std::make_unique<Precompile::StageStore>();
+			const auto suffix =
+			    fmt::format(".live-{:016x}.stages", XXH3_64bits(header.data(), header.size()));
+			opened = m_stage_store->Open(with(suffix.c_str()), header, true);
+		}
+		if (opened) {
 			PipelineCacheLog("SHADER_PRECOMPILE stage store: {} stages, {:.1f} MB{}",
 			                 m_stage_store->Size(),
 			                 static_cast<double>(m_stage_store->Bytes()) / 1'000'000.0,
@@ -1753,16 +2207,20 @@ void PipelineCache::InitializePrecompile() {
 		m_program_cache->recorded.insert(record.Key());
 	// The Ahead workers take what the launcher's precompile translated (StorePlan, StoreModule)
 	// instead of translating it in play. Records with callees aren't built ahead.
-	if (m_stage_store != nullptr && !m_stage_store->Writing()) {
+	if (m_stage_store != nullptr) {
 		for (const auto& record: journal.stages) {
-			if (!record.callees.empty() || record.code.empty()) continue;
+			if (record.code.empty()) continue;
 			std::vector<uint32_t> static_key;
 			std::visit([&](const auto& info) { BuildStageStaticKey(info, static_key); },
 			           record.input);
-			m_stage_index.try_emplace(StageProgramKey(record.stage, record.shader_hash,
-			                                          record.user_data_count, record.code.size(),
-			                                          record.back_code.size(), static_key),
-			                          record.Key());
+			const auto key = record.Key();
+			auto       program_key =
+			    StageProgramKey(record.stage, record.shader_hash, record.user_data_count,
+			                    record.code.size(), record.back_code.size(), static_key);
+			if (!record.callees.empty()) AppendCalleeIdentity(program_key, record.callees);
+			const auto [it, inserted] = m_stage_index.try_emplace(std::move(program_key), key);
+			if (!inserted && !m_stage_store->Contains(it->second) && m_stage_store->Contains(key))
+				it->second = key;
 		}
 		m_stage_index_ready.store(true, std::memory_order_release);
 		PipelineCacheLog("SHADER_PRECOMPILE stage store: {} programs for the Ahead workers",
@@ -1778,13 +2236,13 @@ void PipelineCache::InitializePrecompile() {
 	if (journal.stages.empty()) return;
 	Precompile::Options options;
 	// shortcut: a quarter of the threads, 1-6, below normal priority: the game keeps its cores.
-	options.threads = std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 6u);
+	options.threads = StartupWorkerCount(std::thread::hardware_concurrency());
 	if (const char* threads = std::getenv("KYTY_PRECOMPILE_THREADS"); threads != nullptr) {
 		options.threads =
 		    std::clamp(static_cast<uint32_t>(std::strtoul(threads, nullptr, 10)), 1u, 64u);
 	}
 	const char* reuse = std::getenv("KYTY_PRECOMPILE_REUSE");
-	options.reuse     = reuse == nullptr || reuse[0] != '0';
+	options.reuse     = reuse != nullptr && reuse[0] != '0';
 	// The GPU thread takes the pipelines the workers created (driver-cache hits for warm ones)
 	// instead of creating each again at its first draw: a scene cut's burst of new pipelines cost
 	// it 150-200 ms a frame (session 14).
@@ -1796,10 +2254,8 @@ void PipelineCache::InitializePrecompile() {
 		m_precompile_compiler->ready_max =
 		    value == 0 ? std::numeric_limits<size_t>::max() : static_cast<size_t>(value);
 	}
-	options.inflight              = m_inflight_path;
-	options.suspects              = Precompile::LoadSuspects(m_inflight_path, m_suspects_path);
-	options.pair_vertex_shaders   = PairedVertexShaders(title_id);
-	options.predict_volume_pixels = PredictsVolumePixels(title_id);
+	options.inflight = m_inflight_path;
+	options.suspects = Precompile::LoadSuspects(m_inflight_path, m_suspects_path);
 	Precompile::RegisterInflightCleanup(m_inflight_path);
 	m_precompiler = std::make_unique<Precompile::Precompiler>(
 	    *m_precompile_compiler, std::move(options), std::move(journal), m_warm.get());
@@ -1982,10 +2438,13 @@ int PipelineCache::RunPrecompileOnly() {
 	Precompile::MigrateBufferTable(journal);
 	journal.Dedupe();
 	Precompile::Options options;
-	options.threads               = Config::GetPrecompileThreads() != 0
-	                                    ? Config::GetPrecompileThreads()
-	                                    : std::max(1u, std::thread::hardware_concurrency());
-	options.only                  = true;
+	options.threads = Config::GetPrecompileThreads() != 0
+	                      ? Config::GetPrecompileThreads()
+	                      : std::max(1u, std::thread::hardware_concurrency());
+	options.only    = true;
+	if (m_stage_store && m_stage_store->Writing()) {
+		options.has_persisted_stage = [this](uint64_t key) { return m_stage_store->Contains(key); };
+	}
 	options.inflight              = m_inflight_path;
 	options.suspects              = Precompile::LoadSuspects(m_inflight_path, m_suspects_path);
 	options.pair_vertex_shaders   = PairedVertexShaders(info.title_id);
@@ -2386,10 +2845,19 @@ static bool IsRayTracingShader(const ShaderParams& params) {
 	static constexpr std::array<uint64_t, 2> ProPasses {0x9e63fd0fcf1cf261ull,
 	                                                    0xc0e04a22ed3c93abull};
 	// The GPU thread and the ahead workers both ask.
-	static std::mutex                         mutex;
-	static std::unordered_map<uint64_t, bool> known;
-	if (std::scoped_lock lock {mutex}; known.contains(params.hash)) {
-		return known[params.hash];
+	static std::mutex                                           mutex;
+	static std::unordered_map<uint64_t, bool>                   known;
+	thread_local ComputeDispatchFastPath::ClassificationCache<> local;
+	const bool fast = ComputeDispatchFastPath::Enabled();
+	if (fast) {
+		if (const auto cached = local.Find(params.hash)) return *cached;
+	}
+	{
+		std::scoped_lock lock {mutex};
+		if (const auto found = known.find(params.hash); found != known.end()) {
+			if (fast) local.Store(params.hash, found->second);
+			return found->second;
+		}
 	}
 	// Decoded without the lock: reading the code can fault, and the fault's read back waits for the
 	// GPU thread, which then must not be waiting for this lock (a freeze after the logos).
@@ -2408,11 +2876,13 @@ static bool IsRayTracingShader(const ShaderParams& params) {
 	const bool allowed = ray_tracing && RayTracingAllowed(params.hash);
 	ray_tracing &= !allowed;
 	std::scoped_lock lock {mutex};
-	if (known.try_emplace(params.hash, ray_tracing).second && (ray_tracing || allowed)) {
+	const auto [entry, inserted] = known.try_emplace(params.hash, ray_tracing);
+	if (inserted && (ray_tracing || allowed)) {
 		LOGF("Ray tracing: compute shader 0x%016" PRIx64 " %s\n", params.hash,
 		     allowed ? "runs (KYTY_RT)" : "is skipped");
 	}
-	return ray_tracing;
+	if (fast) local.Store(params.hash, entry->second);
+	return fast ? entry->second : ray_tracing;
 }
 
 ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
@@ -2420,7 +2890,10 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
                                                ShaderComputeInputInfo&      input_info) {
 	if (!m_precompile_started) StartPrecompile();
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
-	const auto params             = PrepareProgram(regs, sh, input_info);
+	const auto params             = [&] {
+		GpuActivity::DispatchTimer phase(&GpuActivity::DispatchCosts::program_params_ns);
+		return PrepareProgram(regs, sh, input_info);
+	}();
 	if (IsRayTracingShader(params)) return {};
 	input_info.lds_storage =
 	    input_info.lds_size_dwords * 4u >
@@ -2521,7 +2994,10 @@ struct PipelineCache::Ahead {
 		std::mutex walk; // MaterializeResources: the plan's scratch is its own
 		ShaderRecompiler::IR::ResourcePlan plan; // set once, before translation is Ready
 		std::shared_ptr<ShaderRecompiler::TranslateResult> translated; // until a job takes it
-		uint32_t handed = 0; // draws handed over and not prepared yet
+		uint64_t                                           diagnostic_plan_bytes = 0;
+		uint64_t                                           retained_plan_bytes = 0, walks = 0;
+		bool     budget_disabled = false; // under walk; stable Program identity remains
+		uint32_t handed          = 0;     // draws handed over and not prepared yet
 		std::vector<ShaderRecompiler::IR::ResourceSpecialization> built;
 		// A pixel shader: each specialization with the vertex shader and pass it was built for; a
 		// pixel shader drawn again under another vertex shader or pass needs another pipeline.
@@ -2569,11 +3045,17 @@ struct PipelineCache::Ahead {
 	struct ReadyProgram {
 		std::unique_ptr<ShaderRecompiler::IR::ResourcePlan> plan; // until the GPU thread takes it
 		bool                                                planned = false;
-		std::vector<ReadyModule>                            modules;
+		uint64_t                 plan_bytes = 0; // only retained, never live plans
+		std::vector<ReadyModule> modules;
 	};
 	std::map<std::tuple<ShaderType, uint64_t, std::vector<uint32_t>>, ReadyProgram>
 	                                 ready; // stage, hash, static key
-	uint64_t                         ready_words = 0;
+	uint64_t                         ready_words      = 0;
+	uint64_t                         ready_plan_bytes = 0, ready_packed_bytes = 0;
+	static constexpr uint64_t        ReadyPlanLimit       = 256ull << 20;
+	static constexpr uint64_t        PerAheadProgramLimit = 16ull << 20;
+	AheadMemory::RetainedBudget      retained_plans {384ull << 20};
+	static constexpr uint64_t        ReadyPackedLimit = 256ull << 20;
 	std::mutex                       mutex;
 	std::condition_variable          changed;
 	std::deque<std::shared_ptr<Job>> jobs;
@@ -2641,6 +3123,14 @@ struct PipelineCache::Ahead {
 		}
 		{
 			std::lock_guard lock(mutex);
+			if (supported && AheadMemory::Enabled()) {
+				const auto bytes = PlanBytes(plan) + ScratchBytes(plan);
+				if (bytes > PerAheadProgramLimit || !retained_plans.Replace(0, bytes)) {
+					supported = false;
+					Mem::Add(Mem::AheadDroppedReadyPlans, bytes);
+				} else
+					program.retained_plan_bytes = bytes;
+			}
 			if (supported) {
 				program.plan       = std::move(plan);
 				program.translated = std::move(translated);
@@ -2657,10 +3147,10 @@ struct PipelineCache::Ahead {
 	// A translated program's specialization for these registers. Two threads may ask at once. The
 	// materialization goes to results, for the GPU thread (AheadResults), under stage, hash and
 	// static_key.
-	static bool Specialize(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime,
-	                       ShaderRecompiler::IR::ResourceSpecialization& specialization,
-	                       AheadResults& results, ShaderType stage, uint64_t hash,
-	                       std::span<const uint32_t> static_key) {
+	bool Specialize(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime,
+	                ShaderRecompiler::IR::ResourceSpecialization& specialization,
+	                AheadResults& results, ShaderType stage, uint64_t hash,
+	                std::span<const uint32_t> static_key) {
 		if (results.Passed(AheadResult::Key(stage, hash, static_key, runtime.user_data,
 		                                    runtime.shader_base, runtime.workgroup_counts,
 		                                    runtime.indirect_args_address))) {
@@ -2668,11 +3158,77 @@ struct PipelineCache::Ahead {
 		}
 		auto result = std::make_unique<AheadResult>();
 		{
-			std::lock_guard walk(program.walk);
-			if (!ShaderRecompiler::IR::MaterializeResources(
-			        program.plan,
-			        result->log.Recording(runtime, ShaderRecompiler::IR::SrtReadLog::MaxAheadWords),
-			        result->resources, specialization)) {
+			std::unique_lock walk(program.walk);
+			if (program.budget_disabled) return false;
+			bool srt_refresh_failed = false;
+			bool materialized       = false;
+			try {
+				materialized = ShaderRecompiler::IR::MaterializeResources(
+				    program.plan,
+				    result->log.Recording(runtime, ShaderRecompiler::IR::SrtReadLog::MaxAheadWords),
+				    result->resources, specialization, nullptr, &srt_refresh_failed);
+			} catch (...) {
+				// Failure cannot retain an arbitrarily large speculative
+				// scratch allocation. Live materialization is independent.
+				if (AheadMemory::Enabled()) {
+					if (!retained_plans.Replace(program.retained_plan_bytes, 0))
+						EXIT("speculative plan accounting underflow");
+					program.retained_plan_bytes = 0;
+					program.budget_disabled     = true;
+					program.plan                = IR::ResourcePlan {};
+					walk.unlock();
+					std::lock_guard lock(mutex);
+					program.translated.reset();
+					program.translation.SetUnsupported();
+				}
+				throw;
+			}
+			if (AheadMemory::Enabled() && (!materialized || (++program.walks % 16) == 1)) {
+				const auto bytes = PlanBytes(program.plan) + ScratchBytes(program.plan);
+				if (bytes > PerAheadProgramLimit ||
+				    !retained_plans.Replace(program.retained_plan_bytes, bytes)) {
+					if (!retained_plans.Replace(program.retained_plan_bytes, 0))
+						EXIT("speculative plan accounting underflow");
+					program.retained_plan_bytes = 0;
+					program.budget_disabled     = true;
+					program.plan                = IR::ResourcePlan {};
+					Mem::Add(Mem::AheadDroppedReadyPlans, bytes);
+					walk.unlock();
+					// No nested walk -> queue mutex while sampling. All
+					// queued job pointers remain valid; only optional IR
+					// is discarded and future speculation is refused.
+					std::lock_guard lock(mutex);
+					program.translated.reset();
+					program.translation.SetUnsupported();
+					return false;
+				}
+				program.retained_plan_bytes = bytes;
+			}
+			if (!materialized) {
+				if (srt_refresh_failed) {
+					// Ahead reads are speculative: the address or its backing may
+					// not exist until the GPU reaches this packet. Never publish
+					// this snapshot, substitute zeros, or block on the GPU here.
+					// Keep genuine/unexplained refresh failures visible.
+					if (const auto& read = result->log.FirstFailedRead(); read) {
+						std::fprintf(
+						    stderr,
+						    "shader ahead deferred: stage=%s hash=0x%016" PRIx64
+						    " base=0x%016" PRIx64 " unavailable_read=0x%016" PRIx64
+						    " words=%zu strict=%d srt_reads=%zu; live specialization required\n",
+						    StageNames(stage).second, hash, runtime.shader_base, read->address,
+						    read->words, int(read->strict), program.plan.srt_reads.size());
+					} else {
+						std::fprintf(
+						    stderr,
+						    "shader resource specialization failed: ahead stage=%s "
+						    "hash=0x%016" PRIx64 " SRT refresh complete=%d reads=%zu user_data=%zu "
+						    "(no failed memory read recorded)\n",
+						    StageNames(stage).second, hash, int(program.plan.srt_plan_complete),
+						    program.plan.srt_reads.size(), runtime.user_data.size());
+					}
+					std::fflush(stderr);
+				}
 				return false;
 			}
 		}
@@ -2718,6 +3274,120 @@ struct PipelineCache::Ahead {
 		changed.notify_all();
 	}
 };
+
+void PipelineCache::SampleMemoryDiagnostics() {
+	if (!Mem::Enabled()) return;
+	static thread_local uint64_t last = 0;
+	const auto                   now  = Common::MemoryDiagnostics::SteadyMs();
+	if (now - last < 1000) return;
+	last              = now;
+	const auto& cache = *m_program_cache;
+	uint64_t    plans = Mem::HashPayload(cache.programs), scratch = 0, snapshots = 0, logs = 0,
+	            permutations = 0, modules = 0, constants = 0,
+	            specializations = Mem::HashPayload(cache.specialization_of);
+	for (const auto& [key, source]: cache.programs) {
+		plans += Mem::Capacity(key.static_state) + PlanBytes(source.resource_plan);
+		if (source.call_source) {
+			const auto& call = *source.call_source;
+			plans += sizeof(call) + Mem::Capacity(call.code) + Mem::Capacity(call.calls) +
+			         Mem::Capacity(call.reads) + Mem::Capacity(call.decoded.instructions) +
+			         PlanBytes(call.call_targets);
+			scratch += ScratchBytes(call.call_targets);
+			if (call.linked)
+				plans += Mem::Capacity(call.linked->code) +
+				         Mem::Capacity(call.linked->decoded.instructions) +
+				         Mem::Capacity(call.linked->functions) +
+				         Mem::Capacity(call.linked->observed_function);
+		}
+		scratch += ScratchBytes(source.resource_plan);
+		snapshots += SnapshotBytes(source.resources);
+		logs += source.read_log.HostStorageBytes();
+		specializations += SpecializationBytes(source.specialization);
+		permutations += Mem::Capacity(source.permutations);
+		modules += source.permutations.size();
+		for (const auto& permutation: source.permutations) {
+			permutations += Mem::Capacity(permutation.function_code) +
+			                ShaderInfoBytes(permutation.program.info) +
+			                SpecializationBytes(permutation.specialization);
+			// Shared payloads also referenced by the buffer cache; this is a
+			// per-reference capacity estimate, not a deduplicated heap census.
+			if (permutation.program.program_constants)
+				constants += Mem::Capacity(*permutation.program.program_constants);
+		}
+	}
+	for (const auto& [id, spec]: cache.specialization_of)
+		specializations += SpecializationBytes(spec);
+	Mem::Set(Mem::ShaderPlans, plans, cache.programs.size());
+	Mem::Set(Mem::ShaderScratch, scratch, cache.programs.size());
+	Mem::Set(Mem::ShaderSnapshots, snapshots, cache.programs.size());
+	Mem::Set(Mem::ShaderReplayLogs, logs, cache.programs.size());
+	Mem::Set(Mem::ShaderPermutations, permutations, modules);
+	Mem::Set(Mem::ShaderConstants, constants, modules);
+	Mem::Set(Mem::ShaderSpecializations, specializations, cache.specialization_of.size());
+	Mem::Set(Mem::GraphicsPipelines,
+	         Mem::HashPayload(m_graphics_pipelines) +
+	             m_graphics_pipelines.size() * sizeof(Pipeline),
+	         m_graphics_pipelines.size());
+	Mem::Set(Mem::ComputePipelines,
+	         Mem::HashPayload(m_compute_pipelines) + m_compute_pipelines.size() * sizeof(Pipeline),
+	         m_compute_pipelines.size());
+	{
+		std::unique_lock lock(m_ready_mutex, std::try_to_lock);
+		if (lock.owns_lock())
+			Mem::Set(Mem::ReadyPipelines,
+			         Mem::HashPayload(m_ready_pipelines) + m_ready_order.size() * sizeof(uint64_t),
+			         m_ready_pipelines.size());
+	}
+	if (m_stage_index_ready.load(std::memory_order_acquire)) {
+		uint64_t bytes = m_stage_index.size() * sizeof(decltype(m_stage_index)::value_type);
+		for (const auto& [key, value]: m_stage_index)
+			bytes += Mem::Capacity(key);
+		Mem::Set(Mem::StageIndex, bytes, m_stage_index.size());
+	}
+	m_program_cache->ahead_results.SampleMemoryDiagnostics();
+	if (!m_ahead) return;
+	std::unique_lock lock(m_ahead->mutex, std::try_to_lock);
+	if (!lock.owns_lock()) return;
+	uint64_t ready = 0, ready_plans = 0, ready_modules = 0, plan_count = 0;
+	for (const auto& [key, entry]: m_ahead->ready) {
+		ready += Mem::Capacity(entry.modules) + sizeof(entry);
+		for (const auto& module: entry.modules) {
+			ready += Mem::Capacity(module.packed) + SpecializationBytes(module.specialization) +
+			         ShaderInfoBytes(module.info.info);
+			++ready_modules;
+		}
+		if (entry.plan) {
+			ready_plans +=
+			    sizeof(IR::ResourcePlan) + PlanBytes(*entry.plan) + ScratchBytes(*entry.plan);
+			++plan_count;
+		}
+	}
+	Mem::Set(Mem::AheadReadyModules, ready, ready_modules);
+	Mem::Set(Mem::AheadReadyPlans, ready_plans, plan_count);
+	// Plan writes are published under the queue mutex; scratch changes under
+	// program.walk. Never wait for a walker, retain its most recent estimate.
+	uint64_t ahead_programs =
+	    m_ahead->programs.size() * sizeof(decltype(m_ahead->programs)::value_type);
+	for (auto& [key, program]: m_ahead->programs) {
+		ahead_programs +=
+		    Mem::Capacity(key.second) + Mem::Capacity(program.built) + Mem::Capacity(program.drawn);
+		for (const auto& spec: program.built)
+			ahead_programs += SpecializationBytes(spec);
+		for (const auto& draw: program.drawn)
+			ahead_programs += SpecializationBytes(draw.first);
+		std::unique_lock walk(program.walk, std::try_to_lock);
+		if (walk.owns_lock())
+			program.diagnostic_plan_bytes = PlanBytes(program.plan) + ScratchBytes(program.plan);
+		ahead_programs += program.diagnostic_plan_bytes;
+	}
+	Mem::Set(Mem::AheadPrograms, ahead_programs, m_ahead->programs.size());
+	const auto jobs = m_ahead->jobs.size() + m_ahead->prepares.size() + m_ahead->running.size() +
+	                  m_ahead->parked_count;
+	Mem::Set(Mem::AheadJobs, jobs * sizeof(AheadJob), jobs);
+	Mem::Set(Mem::AheadTemplates,
+	         Mem::HashPayload(m_ahead->templates) + Mem::HashPayload(m_ahead->by_state),
+	         m_ahead->by_state.size());
+}
 
 // The worker's walk: the guest's bytes as they are. TryReadBufferBacking (ReadShaderGuestMemory)
 // refuses GPU memory off the GPU thread; bytes the GPU has yet to write give a wrong guess only.
@@ -3010,9 +3680,9 @@ uint32_t PipelineCache::PrepareExactVertex(const AheadRegisters& draw, const HW:
 		    .read_specialization_memory = ReadAheadGuestMemory,
 		    .guest_image_heap           = m_graphics.guest_image_heap != nullptr,
 		};
-		if (!Ahead::Specialize(*program, runtime, job.vertex_specialization,
-		                       m_program_cache->ahead_results, vertex_info[0].logical_stage,
-		                       params.hash, job.vertex_static_key)) {
+		if (!m_ahead->Specialize(*program, runtime, job.vertex_specialization,
+		                         m_program_cache->ahead_results, vertex_info[0].logical_stage,
+		                         params.hash, job.vertex_static_key)) {
 			return Ahead::Materialize;
 		}
 	} catch (const Common::ExitException&) {
@@ -3110,8 +3780,8 @@ PipelineCache::PrepareGraphicsAhead(const AheadRegisters& draw, const HW::Contex
 		};
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		// Past the cap too: the GPU thread takes the materialization (AheadResults).
-		if (!Ahead::Specialize(program, runtime, specialization, m_program_cache->ahead_results,
-		                       ShaderType::Pixel, params.hash, pixel_key)) {
+		if (!m_ahead->Specialize(program, runtime, specialization, m_program_cache->ahead_results,
+		                         ShaderType::Pixel, params.hash, pixel_key)) {
 			return AheadStep::Done;
 		}
 		// shortcut: 32 pipelines a pixel shader; raise it if the misses show a shader past it.
@@ -3231,8 +3901,10 @@ void PipelineCache::BuildGraphicsAhead(
 
 void PipelineCache::StartComputeAhead() {
 	if (!ComputeAheadScanner::Enabled()) return;
-	m_ahead            = std::make_unique<Ahead>();
-	const auto threads = AheadWorkerCount(std::thread::hardware_concurrency());
+	m_ahead = std::make_unique<Ahead>();
+	m_program_cache->ahead_results.StartReclaimer();
+	const auto threads = GameplayWorkerOverride(
+	    "KYTY_AHEAD_THREADS", AheadWorkerCount(std::thread::hardware_concurrency()));
 	for (uint32_t i = 0; i < threads; i++)
 		m_ahead->workers.emplace_back([this] { RunComputeAhead(); });
 	PipelineCacheLog("Compute ahead: {} worker threads", threads);
@@ -3249,6 +3921,7 @@ void PipelineCache::StopComputeAhead() {
 	m_ahead->changed.notify_all();
 	for (auto& worker: m_ahead->workers)
 		worker.join();
+	m_program_cache->ahead_results.StopReclaimer();
 	LOGF("Compute ahead: %" PRIu64 " built, %" PRIu64 " handed over to prepare, %" PRIu64
 	     " dropped as built by the GPU thread; the GPU thread waited %" PRIu64 " times (%" PRIu64
 	     " ms)\n",
@@ -3282,7 +3955,24 @@ PipelineCache::AheadStep PipelineCache::PrepareComputeAhead(const AheadRegisters
 		auto  options = ComputeOptions(params, input_info, m_program_cache->profile);
 		switch (
 		    m_ahead->TakeProgram(program, handed, params.hash, [&](auto& plan, auto& translated) {
-			    if (StorePlan(ShaderType::Compute, params, static_key, options, plan)) return true;
+			    const auto publish = [&] {
+				    if (Precompile::CodeHash(params.code, params.back_code) != params.hash) return;
+				    SavePlanOnly(m_stage_store.get(),
+				                 StageProgramKey(ShaderType::Compute, params.hash,
+				                                 params.user_data_count, params.code.size(),
+				                                 params.back_code.size(), static_key),
+				                 plan, false);
+				    // Retain the useful independent plan even if the SRT read
+				    // or specialization in this speculative dispatch later fails.
+				    const auto bytes = ShaderRecompiler::IR::SaveResourcePlan(plan);
+				    auto       copy  = std::make_unique<ShaderRecompiler::IR::ResourcePlan>();
+				    if (!bytes.empty() && ShaderRecompiler::IR::LoadResourcePlan(bytes, *copy))
+					    NoteReadyPlan(ShaderType::Compute, params.hash, static_key,
+					                  std::move(copy));
+			    };
+			    if (StorePlan(ShaderType::Compute, params, static_key, options, plan)) {
+				    return true; // directly reusable by the live path from disk
+			    }
 			    auto source = ShaderRecompiler::PrepareShaderSource(params.code, options);
 			    // shortcut: shaders with calls link their leaves at run time; not built ahead, add
 			    // them when the Pipelines tab shows them stalling.
@@ -3294,6 +3984,10 @@ PipelineCache::AheadStep PipelineCache::PrepareComputeAhead(const AheadRegisters
 			    translated = std::make_shared<ShaderRecompiler::TranslateResult>(
 			        ShaderRecompiler::TranslateProgram(source.decoded, options));
 			    plan = ShaderRecompiler::IR::ExtractResourcePlan(translated->program);
+			    try {
+				    publish();
+			    } catch (const Common::ExitException&) {
+			    }
 			    return true;
 		    })) {
 			case Ahead::Take::Go: break;
@@ -3332,8 +4026,8 @@ PipelineCache::AheadStep PipelineCache::PrepareComputeAhead(const AheadRegisters
 		// Pipelines tab shows misses beyond them.
 		if (std::lock_guard lock(m_ahead->mutex); program.built.size() >= 16)
 			return AheadStep::Done;
-		if (!Ahead::Specialize(program, runtime, specialization, m_program_cache->ahead_results,
-		                       ShaderType::Compute, params.hash, static_key)) {
+		if (!m_ahead->Specialize(program, runtime, specialization, m_program_cache->ahead_results,
+		                         ShaderType::Compute, params.hash, static_key)) {
 			return AheadStep::Done;
 		}
 		const auto identity = ComputeAheadIdentity(params.hash, static_key, specialization);
@@ -3425,6 +4119,12 @@ void PipelineCache::NoteReady(ShaderType stage, uint64_t hash, std::vector<uint3
 	// thread in the fight (session 14). A variant past them is still in the driver cache; only its
 	// translation is done again.
 	if (program.modules.size() >= 32u || noted(program)) return;
+	if (AheadMemory::Enabled() && !AheadMemory::Fits(m_ahead->ready_packed_bytes, packed.capacity(),
+	                                                 Ahead::ReadyPackedLimit)) {
+		Mem::Add(Mem::AheadDroppedReadyModules, packed.capacity());
+		return;
+	}
+	m_ahead->ready_packed_bytes += packed.capacity();
 	program.modules.push_back(
 	    {specialization, std::move(packed), static_cast<uint32_t>(spirv.size()), info});
 	m_ahead->ready_words += spirv.size();
@@ -3437,10 +4137,13 @@ bool PipelineCache::StorePlan(ShaderType stage, const ShaderParams& params,
                               [[maybe_unused]] const ShaderRecompiler::CompileOptions& options,
                               ShaderRecompiler::IR::ResourcePlan&                      plan) {
 	if (!m_stage_index_ready.load(std::memory_order_acquire)) return false;
-	const auto found = m_stage_index.find(
-	    StageProgramKey(stage, params.hash, params.user_data_count, params.code.size(),
-	                    params.back_code.size(), static_key));
-	if (found == m_stage_index.end()) return false;
+	const auto key = StageProgramKey(stage, params.hash, params.user_data_count, params.code.size(),
+	                                 params.back_code.size(), static_key);
+	if (m_stage_store && LoadPlanOnly(*m_stage_store, key, plan)) return true;
+	const auto found = m_stage_index.find(key);
+	if (found == m_stage_index.end()) {
+		return false;
+	}
 	StoredStage stored;
 	if (!ReadStoredStage(*m_stage_store, found->second, stage, params.hash, static_key, stored))
 		return false;
@@ -3461,7 +4164,7 @@ bool PipelineCache::StoreModule(ShaderType stage, const ShaderParams& params,
                                 uint32_t push_data_cursor,
                                 const ShaderRecompiler::IR::ResourceSpecialization& specialization,
                                 std::vector<uint32_t>&                              spirv,
-                                ShaderRecompiler::IR::CompiledShaderInfo&           info) {
+                                ShaderRecompiler::IR::CompiledShaderInfo& info, bool note_ready) {
 	if (!m_stage_index_ready.load(std::memory_order_acquire)) return false;
 	using ShaderRecompiler::IR::PushData;
 	const auto key_at = [&](uint32_t cursor) {
@@ -3479,7 +4182,7 @@ bool PipelineCache::StoreModule(ShaderType stage, const ShaderParams& params,
 	                    stored) &&
 	    stored.info.bindings.push_data_start_dword ==
 	        PushData::StartFor(push_data_cursor, stored.info.bindings.ShaderDataDwords());
-	{
+	if (m_ahead != nullptr) {
 		std::lock_guard lock(m_ahead->mutex);
 		(at_cursor ? m_ahead->store_hits
 		 : nostart ? m_ahead->store_hits_nostart
@@ -3491,7 +4194,18 @@ bool PipelineCache::StoreModule(ShaderType stage, const ShaderParams& params,
 			     m_ahead->store_hits, m_ahead->store_hits_nostart, m_ahead->store_misses);
 		}
 	}
-	if (!at_cursor && !nostart) return false;
+	if (!at_cursor && !nostart) {
+		return false;
+	}
+	if (stored.info.bindings.push_data_start_dword !=
+	    PushData::StartFor(push_data_cursor, stored.info.bindings.ShaderDataDwords()))
+		return false;
+	if (!note_ready) {
+		spirv = std::move(stored.spirv);
+		info  = std::move(stored.info);
+		return true;
+	}
+	if (!m_ahead) return false;
 	bool planned = false;
 	{
 		std::lock_guard lock(m_ahead->mutex);
@@ -3533,11 +4247,23 @@ void PipelineCache::NoteReadyPlan(ShaderType stage, uint64_t hash,
 void PipelineCache::NoteReadyPlan(ShaderType stage, uint64_t hash,
                                   const std::vector<uint32_t>&                        static_key,
                                   std::unique_ptr<ShaderRecompiler::IR::ResourcePlan> plan) {
+	const auto bytes =
+	    AheadMemory::Enabled() && plan ? sizeof(*plan) + PlanBytes(*plan) + ScratchBytes(*plan) : 0;
 	std::lock_guard lock(m_ahead->mutex);
 	auto&           program = m_ahead->ready[{stage, hash, static_key}];
 	if (program.planned) return;
+	// Keep the same marker as an already taken plan on a budget miss.
+	// Subsequent draws translate normally; avoid repeatedly constructing
+	// a speculative plan we have deliberately declined to retain.
 	program.planned = true;
-	program.plan    = std::move(plan);
+	if (AheadMemory::Enabled() &&
+	    !AheadMemory::Fits(m_ahead->ready_plan_bytes, bytes, Ahead::ReadyPlanLimit)) {
+		Mem::Add(Mem::AheadDroppedReadyPlans, bytes);
+		return;
+	}
+	program.plan_bytes = bytes;
+	m_ahead->ready_plan_bytes += bytes;
+	program.plan = std::move(plan);
 }
 
 // The GPU thread: the plan a worker extracted for this program, and a worker's module for this
@@ -3548,7 +4274,10 @@ PipelineCache::TakeReadyPlan(ShaderType stage, uint64_t hash,
 	if (m_ahead == nullptr) return nullptr;
 	std::lock_guard lock(m_ahead->mutex);
 	const auto      found = m_ahead->ready.find({stage, hash, static_key});
-	return found != m_ahead->ready.end() ? std::move(found->second.plan) : nullptr;
+	if (found == m_ahead->ready.end()) return nullptr;
+	m_ahead->ready_plan_bytes -= found->second.plan_bytes;
+	found->second.plan_bytes = 0;
+	return std::move(found->second.plan);
 }
 
 // take = false (a worker): a copy, and the module stays for the GPU thread.
@@ -3577,8 +4306,18 @@ bool PipelineCache::TakeReadyModule(
 			packed = module->packed;
 			info   = module->info;
 		} else {
-			packed         = std::move(module->packed);
-			info           = module->info;
+			m_ahead->ready_packed_bytes -= module->packed.capacity();
+			packed = std::move(module->packed);
+			if (AheadMemory::Enabled()) {
+				const auto push_start = module->info.bindings.push_data_start_dword;
+				info                  = std::move(module->info);
+				module->info          = {};
+				// NoteReady's marker only needs specialization and push-data
+				// placement; all other compiled metadata now belongs to info.
+				module->info.bindings.push_data_start_dword = push_start;
+			} else {
+				info = module->info;
+			}
 			module->packed = {}; // the marker NoteReady checks
 			m_ahead->ready_words -= words;
 		}
@@ -3590,6 +4329,7 @@ bool PipelineCache::TakeReadyModule(
 }
 
 void PipelineCache::RunComputeAhead() {
+	Precompile::LowerCurrentThreadPriority();
 	for (;;) {
 		std::shared_ptr<Ahead::Job> job;
 		{
@@ -4284,9 +5024,19 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 
 	if (m_last_graphics_key != nullptr && key == *m_last_graphics_key)
 		return *m_last_graphics_pipeline;
+	// Alternating material/pass pipelines often miss the one-entry cache.
+	// Shader IDs merely choose a slot; complete key equality is mandatory.
+	const auto recent_index = (vs_id * 0x9e3779b97f4a7c15ull ^ ps_id * 0xbf58476d1ce4e5b9ull) >> 58;
+	auto&      recent       = m_recent_graphics[recent_index];
+	if (recent.key && key == *recent.key) {
+		m_last_graphics_key      = recent.key;
+		m_last_graphics_pipeline = recent.pipeline;
+		return *recent.pipeline;
+	}
 	if (auto iter = m_graphics_pipelines.find(key); iter != m_graphics_pipelines.end()) {
 		m_last_graphics_key      = &iter->first;
 		m_last_graphics_pipeline = iter->second.get();
+		recent                   = {m_last_graphics_key, m_last_graphics_pipeline};
 		return *iter->second;
 	}
 
@@ -4343,6 +5093,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 		}
 	}
 	if (!taken) {
+		GpuActivity::Scope                 diagnostic(GpuActivity::PipelineCreate);
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
@@ -4357,6 +5108,9 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 
 	auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(cached));
 	EXIT_IF(!inserted);
+	m_last_graphics_key      = &iter->first;
+	m_last_graphics_pipeline = iter->second.get();
+	recent                   = {m_last_graphics_key, m_last_graphics_pipeline};
 	if (record_key != 0) {
 		if (m_warm != nullptr) m_warm->Mark(record_key, true);
 		if (m_journal != nullptr && m_recorded_pipelines.insert(record_key).second) {
@@ -4423,6 +5177,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		}
 	}
 	if (!taken) {
+		GpuActivity::Scope                 diagnostic(GpuActivity::PipelineCreate);
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);

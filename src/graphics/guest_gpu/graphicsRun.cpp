@@ -9,6 +9,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/computeAhead.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -92,6 +93,8 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 void GuestGpu::ProcessCommands() {
 	EXIT_IF(!IsGpuThread());
 	while (m_pending_commands.load(std::memory_order_acquire) != 0) {
+		// A queued host command may publish a readback or unmap guest memory.
+		FlushDeferredSlice();
 		Common::UniqueFunction<void> command;
 		{
 			Common::LockGuard lock(m_queue_mutex);
@@ -463,8 +466,10 @@ void GuestGpu::Enqueue(Submission submission) {
 			m_ahead->Reset();
 		}
 	}
+	if (GpuActivity::enabled) submission.diagnostic_queued_ns = GpuActivity::NowNs();
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
+	GpuActivity::queued.store(m_submission_count, std::memory_order_relaxed);
 	m_work_available.Signal();
 }
 
@@ -480,8 +485,11 @@ void GuestGpu::ThreadRun(void* data) {
 	auto* gpu = static_cast<GuestGpu*>(data);
 	EXIT_IF(gpu == nullptr);
 	KYTY_PROFILER_THREAD("Thread_Gpu");
-	g_gpu_thread = true;
-	g_gpu_state  = gpu;
+	g_gpu_thread                  = true;
+	GpuActivity::guest_gpu_thread = true;
+	std::jthread watchdog;
+	if (GpuActivity::enabled) watchdog = std::jthread(GpuActivity::Watchdog);
+	g_gpu_state = gpu;
 	// Armed by the first submission: before it no shader wrote an image, and the GPU thread must
 	// not flush a scheduler another thread still drives (tests do, between InitializeGpu and their
 	// first submission).
@@ -492,7 +500,8 @@ void GuestGpu::ThreadRun(void* data) {
 		Common::UniqueFunction<void> command;
 		bool                         should_stop = false;
 		{
-			Common::LockGuard lock(gpu->m_queue_mutex);
+			Common::LockGuard  lock(gpu->m_queue_mutex);
+			GpuActivity::Scope idle(GpuActivity::Idle);
 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
 				gpu->m_processing = false;
 				gpu->m_idle.Signal();
@@ -529,6 +538,7 @@ void GuestGpu::ThreadRun(void* data) {
 					}
 				}
 				if (selected_queue < 0) {
+					GpuActivity::Scope blocked(GpuActivity::BlockedQueues);
 					gpu->m_processing = false;
 					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
 					for (auto& queue: gpu->m_queues) {
@@ -541,7 +551,14 @@ void GuestGpu::ThreadRun(void* data) {
 				auto& queue = gpu->m_queues[static_cast<uint32_t>(selected_queue)];
 				submission  = std::move(queue.front());
 				queue.pop_front();
+				if (GpuActivity::enabled && submission.diagnostic_queued_ns) {
+					GpuActivity::guest_queue_ns.fetch_add(GpuActivity::NowNs() -
+					                                          submission.diagnostic_queued_ns,
+					                                      std::memory_order_relaxed);
+					GpuActivity::guest_queue_count.fetch_add(1, std::memory_order_relaxed);
+				}
 				gpu->m_submission_count--;
+				GpuActivity::queued.store(gpu->m_submission_count, std::memory_order_relaxed);
 				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
 				gpu->m_processing = true;
 				idle_read_back    = false;
@@ -549,6 +566,7 @@ void GuestGpu::ThreadRun(void* data) {
 			}
 		}
 		if (should_stop) {
+			gpu->FlushDeferredSlice();
 			gpu->m_gfx_cp->BufferWait();
 			g_gpu_state  = nullptr;
 			g_gpu_thread = false;
@@ -556,10 +574,12 @@ void GuestGpu::ThreadRun(void* data) {
 		}
 
 		if (command) {
+			gpu->FlushDeferredSlice();
 			EXIT_IF(g_current_processor != nullptr);
 			{
 				Common::DebugCounters::ScopedTimer busy(
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
+				GpuActivity::Scope activity(GpuActivity::Command);
 				command();
 			}
 
@@ -580,8 +600,10 @@ void GuestGpu::ThreadRun(void* data) {
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		if (!complete) {
 			submission.blocked = true;
+			if (GpuActivity::enabled) submission.diagnostic_queued_ns = GpuActivity::NowNs();
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
 			gpu->m_submission_count++;
+			GpuActivity::queued.store(gpu->m_submission_count, std::memory_order_relaxed);
 		} else {
 			for (auto& queue: gpu->m_queues) {
 				if (!queue.empty()) {
@@ -596,9 +618,92 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 }
 
+void GuestGpu::FlushDeferredSlice() {
+	if (!m_submission_batch.HasDeferred()) return;
+	auto& scheduler = m_renderer.GetCommandScheduler();
+	if (m_submission_batch.Pending(scheduler.CurrentTick())) {
+		GpuActivity::Scope flush(GpuActivity::Flush);
+		m_submission_batch.Reset();
+		// Current registers still belong to the processor whose slice was
+		// deferred. Flush without rebinding them (including mid-PM4 host lane).
+		scheduler.Flush();
+		m_renderer.GetOcclusionQueries().Publish();
+		if (GpuActivity::enabled)
+			GpuActivity::submission_batch_forced_flushes.fetch_add(1, std::memory_order_relaxed);
+	} else
+		m_submission_batch.Reset();
+}
+
+bool GuestGpu::NextBatchCandidate(uint32_t queue_id) {
+	// Complete() in ThreadRun clears every blocked front, so inspect the
+	// exact next round-robin selection even if it is presently blocked.
+	Common::LockGuard lock(m_queue_mutex);
+	if (m_stopping || !m_commands.empty() || !m_submission_count) return false;
+	for (uint32_t offset = 0; offset < QueueCount; ++offset) {
+		const auto next = (m_next_queue + offset) % QueueCount;
+		if (m_queues[next].empty()) continue;
+		const auto& item = m_queues[next].front();
+		return next == queue_id && item.type == SubmissionType::Commands && !item.started &&
+		       !item.blocked && item.heap_changes.empty();
+	}
+	return false;
+}
+
+void GuestGpu::FinishCommandSlice(Submission& submission, bool complete) {
+	namespace B     = SubmissionBatching;
+	auto& scheduler = m_renderer.GetCommandScheduler();
+	m_submission_batch.Observe(scheduler.CurrentTick());
+	if (!submission.execution.MadeProgress()) {
+		// A blocked/no-progress list must not strand previous recorded work.
+		FlushDeferredSlice();
+		return;
+	}
+	B::Conditions conditions {};
+	conditions.enabled      = B::Enabled();
+	conditions.complete     = complete;
+	conditions.safe_packets = submission.execution.BatchSafe();
+	// Query expensive state only when there is a plausible next slice.
+	conditions.next_same_queue = conditions.enabled && complete && conditions.safe_packets &&
+	                             NextBatchCandidate(submission.queue_id);
+	if (conditions.next_same_queue) {
+		conditions.priority  = scheduler.LastPriorityTick() >= scheduler.CurrentTick();
+		conditions.sparse    = scheduler.HasSparseBoundary();
+		conditions.preflush  = m_renderer.GetBufferCache().HasPreflushCopies();
+		conditions.occlusion = m_renderer.GetOcclusionQueries().HasPendingDumps();
+	}
+	const auto now    = conditions.next_same_queue ? GpuActivity::NowNs() : 0;
+	const auto reason = m_submission_batch.Decide(scheduler.CurrentTick(), now, conditions);
+	if (GpuActivity::enabled)
+		GpuActivity::submission_batch_boundaries[static_cast<size_t>(reason)].fetch_add(
+		    1, std::memory_order_relaxed);
+	if (reason == B::Boundary::Deferred) {
+		// Preserve rendering-scope boundaries and all existing resource
+		// barriers. Only the native submit / timeline boundary is deferred.
+		scheduler.EndRendering();
+		m_submission_batch.Defer(scheduler.CurrentTick(), submission.queue_id, now);
+		return;
+	}
+	m_submission_batch.Reset();
+	GpuActivity::Scope flush(GpuActivity::Flush);
+	GetProcessor(submission.queue_id).BufferFlush();
+}
+
 bool GuestGpu::Process(Submission& submission) {
-	const bool first_slice = !submission.started;
-	auto&      cp          = GetProcessor(submission.queue_id);
+	const auto operation = submission.type == SubmissionType::Commands ? GpuActivity::Submission
+	                       : submission.type == SubmissionType::FlipPreparation
+	                           ? GpuActivity::Flip
+	                           : GpuActivity::Suspend;
+	GpuActivity::Scope activity(operation);
+	const bool         first_slice = !submission.started;
+	auto&              scheduler   = m_renderer.GetCommandScheduler();
+	if (m_submission_batch.HasDeferred() &&
+	    !m_submission_batch.CanContinue(scheduler.CurrentTick(), submission.queue_id,
+	                                    GpuActivity::NowNs(),
+	                                    submission.type == SubmissionType::Commands,
+	                                    !submission.heap_changes.empty(), !first_slice)) {
+		FlushDeferredSlice();
+	}
+	auto& cp = GetProcessor(submission.queue_id);
 	if (m_ahead != nullptr) PipelineCache::AheadSubmission(submission.seq);
 
 	if (first_slice) {
@@ -618,9 +723,7 @@ bool GuestGpu::Process(Submission& submission) {
 		case SubmissionType::Commands:
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
-			if (submission.execution.MadeProgress()) {
-				cp.BufferFlush();
-			}
+			FinishCommandSlice(submission, complete);
 			break;
 		case SubmissionType::FlipPreparation: cp.PrepareCpuFlip(submission.flip_request_id); break;
 		case SubmissionType::SuspendPoint:
@@ -646,6 +749,7 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	}
 	execution.m_suspended     = false;
 	execution.m_made_progress = false;
+	execution.m_batch_safe    = true;
 	m_renderer.GetBufferCache()
 	    .NewStreamEpoch(); // the guest may have written memory since the last packet
 
@@ -722,6 +826,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	const bool debug_dump = graphics_debug_dump_enabled();
 	while (!execution.m_buffer_stack.empty()) {
 		if (g_gpu_state != nullptr) {
+			if (g_gpu_state->m_submission_batch.HasDeferred()) {
+				auto& batch = g_gpu_state->m_submission_batch;
+				batch.Observe(GetScheduler().CurrentTick());
+				// A later slice can contain expensive work. Check the soft
+				// deadline between packets, never inside a half-prepared draw.
+				if (batch.Expired(GpuActivity::NowNs())) g_gpu_state->FlushDeferredSlice();
+			}
 			g_gpu_state->ProcessCommands();
 		}
 		auto& cursor = execution.m_buffer_stack.back();
@@ -759,8 +870,20 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			continue;
 		}
 
-		auto handler = g_cp_op_func[opcode];
-		if (!KeepsStreamCopies(opcode, packet_header)) {
+		auto       handler      = g_cp_op_func[opcode];
+		const bool keeps_stream = KeepsStreamCopies(opcode, packet_header);
+		const bool batch_safe =
+		    keeps_stream || (opcode == Pm4::IT_PFP_SYNC_ME && packet_header == 0xc0004200) ||
+		    (opcode == Pm4::IT_ACQUIRE_MEM &&
+		     (packet_header == 0xc0055800 || (packet_header == 0xc0065800 && remaining_dw >= 8 &&
+		                                      (packet[7] & 0x9800u) != 0x8000u)));
+		if (!keeps_stream) {
+			// Unknown, wait, write, event, flip and other observable packets
+			// are conservative hard boundaries before their handler runs.
+			if (!batch_safe) {
+				execution.m_batch_safe = false;
+				if (g_gpu_state != nullptr) g_gpu_state->FlushDeferredSlice();
+			}
 			m_renderer.GetBufferCache().NewStreamEpoch();
 		}
 
@@ -780,7 +903,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			     total_dw - remaining_dw, packet_header);
 		}
 
-		const auto packet_dw =
+		GpuActivity::Scope packet_activity(GpuActivity::Packet + opcode);
+		const auto         packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
@@ -918,6 +1042,8 @@ void CommandProcessor::CountDraw() {
 }
 
 void CommandProcessor::DrawIndex(DrawIndexArgs args) {
+	GpuActivity::Scope                 diagnostic(GpuActivity::Draw);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::DrawHostNs);
 	CountDraw();
 	args.index_type_and_size = m_index_type_and_size;
 	auto& executor           = m_renderer.GetRenderExecutor();
@@ -1005,6 +1131,8 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
                                          const volatile uint32_t* count_addr,
                                          uint32_t stride_in_bytes, IndirectDrawRegisters registers,
                                          uint32_t draw_initiator, bool indexed) {
+	GpuActivity::Scope                 diagnostic(GpuActivity::Draw);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::DrawHostNs);
 	CountDraw();
 	EXIT_NOT_IMPLEMENTED((draw_initiator & ~0x20u) != (indexed ? 0u : 2u));
 	EXIT_NOT_IMPLEMENTED(m_draw_indirect_args_base_addr == 0);
@@ -1195,6 +1323,8 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
+	GpuActivity::Scope                 diagnostic(GpuActivity::Draw);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::DrawHostNs);
 	CountDraw();
 	auto& executor = m_renderer.GetRenderExecutor();
 	if (args.instance_count == 0) {

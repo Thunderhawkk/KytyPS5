@@ -4,7 +4,9 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/streamRingWait.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include <algorithm>
@@ -62,11 +64,13 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
                uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
-               bool sparse_residency, bool zero_page)
+               bool sparse_residency, bool zero_page, bool optional_bounded_upload)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
       m_size(size) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(graphics.allocator == nullptr || size == 0);
+	EXIT_IF(optional_bounded_upload &&
+	        (usage != MemoryUsage::Upload || sparse_residency || zero_page));
 	if (sparse_residency) {
 		EXIT_IF(usage != MemoryUsage::DeviceLocal);
 		// A device that offers sparse buffers but fails here gets the dense buffer: page 0 is bound
@@ -128,6 +132,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 					Common::LockGuard lock(graphics.queue_mutex);
 					ok = graphics.queue.bindSparse(1, &info, fence) == vk::Result::eSuccess;
 				}
+				GpuActivity::Scope diagnostic(GpuActivity::FenceWait);
 				ok = ok &&
 				     graphics.device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX) ==
 				         vk::Result::eSuccess &&
@@ -168,8 +173,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 				}
 				// Built before the first command buffer (BufferCache's page table): the owner
 				// zeroes it.
-				if (m_scheduler->Active()) Fill(0, std::min(m_page_size, size), 0);
+				if (m_scheduler->Active()) InitializeZeroPage();
 			}
+			m_logical_diagnostic.Start(Common::SubsystemMemory::BufferLogical, m_size);
+			m_sparse_diagnostic.Start(Common::SubsystemMemory::BufferSparseMetadata,
+			                          Common::SubsystemMemory::Capacity(m_pages));
 			return;
 		}
 		m_page_size = 0;
@@ -183,7 +191,9 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	const bool              with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
 	VmaAllocationCreateInfo allocation_info {};
 	allocation_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | AllocationFlags(usage);
-	allocation_info.usage = AllocationUsage(usage);
+	if (optional_bounded_upload)
+		allocation_info.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+	allocation_info.usage          = AllocationUsage(usage);
 	allocation_info.preferredFlags = usage == MemoryUsage::DeviceLocal
 	                                     ? VkMemoryPropertyFlags {}
 	                                     : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -193,10 +203,23 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	const auto        result        = static_cast<vk::Result>(
 	    vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
 	                    &allocation_info, &native_buffer, &m_allocation, &allocation_result));
+	if (optional_bounded_upload && (result == vk::Result::eErrorOutOfHostMemory ||
+	                                result == vk::Result::eErrorOutOfDeviceMemory ||
+	                                result == vk::Result::eErrorMemoryMapFailed ||
+	                                result == vk::Result::eErrorFeatureNotPresent)) {
+		m_allocation = nullptr;
+		return; // optional pool must fall back, not terminate on allocation pressure
+	}
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (optional_bounded_upload &&
+	    (!allocation_result.pMappedData || allocation_result.size > size)) {
+		vmaDestroyBuffer(graphics.allocator, native_buffer, m_allocation);
+		m_allocation = nullptr;
+		return;
+	}
 
 	m_buffer = native_buffer;
 	if (with_bda) {
@@ -213,6 +236,9 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),
 		            static_cast<size_t>(size)};
 	}
+	m_logical_diagnostic.Start(Common::SubsystemMemory::BufferLogical, m_size);
+	if (!m_mapped.empty())
+		m_mapped_diagnostic.Start(Common::SubsystemMemory::BufferMapped, m_mapped.size());
 }
 
 Buffer::~Buffer() {
@@ -227,9 +253,30 @@ Buffer::~Buffer() {
 	}
 }
 
+void Buffer::InitializeZeroPage() {
+	EXIT_IF(!HasZeroPage() || m_zero_init_tick != 0 || m_backed_pages != 0);
+	Fill(0, std::min(m_page_size, m_size), 0);
+	// The same allocation is visible at other buffer offsets. Use a global
+	// memory dependency, not just the barrier on the first alias.
+	const vk::MemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	                                 .dstAccessMask = vk::AccessFlagBits::eMemoryRead};
+	m_scheduler->Current().Recorder().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                                                  vk::PipelineStageFlagBits::eAllCommands, {},
+	                                                  1, &barrier, 0, nullptr, 0, nullptr);
+	m_zero_init_tick = m_scheduler->CurrentTick();
+}
+
 void Buffer::Back(uint64_t offset, uint64_t size) {
 	if (!IsSparse() || size == 0) return;
 	EXIT_IF(offset > m_size || size > m_size - offset);
+	if (m_zero_init_tick != 0) {
+		// Sparse binds go out before their command buffer. If page 0 is
+		// replaced in the initialization batch, its fill reaches private
+		// memory instead of the shared zero page; overlapping binds are also
+		// invalid within a single sparse bind batch. Retire it once first.
+		m_scheduler->Wait(m_zero_init_tick);
+		m_zero_init_tick = 0;
+	}
 	// Bound memory starts undefined; this submit waits for the binds. One fill per run of new
 	// pages.
 	uint64_t run_begin = 0;
@@ -448,6 +495,7 @@ StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignme
 		return {this, mapped, offset, nullptr};
 	}
 	auto owner = std::make_unique<Buffer>(Graphics(), Scheduler(), Usage(), 0, AllFlags, size);
+	owner->MarkTemporaryDiagnostic();
 	return {owner.get(), owner->Mapped().data(), 0, std::move(owner)};
 }
 
@@ -464,22 +512,46 @@ bool StreamBuffer::WaitPendingOperations(const std::vector<Watch>& watches,
                                          std::optional<size_t>     invalidation_mark,
                                          uint64_t requested_upper_bound, bool allow_wait,
                                          size_t& wait_cursor, uint64_t& wait_bound) {
-	if (!invalidation_mark.has_value()) {
+	if (!invalidation_mark || requested_upper_bound <= wait_bound ||
+	    wait_cursor >= *invalidation_mark) {
 		return true;
 	}
-	while (requested_upper_bound > wait_bound && wait_cursor < *invalidation_mark) {
-		const auto& watch = watches[wait_cursor];
-		if (!Scheduler().IsFree(watch.tick) && !allow_wait) {
-			return false;
-		}
-		Scheduler().Wait(watch.tick);
-		if (Usage() == MemoryUsage::Download) {
-			Scheduler().WaitPriorityOperations(watch.tick);
-		}
-		wait_bound = watch.upper_bound;
-		++wait_cursor;
+	EXIT_IF(*invalidation_mark > watches.size());
+	const bool            download = Usage() == MemoryUsage::Download;
+	const bool            staging  = Usage() == MemoryUsage::Upload;
+	const auto            op       = download  ? GpuActivity::DownloadRingWait
+	                                 : staging ? GpuActivity::StagingRingWait
+	                                           : GpuActivity::StreamRingWait;
+	GpuActivity::Scope    diagnostic(op);
+	auto*                 trace = GpuActivity::dispatch_costs;
+	const auto            start = trace ? GpuActivity::NowNs() : 0;
+	StreamRingWait::Stats stats;
+	const bool            ready = StreamRingWait::Reserve(
+	    watches, *invalidation_mark, requested_upper_bound, allow_wait, download,
+	    StreamRingWait::Enabled(), wait_cursor, wait_bound,
+	    [this](uint64_t tick) { return Scheduler().IsFree(tick); },
+	    [this](uint64_t tick) { Scheduler().Wait(tick); },
+	    [this](uint64_t tick) { Scheduler().WaitPriorityOperations(tick); }, stats);
+	const auto saved = stats.covered > stats.wait_calls ? stats.covered - stats.wait_calls : 0;
+	if (GpuActivity::enabled) {
+		GpuActivity::ring_watches.fetch_add(stats.covered, std::memory_order_relaxed);
+		GpuActivity::ring_wait_calls.fetch_add(stats.wait_calls, std::memory_order_relaxed);
+		GpuActivity::ring_coalesced.fetch_add(saved, std::memory_order_relaxed);
+		GpuActivity::ring_refused.fetch_add(stats.refused, std::memory_order_relaxed);
 	}
-	return true;
+	if (trace) {
+		const auto elapsed = GpuActivity::NowNs() - start;
+		if (download)
+			trace->download_ring_ns += elapsed;
+		else if (staging)
+			trace->staging_ring_ns += elapsed;
+		else
+			trace->stream_ring_ns += elapsed;
+		trace->ring_watches += stats.covered;
+		trace->ring_wait_calls += stats.wait_calls;
+		trace->ring_coalesced += saved;
+	}
+	return ready;
 }
 
 } // namespace Libs::Graphics

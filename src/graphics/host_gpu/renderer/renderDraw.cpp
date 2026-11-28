@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawPhaseProfile.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -1480,6 +1481,15 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	const auto vertex_stages =
 	    std::span {state.vertex_info.data(), state.programs.VertexStageCount()};
+	const auto uses_guest_heap = [](const ShaderStageRuntime& stage) {
+		return stage && std::ranges::any_of(stage.program->info.images, [](const auto& image) {
+			       return image.guest_heap && !image.heap;
+		       });
+	};
+	if (std::ranges::any_of(vertex_stages,
+	                        [&](const auto& vertex) { return uses_guest_heap(vertex.stage); }) ||
+	    (state.ps_active && uses_guest_heap(state.ps_input_info.stage)))
+		m_context.GetGuestImageHeap().PrepareVersion();
 	const bool mesh_active = state.vertex_info[0].stage.program->stage == ShaderType::Mesh;
 	uint32_t   mesh_groups = 0;
 	// The mesh shader reads its five draw dwords by device address (EmitMeshDrawParameter).
@@ -1652,6 +1662,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, std::span {m_targets.colors, m_targets.color_count});
+	DrawPhaseProfile::Mark(DrawPhaseProfile::Bindings);
 	PreparedVertexBuffers        vertex_bindings;
 	PreparedIndexBuffer          index_binding;
 	std::pair<Buffer*, uint64_t> mesh_index_buffer {};
@@ -1686,6 +1697,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		}
 		joined = buffer_cache.Joins() != joins;
 	} while (++passes < BufferCache::kJoinPasses && joined);
+	DrawPhaseProfile::Mark(DrawPhaseProfile::Buffers);
 	vk::DeviceAddress mesh_indices = 0;
 	if (mesh_index_buffer.first != nullptr) {
 		mesh_indices = mesh_index_buffer.first->BufferDeviceAddress() + mesh_index_buffer.second +
@@ -1744,6 +1756,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		ring.Commit();
 		mesh_block = ring.BufferDeviceAddress() + offset;
 	}
+
+	DrawPhaseProfile::Mark(DrawPhaseProfile::PipelineTargets);
+	DrawPhaseProfile::Describe(state.vertex_info[0].stage.program->shader_hash,
+	                           state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0,
+	                           rendering.width, rendering.height, draw.index_count,
+	                           draw.instance_count, emit.indirect.count, mesh_active);
 
 	// Resource preparation above may synchronously finish and restart the scheduler. From this
 	// point onward, every operation targets the current command buffer and cannot touch guest
@@ -1861,6 +1879,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	        stages, [](const PreparedBindings* stage) { return StageWrites(*stage->runtime); })) {
 		m_mesh_arguments_batch.mapped = nullptr;
 	}
+	DrawPhaseProfile::Complete();
 	LogDrawPhase(draw.Name(), "DrawComplete");
 	if (!draw.IsIndexed()) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x700u);
@@ -2027,6 +2046,7 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 
 	const DrawCallInfo draw {CommandBufferDebugOp::DrawIndex, args.index_count, args.instance_count,
 	                         args.first_instance};
+	DrawPhaseProfile   profile;
 	auto& state = TakeDrawRenderState(args.indirect.offsets, args.indirect.address != 0);
 	if (!PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state)) {
 		ResetBindings();
@@ -2038,6 +2058,7 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	    ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source, args.base_vertex,
 	                    args.first_instance, args.indirect, args.instance_count_address);
 	if (emit) {
+		DrawPhaseProfile::Mark(DrawPhaseProfile::ShaderTargets);
 		ExecutePreparedDraw(submit_id, buffer, draw, state, topology, *emit, index_source,
 		                    primitive_restart);
 	}
@@ -2107,7 +2128,8 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		ResetBindings();
 		return true;
 	}
-	auto& state = TakeDrawRenderState(args.indirect.offsets, args.indirect.address != 0);
+	DrawPhaseProfile profile;
+	auto&            state = TakeDrawRenderState(args.indirect.offsets, args.indirect.address != 0);
 	if (!PrepareDrawRenderState(buffer, draw, args.render_target_slice_offset, state)) {
 		ResetBindings();
 		return true;
@@ -2158,6 +2180,7 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		                     .native        = !state.vertex_info[0].has_dynamic_vertex_fetch};
 	}
 	if (emit) {
+		DrawPhaseProfile::Mark(DrawPhaseProfile::ShaderTargets);
 		ExecutePreparedDraw(submit_id, buffer, draw, state, topology, *emit, {}, false);
 	}
 	ResetBindings();

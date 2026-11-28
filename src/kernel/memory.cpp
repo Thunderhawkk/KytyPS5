@@ -2,12 +2,16 @@
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/hostStats.h"
 #include "common/logging/log.h"
+#include "common/memoryDiagnostics.h"
 #include "common/stringUtils.h"
+#include "common/subsystemMemory.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "kernel/physicalMappingCoverage.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/systemContent.h"
@@ -187,6 +191,7 @@ static std::atomic<uint64_t> g_test_free_range_visits {0};
 // callback or a guest memory access. Readers outside an operation take the state lock shared.
 static std::recursive_mutex g_memory_operation_mutex;
 static std::shared_mutex    g_memory_state_mutex;
+static void                 StartMemoryDiagnostics();
 
 // Lean (438cb01c5): set by the emulator before the memory subsystem starts
 // (EnableFirstTouchCommit); the unit tests install no fault handler.
@@ -793,6 +798,7 @@ private:
 	// Track backing ownership while a transaction changes views before publishing VirtualRanges.
 	// Names, protections and memory types live only in VirtualRanges. Physical offsets may alias.
 	std::map<uint64_t, Mapping> m_mappings;
+	PhysicalMappingCoverage     m_mapping_coverage;
 };
 
 class FlexibleMemory {
@@ -862,7 +868,10 @@ static std::unique_ptr<GuestAddressSpace> g_guest_address_space;
 static callback_func_t                    g_alloc_callback        = nullptr;
 static callback_func_t                    g_free_callback         = nullptr;
 static std::atomic<uint64_t>              g_memory_pool_committed = 0;
-static void                               MemoryPoolSubtractCommitted(uint64_t len);
+// Also stop before the backing objects during static destruction.
+static std::jthread g_memory_diagnostics;
+static std::jthread g_subsystem_diagnostics;
+static void         MemoryPoolSubtractCommitted(uint64_t len);
 
 // The base address the PS5 kernel hands out for hint-less user mappings. Guest code can
 // assume mappings it did not place explicitly are at or above this (Sony's libc rejects a
@@ -1012,8 +1021,20 @@ bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->CopySparseMemory<false>(vaddr, data, size);
 }
 
-bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size) {
-	return g_guest_address_space->CopySparseMemory<true>(vaddr, data, size);
+bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size, Common::SparseCopyStats* stats) {
+	return g_guest_address_space->CopySparseMemory<true>(vaddr, data, size, stats);
+}
+
+bool SnapshotUploadMappings(uint64_t vaddr, uint64_t size, UploadMappingSnapshot& snapshot) {
+	std::shared_lock state(g_memory_state_mutex);
+	return g_guest_address_space &&
+	       g_guest_address_space->SnapshotUploadMappingsUnlocked(vaddr, size, snapshot);
+}
+
+bool ValidateUploadMappings(uint64_t vaddr, uint64_t size, const UploadMappingSnapshot& snapshot) {
+	std::shared_lock state(g_memory_state_mutex);
+	return g_guest_address_space &&
+	       g_guest_address_space->ValidateUploadMappingsUnlocked(vaddr, size, snapshot);
 }
 
 static bool SelfTestSub64SharedPlaceholderAlias() {
@@ -1092,9 +1113,14 @@ void Initialize() {
 	g_virtual_ranges  = std::make_unique<VirtualRanges>();
 	EXIT_IF(!g_guest_address_space->SelfTest());
 	EXIT_IF(!SelfTestSub64SharedPlaceholderAlias());
+	StartMemoryDiagnostics();
+	g_subsystem_diagnostics = Common::SubsystemMemory::StartSampler();
 }
 
 void Shutdown() {
+	// Join before releasing the backing store or bookkeeping objects.
+	g_subsystem_diagnostics = {};
+	g_memory_diagnostics    = {};
 	g_pooled_memory.reset();
 	g_flexible_memory.reset();
 	g_physical_memory.reset();
@@ -1257,7 +1283,6 @@ void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
 	if (owner != m_physical.begin()) {
 		--owner;
 	}
-	bool automatic = false;
 	for (; owner != m_physical.end() && owner->first < end; ++owner) {
 		const auto& block = owner->second;
 		if (block.kind != AllocationKind::Automatic || block.start_addr + block.size <= start) {
@@ -1265,17 +1290,12 @@ void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
 		}
 		const auto first = std::max(start, block.start_addr);
 		const auto last  = std::min(end, block.start_addr + block.size);
-		AddFreeRange(m_automatic_free, first, last - first);
-		automatic = true;
-	}
-	if (automatic) {
-		for (const auto& [vaddr, mapping]: m_mappings) {
-			const auto first = std::max(start, mapping.start_addr);
-			const auto last  = std::min(end, mapping.start_addr + mapping.size);
-			if (first < last) {
-				RemoveFreeRange(m_automatic_free, first, last - first);
-			}
-		}
+		// The exact union of surviving aliases is indexed by backing
+		// address. Only unmapped pieces of this automatic allocation return
+		// to the allocator, preserving the original lowest-address policy.
+		m_mapping_coverage.ForEachUnmapped(first, last - first, [&](uint64_t at, uint64_t bytes) {
+			AddFreeRange(m_automatic_free, at, bytes);
+		});
 	}
 }
 
@@ -1321,6 +1341,7 @@ bool PhysicalMemory::Map(uint64_t vaddr, uint64_t phys_addr, size_t len) {
 	}
 
 	m_mappings.emplace_hint(next, vaddr, Mapping {phys_addr, len});
+	m_mapping_coverage.Add(phys_addr, len);
 	RemoveFreeRange(m_automatic_free, phys_addr, len);
 	return true;
 }
@@ -1417,10 +1438,65 @@ bool PhysicalMemory::Unmap(uint64_t vaddr, uint64_t size) {
 	while (first != last) {
 		const auto removed = first->second;
 		first              = m_mappings.erase(first);
+		m_mapping_coverage.Remove(removed.start_addr, removed.size);
 		ReclaimAutomatic(removed.start_addr, removed.size);
 	}
 	return true;
 }
+
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+const char* TestPhysicalMappingCoverage() {
+	PhysicalMemory     memory;
+	constexpr uint64_t page = 0x4000, bytes = page * 16;
+	constexpr uint64_t base    = 0x100000000ull;
+	uint64_t           backing = 0;
+	if (!memory.Alloc(0, PhysicalMemory::Size(), bytes, page, &backing, 0,
+	                  PhysicalMemory::AllocationKind::Automatic))
+		return "donation allocation";
+	PhysicalMemory::PhysicalRanges reserved;
+	if (!memory.ReserveAutomatic(bytes, &reserved) ||
+	    reserved != PhysicalMemory::PhysicalRanges {{backing, bytes}})
+		return "initial reservation";
+	if (!memory.Map(base, backing, bytes) ||
+	    !memory.Map(base + bytes * 2, backing + page, 3 * page) ||
+	    !memory.Map(base + bytes * 3, backing + 2 * page, 2 * page))
+		return "aliased map";
+	reserved.clear();
+	if (memory.ReserveAutomatic(page, &reserved)) return "mapped pages available";
+	if (!memory.Unmap(base + page, 3 * page)) return "split original";
+	if (memory.ReserveAutomatic(page, &reserved)) return "split reclaimed live alias";
+	if (!memory.Unmap(base, page) || !memory.Unmap(base + 4 * page, 12 * page))
+		return "original unmap";
+	if (memory.ReserveAutomatic(bytes, &reserved)) return "reclaimed entire aliased allocation";
+	if (!memory.ReserveAutomatic(13 * page, &reserved) ||
+	    reserved !=
+	        PhysicalMemory::PhysicalRanges {{backing, page}, {backing + 4 * page, 12 * page}})
+		return "incorrect free union";
+	memory.RestoreAutomatic(reserved);
+	reserved.clear();
+	if (!memory.Unmap(base + bytes * 2, 3 * page)) return "first alias release";
+	if (!memory.ReserveAutomatic(2 * page, &reserved) ||
+	    reserved != PhysicalMemory::PhysicalRanges {{backing, 2 * page}})
+		return "partial alias availability";
+	memory.RestoreAutomatic(reserved);
+	reserved.clear();
+	if (!memory.Unmap(base + bytes * 3, page)) return "partial second alias release";
+	if (!memory.ReserveAutomatic(3 * page, &reserved) ||
+	    reserved != PhysicalMemory::PhysicalRanges {{backing, 3 * page}})
+		return "partial second alias reuse";
+	memory.RestoreAutomatic(reserved);
+	reserved.clear();
+	if (!memory.Unmap(base + bytes * 3 + page, page)) return "last alias release";
+	if (!memory.ReserveAutomatic(bytes, &reserved) ||
+	    reserved != PhysicalMemory::PhysicalRanges {{backing, bytes}})
+		return "final coalescing";
+	memory.RestoreAutomatic(reserved);
+	reserved.clear();
+	if (!memory.Release(backing, bytes)) return "donation release";
+	if (memory.ReserveAutomatic(page, &reserved)) return "released donation available";
+	return "";
+}
+#endif
 
 bool PhysicalMemory::Find(uint64_t phys_addr, AllocatedBlock* out) {
 	EXIT_IF(out == nullptr);
@@ -3460,14 +3536,13 @@ int KYTY_SYSV_ABI KernelMemoryPoolGetBlockStats(KernelMemoryPoolBlockStats* outp
 	return OK;
 }
 
-DebugStats GetDebugStats() {
+static DebugStats GetDebugStatsLocked() {
 	DebugStats stats;
 	stats.direct_total           = PhysicalMemory::Size();
 	stats.flexible_total         = FlexibleMemory::Size();
 	stats.pool_committed         = g_memory_pool_committed.load(std::memory_order_relaxed);
 	stats.cpu_page_entries_total = g_cpu_table_memory / MAPPING_TABLE_SIZE;
 	stats.gpu_page_entries_total = g_gpu_table_memory / MAPPING_TABLE_SIZE;
-	std::shared_lock state(g_memory_state_mutex);
 	if (g_physical_memory != nullptr) {
 		for (const auto& [start, block]: g_physical_memory->GetPhysicalBlocks()) {
 			switch (block.kind) {
@@ -3494,6 +3569,70 @@ DebugStats GetDebugStats() {
 		stats.gpu_page_entries = g_virtual_ranges->CountPageTableEntries(true);
 	}
 	return stats;
+}
+
+DebugStats GetDebugStats() {
+	std::shared_lock state(g_memory_state_mutex);
+	return GetDebugStatsLocked();
+}
+
+static void StartMemoryDiagnostics() {
+	g_memory_diagnostics = Common::MemoryDiagnostics::Start(
+	    ".guest.csv",
+	    "steady_ms,unix_ms,sample_ms,bookkeeping_valid,first_touch_enabled,guest_backing_capacity_"
+	    "bytes,"
+	    "guest_backing_committed_bytes,guest_first_touch_faults,direct_total_bytes,direct_"
+	    "allocated_bytes,"
+	    "pooled_allocated_bytes,automatic_allocated_bytes,direct_mapped_bytes,flexible_total_bytes,"
+	    "flexible_used_bytes,pool_committed_bytes,cpu_page_entries,gpu_page_entries,"
+	    "cpu_page_entries_total,gpu_page_entries_total,process_private_bytes,process_resident_"
+	    "bytes,"
+	    "process_peak_resident_bytes,system_available_bytes,system_total_bytes,system_commit_bytes,"
+	    "system_commit_limit_bytes,process_page_faults_total,process_read_bytes_total,process_"
+	    "write_bytes_total",
+	    [](std::ofstream& out) {
+		    const auto start   = Common::MemoryDiagnostics::SteadyMs();
+		    const auto unix_ms = Common::MemoryDiagnostics::UnixMs();
+		    // Backing lifetime is fixed until this sampler is joined in Shutdown.
+		    // First-touch counters are atomic and do not acquire the state lock.
+		    const auto                backing  = GetFirstTouchStats();
+		    const auto                capacity = PhysicalMemory::TotalSize();
+		    std::optional<DebugStats> stats;
+		    {
+			    std::shared_lock state(g_memory_state_mutex, std::try_to_lock);
+			    if (state.owns_lock()) stats = GetDebugStatsLocked();
+		    }
+		    const auto host = Common::SampleMemoryDiagnosticsHost();
+		    out << start << ',' << unix_ms << ',' << Common::MemoryDiagnostics::SteadyMs() - start
+		        << ',' << int(stats.has_value()) << ',' << int(backing.enabled) << ',' << capacity
+		        << ',';
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		    out << (backing.enabled ? backing.committed_bytes : capacity);
+#endif
+		    out << ',';
+		    if (backing.enabled) out << backing.faults;
+		    if (stats) {
+			    out << ',' << stats->direct_total << ',' << stats->direct_allocated << ','
+			        << stats->pooled_allocated << ',' << stats->automatic_allocated << ','
+			        << stats->direct_mapped << ',' << stats->flexible_total << ','
+			        << stats->flexible_used << ',' << stats->pool_committed << ','
+			        << stats->cpu_page_entries << ',' << stats->gpu_page_entries << ','
+			        << stats->cpu_page_entries_total << ',' << stats->gpu_page_entries_total;
+		    } else {
+			    // A busy bookkeeping lock is not a zero-memory sample.
+			    for (unsigned i = 0; i < 12; ++i)
+				    out << ',';
+		    }
+		    for (const auto value:
+		         {host.private_bytes, host.resident_bytes, host.peak_resident_bytes,
+		          host.system_available_bytes, host.system_total_bytes, host.system_commit_bytes,
+		          host.system_commit_limit_bytes, host.page_faults, host.process_read_bytes,
+		          host.process_write_bytes}) {
+			    out << ',';
+			    if (value) out << *value;
+		    }
+		    out << '\n';
+	    });
 }
 
 } // namespace Libs::LibKernel::Memory

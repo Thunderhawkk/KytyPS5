@@ -3,6 +3,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
@@ -10,6 +11,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/upstreamPaths.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -22,6 +24,7 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
+#include "graphics/host_gpu/renderer/pipeline/mipTailMemo.h"
 #include "graphics/host_gpu/renderer/pipeline/scalarReadCheck.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/pipeline/wolverineStores.h"
@@ -41,6 +44,7 @@
 #include <limits>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -202,11 +206,29 @@ static uint32_t FirstTailLevel(const ShaderTextureResource& texture) {
 	                                          1u,
 	                                          texture.LastLevel() + 1u,
 	                                          1u};
-	TileSurfaceLayout            layout {};
-	return texture.TileMode() != Prospero::TileMode::kLinear &&
-	               TileGetTiledTextureLayout(description, layout)
-	           ? layout.first_tail_level
-	           : description.levels;
+	const auto                   calculate = [&] {
+		TileSurfaceLayout layout {};
+		return texture.TileMode() != Prospero::TileMode::kLinear &&
+		               TileGetTiledTextureLayout(description, layout)
+		           ? layout.first_tail_level
+		           : description.levels;
+	};
+	static const bool enabled = [] {
+		const auto* v = std::getenv("KYTY_MIP_TAIL_MEMO");
+		return !v || v[0] != '0';
+	}();
+	if (!enabled || texture.TileMode() == Prospero::TileMode::kLinear) return calculate();
+	static thread_local MipTailMemo memo;
+	bool                            hit = false;
+	const auto tail = memo.Get({static_cast<uint32_t>(description.format),
+	                            static_cast<uint32_t>(description.tile_mode), description.width,
+	                            description.height, description.levels},
+	                           calculate, hit);
+	if (GpuActivity::enabled) {
+		(hit ? GpuActivity::mip_tail_memo_hits : GpuActivity::mip_tail_memo_misses)
+		    .fetch_add(1, std::memory_order_relaxed);
+	}
+	return tail;
 }
 
 // Reserved and unsupported T# fields must be zero; perf_mod only scales sampler state and the
@@ -1007,6 +1029,40 @@ static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
 	return {buffer.Handle(), offset, data.size_bytes()};
 }
 
+// Unlike guest storage buffers, these two host-owned shader payloads are read
+// only by the emitted shaders. GPU-filled flat buffers must always be fresh.
+static vk::DescriptorBufferInfo
+ReuseNativeUpload(RenderContext& context, std::span<const uint32_t> data,
+                  BufferRebindReuse::UploadMemo<vk::DescriptorBufferInfo>& memo,
+                  bool                                                     gpu_filled = false) {
+	if (!BufferRebindReuse::Enabled() || gpu_filled || data.size() > memo.Limit()) {
+		memo.Clear();
+		return NativeUpload(context, data);
+	}
+	auto&      scheduler = context.GetCommandScheduler();
+	auto&      stream    = context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+	const auto tick      = scheduler.CurrentTick();
+	if (const auto existing = memo.Find(tick, &stream, data)) {
+		if (GpuActivity::enabled) {
+			GpuActivity::rebind_upload_hits.fetch_add(1, std::memory_order_relaxed);
+			GpuActivity::rebind_upload_bytes.fetch_add(data.size_bytes(),
+			                                           std::memory_order_relaxed);
+			if (data.size() > 4096)
+				GpuActivity::large_upload_saved_bytes.fetch_add(data.size_bytes(),
+				                                                std::memory_order_relaxed);
+		}
+		return *existing;
+	}
+	const auto uploaded = NativeUpload(context, data);
+	// The allocation can flush/wait. If recording advanced, don't infer
+	// which tick owns the range: take the ordinary path on the next bind.
+	if (scheduler.CurrentTick() == tick)
+		memo.Store(tick, &stream, data, uploaded);
+	else
+		memo.Clear();
+	return uploaded;
+}
+
 // The flat words a shader wrote and only the shader reads (ResourceSnapshot::gpu_fills): copied
 // from the buffer cache into the uploaded flat buffer on the GPU, after every earlier write and
 // before the dispatch reads them, so that the walk did not wait for the shader that wrote them
@@ -1050,22 +1106,30 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
 			m_force_general_images.push_back(id);
 		image.binding.force_general |= image.binding.shader_write != storage;
 	}
+	if (!image.binding.is_bound) m_bound_images.push_back(id);
 	image.binding.is_bound = true;
 	image.binding.shader_write |= storage;
-	m_bound_images.push_back(id);
 }
 
 void RenderExecutor::BindRenderTarget(ImageId id) {
-	auto& image             = m_context.GetTextureCache().GetImage(id);
-	image.binding.is_target = true;
+	auto& image = m_context.GetTextureCache().GetImage(id);
+	// A merged target can inherit is_target before it is registered in this draw.
+	// The flag alone does not establish membership in the reset list.
 	m_bound_images.push_back(id);
+	image.binding.is_target = true;
 	m_target_images.push_back(id);
 }
 
 void RenderExecutor::ResetBindings() {
+	auto& cache = m_context.GetTextureCache();
 	for (const auto id: m_bound_images) {
-		m_context.GetTextureCache().m_slot_images[id].binding = {};
+		if (auto* image = cache.m_slot_images.try_get(id)) image->binding = {};
 	}
+	// Promotions also propagate target flags before a target is acquired.
+	for (const auto id: cache.m_merged_targets) {
+		if (auto* image = cache.m_slot_images.try_get(id)) image->binding = {};
+	}
+	cache.m_merged_targets.clear();
 	m_bound_images.clear();
 	m_target_images.clear();
 	m_force_general_images.clear();
@@ -1121,6 +1185,8 @@ void UnparkGroup(PreparedBindings& prepared, size_t slot,
 
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings&         prepared) {
+	GpuActivity::Scope                 diagnostic(GpuActivity::Binding);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::BindingHostNs);
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(!runtime);
 	const auto& program         = *runtime.program;
@@ -1164,8 +1230,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	        [&](uint64_t address, void* data, uint64_t bytes) {
 		        // Waits for the GPU, and the bytes are then what the GPU left. At the Trask stand
 		        // it came about 280 times in a run, about 55 ms in all, the longest 5.4 ms.
-		        auto& buffers = m_context.GetBufferCache();
-		        if (buffers.HasGpuDirtyBytes(address, bytes)) buffers.ReadMemory(address, bytes);
+		        // TryReadBufferBacking performs the authoritative GPU-dirty
+		        // check/readback itself; don't repeat the range query here.
 		        return Libs::LibKernel::Memory::TryReadBufferBacking(address, data, bytes);
 	        },
 	        store_reach);
@@ -1201,11 +1267,72 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			group.lookups.resize(all_values.size());
 			// A candidate out of the store's reach can't be written: it resolves as a null, which
 			// holds until it is in reach.
-			group.narrowed_now = store_reach_known && resource.written;
-			if (group.narrowed_now)
-				WolverineStores::Narrow(std::span(all_values), store_reach, group.narrowed,
-				                        group.narrowed_kept);
+			static const bool sparse_diff = [] {
+				const auto* v = std::getenv("KYTY_SPARSE_GROUP_DIFF");
+				return !v || v[0] != '0';
+			}();
+			static const bool verify_diff = [] {
+				const auto* v = std::getenv("KYTY_VERIFY_SPARSE_GROUP_DIFF");
+				return v && v[0] == '1';
+			}();
+			const bool narrowed = store_reach_known && resource.written;
+			const bool sparse =
+			    sparse_diff && narrowed && group.narrowed_now && group.reuse.valid &&
+			    group.reuse.key == resource && group.narrowed.size() == all_values.size() &&
+			    group.reuse.values.size() == all_values.size() && !all_values.empty() &&
+			    group.narrowed_null_width == all_values.front().dword_count;
+			group.changed_ranks.clear();
+			if (sparse)
+				group.changed_ranks.assign(group.narrowed_kept.begin(), group.narrowed_kept.end());
+			// A new null width invalidates every previously synthesized null.
+			if (narrowed && !all_values.empty() &&
+			    group.narrowed_null_width != all_values.front().dword_count) {
+				group.narrowed.clear();
+				group.narrowed_kept.clear();
+			}
+			group.narrowed_now = narrowed;
+			if (group.narrowed_now) {
+				// Exact table comparison, then indexed reach lookup.
+				// Avoid scanning/decoding every unreachable candidate
+				// repeatedly. No new reach assumptions are introduced.
+				const auto key = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&resource)) *
+				                  0x9e3779b97f4a7c15ull) >>
+				                 59;
+				if (all_values.size() >= 1024 &&
+				    m_store_rank_memos[key].Lookup(std::span(all_values), store_reach,
+				                                   m_store_rank_scratch)) {
+					WolverineStores::ApplyRanks(std::span(all_values), m_store_rank_scratch,
+					                            group.narrowed, group.narrowed_kept);
+				} else
+					WolverineStores::Narrow(std::span(all_values), store_reach, group.narrowed,
+					                        group.narrowed_kept);
+			}
+			if (narrowed && !all_values.empty())
+				group.narrowed_null_width = all_values.front().dword_count;
 			const auto& values = group.narrowed_now ? group.narrowed : all_values;
+			std::optional<std::span<const uint32_t>> changed_ranks;
+			if (sparse) {
+				group.changed_ranks.insert(group.changed_ranks.end(), group.narrowed_kept.begin(),
+				                           group.narrowed_kept.end());
+				std::sort(group.changed_ranks.begin(), group.changed_ranks.end());
+				group.changed_ranks.erase(
+				    std::unique(group.changed_ranks.begin(), group.changed_ranks.end()),
+				    group.changed_ranks.end());
+				if (verify_diff) {
+					for (uint32_t rank = 0; rank < values.size(); ++rank) {
+						if (!(group.reuse.values[rank] == values[rank]) &&
+						    !std::binary_search(group.changed_ranks.begin(),
+						                        group.changed_ranks.end(), rank))
+							EXIT("sparse group proof missed changed rank %u", rank);
+					}
+				}
+				changed_ranks = std::span<const uint32_t>(group.changed_ranks);
+				if (GpuActivity::enabled) {
+					GpuActivity::sparse_group_hits.fetch_add(1, std::memory_order_relaxed);
+					GpuActivity::sparse_group_skipped.fetch_add(
+					    values.size() - group.changed_ranks.size(), std::memory_order_relaxed);
+				}
+			}
 			// Marvel's Wolverine's Trask outpost repeats about 54,000 lookups a frame in its effect
 			// passes, about 25 draws of 11-22 groups each, nearly all of them what the group's last
 			// draw found. A repeat reads the texture cache's page table for the draw's targets and
@@ -1284,7 +1411,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				    BindImage(binding.image_id,
 				              binding.desc.type == TextureCache::BindingType::Storage);
 				    return true;
-			    });
+			    },
+			    changed_ranks);
 			// Every Held candidate now has its lookup done under this state: repeated or just
 			// resolved.
 			group.lookups_held = {};
@@ -1363,9 +1491,26 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		const auto                             work  = heap->TakeWork(m_target_images);
 		uint32_t                               empty = 0;
 		std::unordered_map<uint64_t, uint32_t> made; // address -> the slot that made an image there
-		for (const auto& change: work) {
-			IR::DescriptorValue descriptor {.dwords = change.descriptor, .dword_count = 8u};
+		// The descriptor snapshot is immutable, and each result slot is
+		// disjoint. This phase has no access to image/cache/scheduler state.
+		auto& decoded = m_heap_decode_scratch;
+		decoded.resize(work.size());
+		for (size_t i = 0; i < work.size(); ++i) {
+			IR::DescriptorValue descriptor {.dwords = work[i].descriptor, .dword_count = 8u};
 			auto                info = IR::HeapImageInfo(descriptor, false);
+			if (const auto loaded = (info >> IR::ImageHeapLevelShift) & 0xfu; info && loaded) {
+				const auto entry = DecodeNativeDescriptor<ShaderTextureResource>(descriptor);
+				const auto tail  = FirstTailLevel(entry);
+				if (loaded > tail)
+					info = (info & ~(0xfu << IR::ImageHeapLevelShift)) |
+					       (tail << IR::ImageHeapLevelShift);
+			}
+			decoded[i] = info;
+		}
+		for (size_t work_index = 0; work_index < work.size(); ++work_index) {
+			const auto&         change = work[work_index];
+			IR::DescriptorValue descriptor {.dwords = change.descriptor, .dword_count = 8u};
+			auto                info = decoded[work_index];
 			if (info == 0u) {
 				heap->Clear(change.slot);
 				++empty;
@@ -1382,12 +1527,6 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			// The guest's mip tail stays whole: as a texture of their own, levels from inside it
 			// lie elsewhere in its tail block. The image starts at the tail's first level at the
 			// latest; the view's min LOD still keeps sampling at the loaded level.
-			if (const auto loaded = (info >> IR::ImageHeapLevelShift) & 0xfu; loaded != 0u) {
-				const auto tail = FirstTailLevel(entry);
-				if (loaded > tail)
-					info = (info & ~(0xfu << IR::ImageHeapLevelShift)) |
-					       (tail << IR::ImageHeapLevelShift);
-			}
 			const auto first = (info >> IR::ImageHeapLevelShift) & 0xfu;
 			const bool held =
 			    first != 0u && m_context.GetTextureCache().HoldsLevels(
@@ -1501,6 +1640,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 }
 
 void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
+	GpuActivity::Scope                 diagnostic(GpuActivity::Binding);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::BindingHostNs);
 	KYTY_PROFILER_FUNCTION();
 	auto& cache = m_context.GetBufferCache();
 	for (auto* stage: stages) {
@@ -1580,7 +1721,8 @@ bool RenderExecutor::UploadDrawIndex(RenderContext& context, PreparedBindings& s
 		if (registers[dword] - program.user_data_base != slot + 8u) continue;
 		stage.shader_data[dword] = draw_index;
 		if (!program.bindings.UsesPushData())
-			stage.shader_data_buffer = NativeUpload(context, stage.shader_data);
+			stage.shader_data_buffer =
+			    ReuseNativeUpload(context, stage.shader_data, stage.data_upload_memo);
 		return true;
 	}
 	return false;
@@ -1616,6 +1758,9 @@ void RenderExecutor::CommitDrawIndex(CommandBuffer& buffer, uint32_t dword, uint
 }
 
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+	GpuActivity::Scope diagnostic(GpuActivity::Binding);
+	if (GpuActivity::enabled) GpuActivity::rebind_calls.fetch_add(1, std::memory_order_relaxed);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::BindingHostNs);
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF((prepared.runtime == nullptr || !*prepared.runtime) &&
 	        !KYTY_UPSTREAM_PATH("e827c92a2"));
@@ -1643,7 +1788,17 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		uint64_t   track         = 0;
 		Buffer*    bound         = nullptr;
 		const auto buffer        = static_cast<size_t>(&resource - program.info.buffers.data());
-		prepared.buffers[index]  = NativeStorageBuffer(
+		std::optional<GpuActivity::BindingTimer> binding_timer;
+		if (GpuActivity::dispatch_costs && program.shader_hash == 0x7b9afb57ad4a6c7bull) {
+			binding_timer.emplace(false, index, prepared.buffer_sources[index].address);
+			if (index == 6) {
+				auto& trace         = *GpuActivity::dispatch_costs;
+				trace.slot6_size    = prepared.buffer_sources[index].size;
+				trace.slot6_address = prepared.buffer_sources[index].address;
+				if (resource.written) ++trace.slot6_write_calls;
+			}
+		}
+		prepared.buffers[index] = NativeStorageBuffer(
 		    m_context, prepared.buffer_sources[index], resource, buffer_offset,
 		    buffer < snapshot.buffer_writes.size() ? snapshot.buffer_writes[buffer]
 		                                           : std::pair<uint64_t, uint64_t> {0, UINT64_MAX},
@@ -1684,7 +1839,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	}
 	if (layout.image_forms) prepared.shader_data[layout.ImageFormDword()] = snapshot.image_forms;
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0) {
-		prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt);
+		prepared.flattened_srt =
+		    ReuseNativeUpload(m_context, snapshot.flattened_srt, prepared.flat_upload_memo,
+		                      !snapshot.gpu_fills.empty());
 		if (!snapshot.gpu_fills.empty())
 			CopyGpuFills(m_context, prepared.flattened_srt, snapshot.gpu_fills);
 	}
@@ -1694,7 +1851,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		prepared.program_constants = {buffer.Handle(), 0, buffer.Size()};
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0) {
-		prepared.shader_data_buffer = NativeUpload(m_context, prepared.shader_data);
+		prepared.shader_data_buffer =
+		    ReuseNativeUpload(m_context, prepared.shader_data, prepared.data_upload_memo);
 	}
 }
 
@@ -1740,6 +1898,8 @@ void SettleGroup(PreparedBindings::Group& group, const std::vector<TextureBindin
 } // namespace
 
 void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+	GpuActivity::Scope                 diagnostic(GpuActivity::Binding);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::BindingHostNs);
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF((prepared.runtime == nullptr || !*prepared.runtime) &&
 	        !KYTY_UPSTREAM_PATH("e827c92a2"));
@@ -1750,26 +1910,56 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	// Groups come from PrepareBindings only; the vector never shrinks.
 	if (prepared.image_groups.size() < images.size()) prepared.image_groups.resize(images.size());
 	prepared.image_fills.resize(images.size()); // likewise: bindings can come from elsewhere
-	auto& texture_cache       = m_context.GetTextureCache();
-	bool  in_group            = false;
-	bool  group_image_changed = false;
+	auto& texture_cache = m_context.GetTextureCache();
+	auto* trace         = GpuActivity::dispatch_costs;
+	if (trace && !trace->target_shader) trace = nullptr;
+	std::unordered_set<uint32_t> visited_images;
+	const auto                   note_visit = [&](const TextureBinding& binding) {
+		if (!trace) return;
+		if (!binding.image_id)
+			++trace->image_null;
+		else if (visited_images.insert(binding.image_id.index).second)
+			++trace->image_unique;
+		else
+			++trace->image_repeats;
+	};
+	const auto find_view = [&](ImageId id, const auto& desc) {
+		if (!trace) return texture_cache.FindTexture(id, desc);
+		GpuActivity::DispatchTimer timer(&GpuActivity::DispatchCosts::find_view_ns);
+		return texture_cache.FindTexture(id, desc);
+	};
+	bool in_group            = false;
+	bool group_image_changed = false;
 	// Acquire each view before a later overlapping descriptor can replace its image.
 	const auto rebind = [&](TextureBinding&                              binding,
 	                        const ShaderRecompiler::IR::ImageResource&   resource,
 	                        const ShaderRecompiler::IR::DescriptorValue& value,
 	                        uint64_t*                                    fill = nullptr) {
+		if (GpuActivity::dispatch_costs) ++GpuActivity::dispatch_costs->descriptor_visits;
+		note_visit(binding);
 		if (!binding.image_id) return;
+		const auto                               old_view = binding.image_view;
+		std::optional<GpuActivity::BindingTimer> binding_timer;
+		if (GpuActivity::dispatch_costs && program.shader_hash == 0x7b9afb57ad4a6c7bull)
+			binding_timer.emplace(true,
+			                      static_cast<uint32_t>(&resource - program.info.images.data()),
+			                      DecodeNativeDescriptor<ShaderTextureResource>(value).Base40());
 		const auto first_image = binding.image_id;
 		const auto old_image   = texture_cache.m_slot_images.try_get(binding.image_id);
 		if (old_image == nullptr || !old_image->registered || old_image->binding.needs_rebind) {
 			if (old_image != nullptr) {
 				old_image->binding = {};
 			}
-			binding = ResolveTexture(resource, value);
+			{
+				if (trace) ++trace->image_resolves;
+				GpuActivity::DispatchTimer timer(&GpuActivity::DispatchCosts::resolve_image_ns);
+				binding = ResolveTexture(resource, value);
+			}
 			if (fill != nullptr) *fill = 0;
 			BindImage(binding.image_id, binding.desc.type == TextureCache::BindingType::Storage);
 			if (!binding.image_id) { // a storage candidate bound as null (ResolveTextureFully), as
 				                     // the heap path below
+				if (trace) ++trace->image_primary_changes;
 				if (in_group) group_image_changed = true;
 				binding.image_view = nullptr;
 				binding.mip_views.clear();
@@ -1787,12 +1977,14 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 				desc.view_info.level_count = 1;
 				// The shader selects the mip after applying the guest minimum LOD.
 				desc.view_info.min_lod = 0;
-				binding.mip_views.push_back(texture_cache.FindTexture(binding.image_id, desc));
+				binding.mip_views.push_back(find_view(binding.image_id, desc));
 			}
 			binding.image_view = binding.mip_views.front();
 		} else {
-			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
+			binding.image_view = find_view(binding.image_id, binding.desc);
 		}
+		if (trace && (first_image != binding.image_id || old_view != binding.image_view))
+			++trace->image_primary_changes;
 		auto&      image   = texture_cache.GetImage(binding.image_id);
 		const bool storage = binding.desc.type == TextureCache::BindingType::Storage;
 		image.usage.storage |= storage;
@@ -1845,16 +2037,27 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		walk.rebind_notices = notices_end;
 		in_group            = false;
 	}
+	GpuActivity::DispatchTimer heap_entries_timer(&GpuActivity::DispatchCosts::heap_descriptor_ns);
+	if (trace) trace->heap_descriptor_visits += prepared.heap_images.size();
 	for (auto& entry: prepared.heap_images) {
-		auto&      binding   = entry.texture;
+		if (GpuActivity::dispatch_costs) ++GpuActivity::dispatch_costs->descriptor_visits;
+		auto& binding = entry.texture;
+		note_visit(binding);
+		const auto old_id    = binding.image_id;
+		const auto old_view  = binding.image_view;
 		const auto old_image = texture_cache.m_slot_images.try_get(binding.image_id);
 		if (old_image == nullptr || (!old_image->registered && !old_image->info.data.Empty()) ||
 		    old_image->binding.needs_rebind) {
 			if (old_image != nullptr) {
 				old_image->binding = {};
 			}
-			binding = ResolveTexture(entry.resource, entry.descriptor, false);
+			{
+				if (trace) ++trace->image_resolves;
+				GpuActivity::DispatchTimer timer(&GpuActivity::DispatchCosts::resolve_image_ns);
+				binding = ResolveTexture(entry.resource, entry.descriptor, false);
+			}
 			if (!binding.image_id) {
+				if (trace && (old_id || old_view)) ++trace->image_primary_changes;
 				binding.image_view = nullptr;
 				continue;
 			}
@@ -1865,7 +2068,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			}
 			BindImage(binding.image_id, false);
 		}
-		binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
+		binding.image_view = find_view(binding.image_id, binding.desc);
+		if (trace && (old_id != binding.image_id || old_view != binding.image_view))
+			++trace->image_primary_changes;
 	}
 }
 
@@ -1908,6 +2113,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     vk::PipelineBindPoint              pipeline_bind_point,
                                     const PipelineCache::Pipeline&     pipeline,
                                     std::span<PreparedBindings* const> prepared_bindings) {
+	GpuActivity::Scope                 diagnostic(GpuActivity::Binding);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::BindingHostNs);
 	KYTY_PROFILER_FUNCTION();
 	auto                           vk_buffer              = buffer.Recorder();
 	size_t                         image_descriptor_count = 0;
@@ -2361,7 +2568,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		// own image infos, and none over its tail (image arrays are partially bound; a
 		// push-descriptor set's are not).
 		std::sort(m_descriptor_runs.begin(), m_descriptor_runs.end());
-		std::vector<vk::WriteDescriptorSet> runs;
+		auto& runs = m_descriptor_run_scratch;
+		runs.clear();
 		runs.reserve(m_descriptor_writes.size() + m_descriptor_runs.size() * 2u);
 		size_t runs_split = SIZE_MAX;
 		for (size_t index = 0; index < m_descriptor_writes.size(); ++index) {
@@ -2382,7 +2590,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			};
 			size_t next = begin;
 			for (const auto& [run_begin, run_end, source]: m_descriptor_runs) {
-				if (run_end <= next || run_begin >= end) continue;
+				if (run_begin >= end) break;
+				if (run_end <= next) continue;
 				if (run_begin > next) add(next, run_begin, m_descriptor_images.data() + next);
 				const auto from = std::max(next, run_begin);
 				const auto to   = std::min(end, run_end);

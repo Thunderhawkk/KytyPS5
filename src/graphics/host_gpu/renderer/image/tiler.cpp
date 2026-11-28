@@ -89,7 +89,7 @@ TileManager::~TileManager() {
 TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
                                          uint64_t linear_capacity, const ImageInfo& info,
                                          uint32_t levels, uint64_t source_base,
-                                         uint64_t target_base) {
+                                         uint64_t target_base, bool allow_wait) {
 	levels = levels != 0 ? levels : info.resources.levels;
 	EXIT_IF(levels == 0 || levels > MaxMipLevels || levels > info.resources.levels ||
 	        tiled_capacity == 0 || linear_capacity == 0);
@@ -200,9 +200,17 @@ TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
 	const auto& limits = m_graphics.GetPhysicalDeviceProperties().limits;
 	const auto  params_size =
 	    static_cast<uint16_t>(offsetof(TilingParams, mips) + levels * sizeof(Mip));
-	const auto offset = m_stream_buffer.Copy(
-	    &params, params_size,
-	    std::max<uint64_t>(limits.minUniformBufferOffsetAlignment, alignof(TilingParams)));
+	const auto alignment =
+	    std::max<uint64_t>(limits.minUniformBufferOffsetAlignment, alignof(TilingParams));
+	const auto offset = [&] {
+		if (allow_wait) return m_stream_buffer.Copy(&params, params_size, alignment);
+		const auto [mapped, offset] = m_stream_buffer.Map(params_size, alignment, false);
+		if (!mapped) return UINT64_MAX;
+		std::memcpy(mapped, &params, params_size);
+		m_stream_buffer.Commit();
+		return offset;
+	}();
+	if (offset == UINT64_MAX) return {};
 	const auto slot =
 	    ((tile ? FamilyCount : 0u) + static_cast<uint32_t>(block.family)) * BytesPerElementCount +
 	    std::countr_zero(block.bytes_per_element);
@@ -333,8 +341,10 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 }
 
 TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
-                                        const ImageInfo& info, uint32_t levels) {
+                                        const ImageInfo& info, uint32_t levels,
+                                        uint64_t source_bytes) {
 	if (!info.IsTiled()) {
+		EXIT_IF(source_bytes && source_bytes != info.data.size);
 		const Result source {tiled, tiled_offset, info.data.size};
 		return info.GetColorTransform() == ColorTransform::None
 		           ? source
@@ -345,11 +355,40 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 	    std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
 	const uint64_t source_base     = tiled_offset & (descriptor_alignment - 1);
 	const auto     linear_capacity = info.LinearSize(levels);
-	const auto     tiling =
-	    Prepare(false, info.data.size, linear_capacity, info, levels, source_base, 0);
-	auto scratch = GetScratchBuffer(linear_capacity, tiled);
-	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling, true);
+	const auto     capacity        = source_bytes ? source_bytes : info.data.size;
+	EXIT_IF(capacity > info.data.size);
+	const auto tiling  = Prepare(false, capacity, linear_capacity, info, levels, source_base, 0);
+	auto       scratch = GetScratchBuffer(linear_capacity, tiled);
+	Record(tiled, tiled_offset, capacity, scratch.buffer, 0, scratch.size, tiling, true);
 	return {scratch.buffer, 0, linear_capacity};
+}
+
+TileManager::Result TileManager::TryDetile(vk::Buffer tiled, uint64_t tiled_offset,
+                                           const ImageInfo& info) {
+	if (!info.IsTiled())
+		return info.GetColorTransform() == ColorTransform::None
+		           ? Result {tiled, tiled_offset, info.data.size}
+		           : Result {};
+	// Do not compile a pipeline or grow scratch on speculation.
+	const auto& block = info.tiling.block;
+	if (!std::has_single_bit(block.bytes_per_element) || block.bytes_per_element > 16 ||
+	    block.family >= TileBlockFamily::Count)
+		return {};
+	const auto slot     = static_cast<uint32_t>(block.family) * BytesPerElementCount +
+	                      std::countr_zero(block.bytes_per_element);
+	auto&      scratch  = m_scratch[m_scratch[0] && m_scratch[0]->Handle() == tiled ? 1 : 0];
+	const auto capacity = info.LinearSize();
+	if (!m_pipelines[slot] || !scratch || !capacity ||
+	    scratch->Size() < Common::AlignUp(capacity, 4))
+		return {};
+	const auto alignment = std::max<uint64_t>(
+	    m_graphics.GetPhysicalDeviceProperties().limits.minStorageBufferOffsetAlignment, 4);
+	const auto tiling =
+	    Prepare(false, info.data.size, capacity, info, 0, tiled_offset & (alignment - 1), 0, false);
+	if (!tiling.params_size) return {};
+	Record(tiled, tiled_offset, info.data.size, scratch->Handle(), 0, scratch->Size(), tiling,
+	       true);
+	return {scratch->Handle(), 0, capacity};
 }
 
 void TileManager::Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linear_capacity,

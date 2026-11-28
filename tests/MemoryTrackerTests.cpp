@@ -413,6 +413,18 @@ void TestRangeSetModel() {
     std::fill(model.begin() + static_cast<ptrdiff_t>(at), model.begin() + static_cast<ptrdiff_t>(at + size),
               add ? 1u : 0u);
     Check(Runs(set) == Runs(model, origin), "range set differs from its byte model");
+    const auto q=NextRandom(state)%span;
+    const auto n=1+NextRandom(state)%(span-q);
+    const auto first=model.begin()+static_cast<ptrdiff_t>(q),last=first+static_cast<ptrdiff_t>(n);
+    Check(set.Intersects(origin+q,n)==std::any_of(first,last,[](auto v){return v!=0;}),"range query intersection");
+    Check(set.Contains(origin+q,n)==std::all_of(first,last,[](auto v){return v!=0;}),"range query containment");
+    std::vector<uint8_t> actual(n,0);
+    set.ForEachInRange(origin+q,n,[&](uint64_t begin,uint64_t end){
+        Check(begin>=origin+q && end<=origin+q+n && end>begin,"range query clipping");
+        std::fill(actual.begin()+static_cast<ptrdiff_t>(begin-origin-q),
+                  actual.begin()+static_cast<ptrdiff_t>(end-origin-q),1u);
+    });
+    Check(std::equal(actual.begin(),actual.end(),first),"range query enumeration");
   }
 }
 
@@ -596,6 +608,57 @@ void TestCpuDirtyUpload() {
   Check(tracker.IsRegionCpuModified(address, page_size) && IsWritable(memory),
         "explicit CPU dirtiness did not release write protection");
   tracker.UntrackMemory(address, page_size * 2);
+  Release(memory);
+}
+
+void TestDirtyPageProvenance() {
+  namespace P = Common::DirtyPageProvenance;
+  using Libs::Graphics::TRACKER_PAGE_SIZE;
+  // The model uses 1024 pages, including a fault on a different region.
+  P::Pages<1024> model;
+  Common::BitArray<1024> mask;
+  mask.SetRange(0, 10);
+  model.MarkEvent(1,5,0x100000,TRACKER_PAGE_SIZE,{P::Reason::Fault,0x102000});
+  model.MarkEvent(5,7,0x100000,TRACKER_PAGE_SIZE,{P::Reason::Fault,0x200000});
+  model.Mark(7,8,P::Reason::Map);
+  model.Mark(8,9,P::Reason::Eviction);
+  model.Mark(9,10,P::Reason::Unmap);
+  P::Counts counts{};
+  model.Count(mask,TRACKER_PAGE_SIZE,counts);
+  Check(counts[0]==TRACKER_PAGE_SIZE && counts[1]==TRACKER_PAGE_SIZE &&
+        counts[2]==5*TRACKER_PAGE_SIZE && counts[3]==TRACKER_PAGE_SIZE &&
+        counts[4]==TRACKER_PAGE_SIZE && counts[5]==TRACKER_PAGE_SIZE,
+        "provenance mask classification mismatch");
+  if (!P::Enabled()) return;
+  TrackerHarness harness;
+  auto& tracker = harness.tracker;
+  auto* memory = Allocate(harness.page_manager, 8);
+  auto base = reinterpret_cast<uint64_t>(memory);
+  auto count_upload = [&] {
+    P::Counts result{};
+    uint64_t bytes=0;
+    tracker.ForEachUploadRange(base,8*TRACKER_PAGE_SIZE,false,
+        [&](uint64_t,uint64_t size) noexcept { bytes+=size; }, []() noexcept {}, &result);
+    uint64_t total=0;
+    for (auto value:result) total+=value;
+    Check(total==bytes,"dirty provenance did not match upload walk");
+    return result;
+  };
+  Check(count_upload()[0]==8*TRACKER_PAGE_SIZE,"initial pages not attributed");
+  tracker.InvalidateRegion(base,4*TRACKER_PAGE_SIZE,[] {},{P::Reason::Fault,base+TRACKER_PAGE_SIZE+7});
+  tracker.InvalidateRegion(base+4*TRACKER_PAGE_SIZE,TRACKER_PAGE_SIZE,[] {},{P::Reason::Map});
+  tracker.InvalidateRegion(base+5*TRACKER_PAGE_SIZE,TRACKER_PAGE_SIZE,[] {},{P::Reason::Unmap});
+  tracker.UntrackMemory(base+6*TRACKER_PAGE_SIZE,TRACKER_PAGE_SIZE);
+  tracker.MarkRegionAsCpuModified(base+7*TRACKER_PAGE_SIZE,TRACKER_PAGE_SIZE);
+  counts=count_upload();
+  Check(counts[0]==0 && counts[1]==TRACKER_PAGE_SIZE && counts[2]==3*TRACKER_PAGE_SIZE &&
+        counts[3]==TRACKER_PAGE_SIZE && counts[4]==TRACKER_PAGE_SIZE &&
+        counts[5]==TRACKER_PAGE_SIZE && counts[6]==TRACKER_PAGE_SIZE && counts[7]==0,
+        "actual tracking event attribution mismatch");
+  Check(count_upload()==P::Counts{},"clean pages retained in upload provenance");
+  tracker.MarkRegionAsCpuModified(base,TRACKER_PAGE_SIZE,{P::Reason::Map});
+  Check(count_upload()[3]==TRACKER_PAGE_SIZE,"new dirty epoch did not replace old cause");
+  tracker.UntrackMemory(base,8*TRACKER_PAGE_SIZE);
   Release(memory);
 }
 
@@ -1933,6 +1996,7 @@ int main(int argc, char **argv) {
   TestQueriesDoNotRequireMappedOwnership();
   TestConcurrentRegionPublication();
   TestCpuDirtyUpload();
+  TestDirtyPageProvenance();
   TestKnownZero();
   TestPreflushTable();
   TestPreflushCopyLimit();
@@ -1955,6 +2019,21 @@ int main(int argc, char **argv) {
   TestKeptGpuProtectionRuns();
   TestGpuRemarkKeepsProtection();
   TestRangeCpuClean();
+  {
+    using Libs::Graphics::RegionManager;
+    using Libs::Graphics::TRACKER_REGION_SIZE;
+    PageManager manager;
+    const uint64_t base=0x4000000000ull;
+    RegionManager first(manager,base);
+    RegionManager second(manager,base+TRACKER_REGION_SIZE);
+    const auto fine=RegionManager::CpuDirtied(base,4096);
+    const auto coarse=RegionManager::CpuDirtied(base,32ull*1024*1024);
+    second.ChangeState<Libs::Graphics::DirtySource::Cpu,true>(base+TRACKER_REGION_SIZE,4096);
+    Check(RegionManager::CpuDirtied(base,4096)==fine,"unrelated fine region invalidated");
+    Check(RegionManager::CpuDirtied(base,32ull*1024*1024)!=coarse,"large range generation missed change");
+    first.ChangeState<Libs::Graphics::DirtySource::Cpu,true>(base,4096);
+    Check(RegionManager::CpuDirtied(base,4096)!=fine,"fine range generation missed change");
+  }
   TestFatalPaths();
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
   TestFaultOnProtectedStack();

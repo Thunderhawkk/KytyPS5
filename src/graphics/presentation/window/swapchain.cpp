@@ -7,6 +7,7 @@
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -555,7 +556,8 @@ void Swapchain::Destroy() {
 	auto& graphics = m_window.graphic_ctx;
 
 	{
-		Common::LockGuard queue_lock(graphics.queue_mutex);
+		Common::LockGuard  queue_lock(graphics.queue_mutex);
+		GpuActivity::Scope diagnostic(GpuActivity::QueueIdle);
 		RequireVulkanSuccess(graphics.queue.waitIdle(), "wait for swapchain queue");
 	}
 	if (m_system_overlay != nullptr) {
@@ -638,12 +640,14 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	// Repeated frames can wrap the semaphore ring without acquiring a new source frame.
 	// Wait for the submission that consumed this slot before signaling it again.
 	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
-	const auto result = m_frame_generation
-	                        ? Fsr3::FrameGen::AcquireNextImage(
-	                              m_handle, m_image_acquired[m_frame_index], &m_image_index)
-	                        : m_window.graphic_ctx.device.acquireNextImageKHR(
-	                              m_handle, std::numeric_limits<uint64_t>::max(),
-	                              m_image_acquired[m_frame_index], nullptr, &m_image_index);
+	GpuActivity::Scope diagnostic(GpuActivity::Acquire);
+	const auto         result = m_frame_generation
+	                                ? Fsr3::FrameGen::AcquireNextImage(
+	                                      m_handle, m_image_acquired[m_frame_index], &m_image_index)
+	                                : m_window.graphic_ctx.device.acquireNextImageKHR(
+	                                      m_handle, std::numeric_limits<uint64_t>::max(),
+	                                      m_image_acquired[m_frame_index], nullptr, &m_image_index);
+	diagnostic.Finish();
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:
@@ -1013,7 +1017,8 @@ Swapchain::Status Swapchain::Present() {
 	present.pWaitSemaphores    = &ready;
 	present.waitSemaphoreCount = 1;
 
-	vk::Result result;
+	vk::Result         result;
+	GpuActivity::Scope diagnostic(GpuActivity::Present);
 	if (m_frame_generation) {
 		// Not under queue_mutex: the swapchain's submissions to the queue take it themselves.
 		result = Fsr3::FrameGen::Present(m_window.graphic_ctx.queue, present);
@@ -1021,6 +1026,7 @@ Swapchain::Status Swapchain::Present() {
 		Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
 	}
+	diagnostic.Finish();
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:

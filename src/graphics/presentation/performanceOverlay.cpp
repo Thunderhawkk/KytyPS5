@@ -3,6 +3,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "imgui.h"
 #include "kernel/memory.h"
@@ -15,6 +16,8 @@
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -179,6 +182,13 @@ bool GuestStalled(Clock::time_point now) {
 // the present path. While the guest stops flipping (loading screens), ask for one repaint per
 // interval.
 void SamplerThread(const std::stop_token& stop) {
+	std::ofstream activity_log;
+	const auto    started = Clock::now();
+	if (const char* path = std::getenv("KYTY_GPU_ACTIVITY_CSV"); path && *path) {
+		activity_log.open(path);
+		activity_log << "elapsed_ms,ms_since_last_flip,operation,opcode,operation_age_ms,queued_"
+		                "submissions\n";
+	}
 	std::optional<Common::HostStatsSampler> sampler;
 	uint64_t                                sampled_generation = 0;
 	std::unique_lock                        lock(g_host_mutex);
@@ -192,6 +202,32 @@ void SamplerThread(const std::stop_token& stop) {
 		if (!sampler || generation != sampled_generation) {
 			sampler.emplace();
 			sampled_generation = generation;
+		}
+		if (activity_log.is_open()) {
+			const auto        state  = GpuActivity::active.load(std::memory_order_relaxed);
+			const auto        queued = GpuActivity::queued.load(std::memory_order_relaxed);
+			const auto        now    = Clock::now();
+			Clock::time_point flip;
+			{
+				std::scoped_lock frame_lock(g_frame_mutex);
+				flip = g_frames.last_flip;
+			}
+			const uint16_t op     = state & 0xffff;
+			const bool     packet = op >= GpuActivity::Packet;
+			activity_log
+			    << std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count()
+			    << ',';
+			if (flip != Clock::time_point {})
+				activity_log
+				    << std::chrono::duration_cast<std::chrono::milliseconds>(now - flip).count();
+			activity_log << ',' << (!state ? "between_operations" : GpuActivity::Name(op)) << ',';
+			if (packet) activity_log << (op - GpuActivity::Packet);
+			activity_log << ',';
+			if (state) {
+				const auto sample_ms = GpuActivity::NowMs();
+				activity_log << (sample_ms >= (state >> 16) ? sample_ms - (state >> 16) : 0);
+			}
+			activity_log << ',' << queued << std::endl;
 		}
 		auto stats = sampler->Sample();
 		lock.lock();
@@ -431,6 +467,12 @@ void FrameTimingRows(const Snapshot& shown) {
 	};
 	row("Guest GPU / compile", ms(Counter::GpuThreadBusyNs),
 	    ms(Counter::ShaderCompileNs) + ms(Counter::PipelineCreateNs));
+	row("Draw / dispatch", ms(Counter::DrawHostNs), ms(Counter::DispatchHostNs));
+	Row("Resource binding", shown.frame_count
+	                            ? Fmt("%.1f", ms(Counter::BindingHostNs) / shown.frame_count)
+	                            : std::string("n/a"));
+	row("Buffer / texture upload", ms(Counter::BufferUploadHostNs),
+	    ms(Counter::TextureUploadHostNs));
 	row("GPU wait / present", ms(Counter::GpuWaitNs), ms(Counter::PresentNs));
 	row("Acquire / overlay", ms(Counter::PresentAcquireNs), ms(Counter::OverlayNs));
 }
@@ -766,11 +808,43 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 } // namespace
 
 void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) noexcept {
+	if (GpuActivity::enabled)
+		GpuActivity::last_flip.store(GpuActivity::NowMs(), std::memory_order_relaxed);
 	if (!Common::DebugCounters::Enabled()) {
 		return;
 	}
 	std::scoped_lock lock(g_frame_mutex);
-	g_frames.Record(Clock::now(), ReadCounters());
+	const auto       now    = Clock::now();
+	const auto       totals = ReadCounters();
+	// Independent individual flip stream (not the 1-second overlay sample).
+	// Existing counter snapshot is reused; no additional GPU synchronization.
+	static std::ofstream flip_log = [] {
+		const auto*   path = std::getenv("KYTY_FLIP_TIMINGS_CSV");
+		std::ofstream out;
+		if (path && *path) out.open(path);
+		if (out)
+			out << "steady_ms,interval_ms,draws,dispatches,draw_ns,binding_ns,guest_width,guest_"
+			       "height\n";
+		return out;
+	}();
+	if (flip_log.is_open() && g_frames.last_flip != Clock::time_point {}) {
+		const auto ms = std::chrono::duration<double, std::milli>(now - g_frames.last_flip).count();
+		flip_log
+		    << std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count()
+		    << ',' << ms;
+		for (auto c:
+		     {Counter::Draws, Counter::Dispatches, Counter::DrawHostNs, Counter::BindingHostNs}) {
+			const auto at = static_cast<size_t>(c);
+			flip_log << ',' << totals[at] - g_frames.flip_totals[at];
+		}
+		flip_log << ',' << guest_width << ',' << guest_height << '\n';
+		static Clock::time_point next_flush {};
+		if (now >= next_flush) {
+			flip_log.flush();
+			next_flush = now + std::chrono::seconds(1);
+		}
+	}
+	g_frames.Record(now, totals);
 	g_frames.guest_width  = guest_width;
 	g_frames.guest_height = guest_height;
 }
@@ -855,6 +929,42 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 			shown.low_fps = *percentile > 0.0f ? 1000.0 / *percentile : 0.0;
 		}
 		Refresh(shown, graphics, now, generation);
+		static std::ofstream timing_log = [] {
+			const char* path = std::getenv("KYTY_FRAME_TIMINGS_CSV");
+			return path && *path ? std::ofstream(path) : std::ofstream {};
+		}();
+		if (timing_log.is_open() && shown.frame_count > 0) {
+			static bool header_written = false;
+			if (!header_written) {
+				timing_log << "fps,frame_ms,guest_gpu_ms,draw_ms,dispatch_ms,binding_ms,buffer_"
+				              "upload_ms,texture_upload_ms,steady_ms,unix_ms,flips,max_frame_ms,"
+				              "draws,draw_instances,indirect_draws,dispatches,queue_submits,buffer_"
+				              "upload_bytes,texture_upload_bytes,guest_width,guest_height\n";
+				header_written = true;
+			}
+			timing_log << shown.fps << ',' << shown.frame_ms;
+			for (auto counter: {Counter::GpuThreadBusyNs, Counter::DrawHostNs,
+			                    Counter::DispatchHostNs, Counter::BindingHostNs,
+			                    Counter::BufferUploadHostNs, Counter::TextureUploadHostNs}) {
+				timing_log << ','
+				           << shown.deltas[static_cast<size_t>(counter)] /
+				                  (1e6 * shown.frame_count);
+			}
+			const auto steady =
+			    std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch())
+			        .count();
+			const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			                         std::chrono::system_clock::now().time_since_epoch())
+			                         .count();
+			timing_log << ',' << steady << ',' << unix_ms << ',' << shown.frame_count << ','
+			           << shown.max_frame_ms;
+			for (auto counter: {Counter::Draws, Counter::DrawInstances, Counter::IndirectDraws,
+			                    Counter::Dispatches, Counter::QueueSubmits,
+			                    Counter::BufferUploadBytes, Counter::TextureUploadBytes})
+				timing_log << ',' << shown.deltas[static_cast<size_t>(counter)];
+			timing_log << ',' << shown.guest_width << ',' << shown.guest_height;
+			timing_log << std::endl;
+		}
 	}
 
 	const float scale = std::clamp(std::min(static_cast<float>(extent.width) / 1920.0f,

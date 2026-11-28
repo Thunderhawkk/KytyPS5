@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -44,7 +45,11 @@ public:
 	void FlushAndWait();
 	void Finish();
 	// Counts a draw or dispatch recorded since the last submit; returns the count.
-	uint32_t       NoteWork() noexcept { return ++m_recorded_work; }
+	uint32_t           NoteWork() noexcept { return ++m_recorded_work; }
+	[[nodiscard]] bool HasSparseBoundary() const noexcept {
+		return m_sparse_required != 0 || !m_sparse_binds.empty() || !m_sparse_unbinds.empty() ||
+		       !m_sparse_grows.empty();
+	}
 	CommandBuffer& BeginCommand();
 	uint64_t       Submit(SubmitInfo submit = {});
 	// Runs at the end of each command buffer, before it is submitted, with its tick still current:
@@ -62,6 +67,7 @@ public:
 	void DrainPriorityOperations();
 	void WaitPriorityOperations(uint64_t tick);
 	// Guest-memory completions use the priority queue; normal callbacks maintain GPU resources.
+	void               SampleMemoryDiagnostics();
 	void               DeferOperation(Common::UniqueFunction<void>&& operation);
 	void               DeferPriorityOperation(Common::UniqueFunction<void>&& operation);
 	[[nodiscard]] bool HasPendingPriorityOperations();
@@ -92,10 +98,7 @@ public:
 	[[nodiscard]] bool SparseSent(uint64_t batch) const { return m_sparse_sent.load() >= batch; }
 	// Until the bind thread has sent the batch. It takes no lock the GPU thread holds, and waits
 	// only for work already submitted.
-	void WaitSparseSent(uint64_t batch) {
-		for (auto sent = m_sparse_sent.load(); sent < batch; sent = m_sparse_sent.load())
-			m_sparse_sent.wait(sent);
-	}
+	void WaitSparseSent(uint64_t batch);
 	// The next submit waits for this batch (it uploads to levels the batch binds).
 	void RequireSparse(uint64_t batch) { m_sparse_required = std::max(m_sparse_required, batch); }
 	uint64_t BindSparseTail(vk::Image image, const vk::SparseMemoryBind& tail);
@@ -184,8 +187,9 @@ private:
 	// order on the GPU thread.
 	struct SubmitJob {
 		SubmitInfo                   submit;
-		uint64_t                     tick            = 0;
-		uint64_t                     sparse_required = 0;
+		uint64_t                     diagnostic_queued_ns = 0;
+		uint64_t                     tick                 = 0;
+		uint64_t                     sparse_required      = 0;
 		std::unique_ptr<SparseBatch> binds;
 		std::unique_ptr<SparseBatch> unbinds;
 		uint32_t                     debug_op        = 0;
@@ -201,7 +205,8 @@ private:
 	void     PriorityOperationsThread(std::stop_token stop);
 	void     QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
 	void     RunOperation(Common::UniqueFunction<void>&& operation);
-	// Caller holds the queue mutex. Returns the batch's value of m_sparse.
+	// Caller holds the queue mutex only for the shared-queue path. Returns the batch's value of
+	// m_sparse.
 	uint64_t SendSparse(std::vector<SparseBind>& binds, vk::Semaphore wait, uint64_t wait_value);
 	// SendSparse in two halves: the batch with its value (GPU thread), and sending it (the caller
 	// holds the queue mutex where there is no bind thread).
@@ -211,6 +216,15 @@ private:
 	// With a queue of their own (GraphicContext::sparse_queue), batches are sent by a thread.
 	void SparseThread(std::stop_token stop);
 	void RunSparse(vk::Queue queue, const SparseBatch& batch);
+
+	void                                  BeginDiagnosticTimestamp(uint64_t tick);
+	void                                  EndDiagnosticTimestamp();
+	void                                  CollectDiagnosticTimestamps();
+	static constexpr uint32_t             DiagnosticSlots   = 64;
+	vk::QueryPool                         m_diagnostic_pool = nullptr;
+	std::array<uint64_t, DiagnosticSlots> m_diagnostic_ticks {};
+	uint32_t                              m_diagnostic_valid_bits = 0;
+	uint32_t                              m_diagnostic_slot       = DiagnosticSlots;
 
 	MasterSemaphore         m_master;
 	MasterSemaphore         m_sparse; // one value a sparse batch, each batch after the last

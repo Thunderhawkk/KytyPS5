@@ -4,6 +4,7 @@
 #include "common/common.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <filesystem>
 #include <limits>
@@ -159,12 +160,15 @@ const std::filesystem::path& GetDlssFolder();
 uint32_t                     GetDlssPreset();
 const std::filesystem::path& GetFsrFolder();
 bool                         AmdCpuEnabled();
-bool                         GuestTscEnabled();
-bool                         IsNetworkConnected();
-bool                         PsnEmulationEnabled();
-uint32_t                     GetVblankFrequency();
-uint32_t                     GetConsoleLanguage();
-bool                         VulkanValidationEnabled();
+extern std::atomic<bool>     g_guest_tsc_enabled;
+inline bool                  GuestTscEnabled() noexcept {
+	return g_guest_tsc_enabled.load(std::memory_order_relaxed);
+}
+bool     IsNetworkConnected();
+bool     PsnEmulationEnabled();
+uint32_t GetVblankFrequency();
+uint32_t GetConsoleLanguage();
+bool     VulkanValidationEnabled();
 
 bool                  ShaderValidationEnabled();
 bool                  ShaderCacheEnabled();

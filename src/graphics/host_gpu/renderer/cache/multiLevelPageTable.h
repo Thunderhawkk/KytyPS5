@@ -83,7 +83,11 @@ public:
 		return true;
 	}
 
-	[[nodiscard]] size_t AllocatedBucketCount() const { return m_allocated_buckets; }
+	[[nodiscard]] size_t   AllocatedBucketCount() const { return m_allocated_buckets; }
+	[[nodiscard]] uint64_t HostStorageBytes() const {
+		return uint64_t(m_allocated_buckets) * sizeof(Bucket) +
+		       m_first_level.capacity() * sizeof(std::unique_ptr<Bucket>);
+	}
 
 private:
 	using Bucket = std::array<Entry, kBucketEntries>;

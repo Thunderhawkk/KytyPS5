@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+#include "graphics/host_gpu/renderer/cache/stagingOverflow.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
 #include <array>
@@ -66,8 +67,10 @@ public:
 	~BufferCache();
 	KYTY_CLASS_NO_COPY(BufferCache);
 
-	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
-	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
+	void                   InvalidateMemory(uint64_t vaddr, uint64_t size,
+	                                        Common::DirtyPageProvenance::Event event = {});
+	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false,
+	                                  Common::DirtyPageProvenance::Event event = {});
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
 	// Of a written range, only [vaddr + written_offset, + written_size) becomes GPU-written. A
@@ -86,6 +89,7 @@ public:
 	                                   uint64_t size);
 	// After the dispatch whose bitmaps TrackWrites gave: copies them for the host.
 	void                        CloseTrackedWrites();
+	[[nodiscard]] bool          HasPreflushCopies() const { return m_preflush.HasPendingCopies(); }
 	[[nodiscard]] StreamBuffer& GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
 			case MemoryUsage::Upload: return m_staging_buffer;
@@ -109,7 +113,11 @@ public:
 	// buffer the GPU reads, kept for the run.
 	[[nodiscard]] const Buffer&
 	GetProgramConstants(const std::shared_ptr<const std::vector<uint32_t>>& words);
-	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
+	// Only InitializeImage opts in; it must report the actual last recorded
+	// use immediately after UploadImage. Other callers retain the old path.
+	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size,
+	                                                                bool allow_overflow = false);
+	void                                       FinishImageUpload(const Buffer& source);
 	// Guest memory nothing has written since its first mapping reads as zeros: uploads fill it
 	// instead of reading it (MemoryTracker::MarkRegionAsZero). Unmark when that stops being certain
 	// (an alias, a write that bypasses the page protection). A read fault on a page a tracked
@@ -235,7 +243,10 @@ private:
 	void               BackCommitted(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	void               BackPendingMaps();
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
-	                                     bool is_written, bool is_texel_buffer);
+	                                     bool is_written, bool is_texel_buffer,
+	                                     bool allow_mapping_aware = false);
+	bool               TryMappingAwareUpload(Buffer& buffer, uint64_t vaddr, uint64_t size,
+	                                         const UploadBatch& original);
 	// Adds the range's CPU-dirty runs to batch. With source, they are read from guest memory inside
 	// the tracker walk (a written range's state changes after it); without, the caller reads them
 	// later.
@@ -306,8 +317,20 @@ private:
 	std::atomic<bool>       m_has_pending_maps {false};
 	std::vector<BufferId>   m_sparse_buffers; // GPU thread
 	// Pages DMA shaders accessed, guarded by m_bda_sync_mutex.
-	RangeSet     m_dma_accessed;
-	StreamBuffer m_staging_buffer;
+	RangeSet                  m_dma_accessed;
+	StreamBuffer              m_staging_buffer;
+	std::unique_ptr<Buffer>   m_staging_overflow;
+	StagingOverflow::Ring     m_staging_overflow_ring;
+	bool                      m_staging_overflow_unavailable = false;
+	static constexpr uint64_t SpillSize                      = 32ull << 20;
+	struct SpillStage {
+		std::unique_ptr<Buffer> buffer;
+		StagingOverflow::Ring   ring {SpillSize};
+		bool                    refused = false;
+	};
+	std::array<SpillStage, 4>    m_texture_spill {};
+	std::pair<Buffer*, uint64_t> ReserveTextureSpill(uint64_t size, uint64_t alignment);
+
 	StreamBuffer m_stream_buffer;
 	// Small stream copies (ObtainBuffer) by (vaddr, size): reused within the command buffer and
 	// epoch they were made in.
@@ -332,11 +355,13 @@ private:
 	std::unordered_map<
 	    const std::vector<uint32_t>*,
 	    std::pair<std::shared_ptr<const std::vector<uint32_t>>, std::unique_ptr<Buffer>>>
-	              m_program_constants;
-	TextureCache& m_texture_cache;
-	uint64_t      m_total_used_memory  = 0;
-	uint64_t      m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
-	uint64_t      m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
+	                             m_program_constants;
+	const std::vector<uint32_t>* m_last_constant_words  = nullptr;
+	const Buffer*                m_last_constant_buffer = nullptr;
+	TextureCache&                m_texture_cache;
+	uint64_t                     m_total_used_memory  = 0;
+	uint64_t                     m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;
+	uint64_t                     m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
 	// Only from here a buffer a shader wrote is read back to be deleted (the memory budget itself).
 	uint64_t m_budget_gc_memory = 2ull * 1024 * 1024 * 1024;
 	uint64_t m_gc_tick          = 0;

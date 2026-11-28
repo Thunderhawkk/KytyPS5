@@ -1454,10 +1454,19 @@ Precompiler::Precompiler(Compiler& compiler, Options options, Journal journal, c
 		}
 		if (warm != nullptr && warm->Contains(job.key, job.graphics)) {
 			m_progress.warm++;
-			if (job.paired || !m_options.reuse || m_options.only) return;
-			// A warm pipeline is a driver-cache hit: created only to be handed over to the GPU
-			// thread.
-			job.create = m_options.hand_over;
+			if (m_options.only && m_options.has_persisted_stage && !job.paired) {
+				const bool missing = std::ranges::any_of(job.stages, [&](uint64_t key) {
+					return key && !m_options.has_persisted_stage(key);
+				});
+				if (!missing) return;
+				// Only rebuild the missing translator output, not the Vulkan pipeline.
+				job.create = false;
+			} else {
+				if (job.paired || !m_options.reuse || m_options.only) return;
+				// A warm pipeline is a driver-cache hit: created only to be handed over to the GPU
+				// thread.
+				job.create = m_options.hand_over;
+			}
 		}
 		if (!m_by_key.try_emplace(job.key, m_jobs.size()).second) return;
 		job.table = job.graphics && std::ranges::any_of(job.stages, [&](uint64_t key) {

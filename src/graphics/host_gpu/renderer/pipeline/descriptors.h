@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/host_gpu/renderer/pipeline/bufferRebindReuse.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/shaderBindings.h"
@@ -74,7 +75,9 @@ struct PreparedBindings {
 		// (WolverineStores::Narrow), and whether this draw's bindings were resolved from them.
 		std::vector<ShaderRecompiler::IR::DescriptorValue> narrowed;
 		std::vector<uint32_t>                              narrowed_kept;
-		bool                                               narrowed_now = false;
+		bool                                               narrowed_now        = false;
+		uint32_t                                           narrowed_null_width = 0;
+		std::vector<uint32_t>                              changed_ranks;
 		// The state the last walk repeated every Held candidate's lookup under
 		// (TextureCache::LookupState).
 		TextureCache::LookupState lookups_held;
@@ -112,14 +115,16 @@ struct PreparedBindings {
 		uint32_t                              slot = 0;
 		uint32_t                              info = 0;
 	};
-	std::vector<HeapImage>   heap_images;
-	std::vector<vk::Sampler> samplers;
-	vk::DescriptorBufferInfo gds {nullptr, 0, VK_WHOLE_SIZE};
-	vk::DescriptorBufferInfo flattened_srt;
-	vk::DescriptorBufferInfo program_constants;
-	vk::DescriptorBufferInfo shader_data_buffer;
-	vk::DescriptorBufferInfo shared_memory;
-	std::vector<uint32_t>    shader_data;
+	std::vector<HeapImage>                                  heap_images;
+	std::vector<vk::Sampler>                                samplers;
+	vk::DescriptorBufferInfo                                gds {nullptr, 0, VK_WHOLE_SIZE};
+	vk::DescriptorBufferInfo                                flattened_srt;
+	vk::DescriptorBufferInfo                                program_constants;
+	vk::DescriptorBufferInfo                                shader_data_buffer;
+	vk::DescriptorBufferInfo                                shared_memory;
+	std::vector<uint32_t>                                   shader_data;
+	BufferRebindReuse::UploadMemo<vk::DescriptorBufferInfo> flat_upload_memo {262144};
+	BufferRebindReuse::UploadMemo<vk::DescriptorBufferInfo> data_upload_memo;
 };
 
 [[nodiscard]] vk::DescriptorType

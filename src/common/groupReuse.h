@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -14,9 +15,9 @@ namespace Common {
 
 // What one candidate's resolution depends on.
 enum class GroupOutcome : uint8_t {
-	Fixed,  // a null from the value alone: holds for good
-	Absent, // a null for want of something over its bytes (GroupResult's range): holds while
-	        // nothing over those bytes changes (the caller's change list)
+	Fixed,   // a null from the value alone: holds for good
+	Absent,  // a null for want of something over its bytes (GroupResult's range): holds while
+	         // nothing over those bytes changes (the caller's change list)
 	Held,    // a result the caller can repeat (its repeat callback) instead of resolving again
 	Recheck, // resolved again every time
 };
@@ -123,7 +124,8 @@ template <typename Binding, typename Value, typename Key, typename Changes, type
           typename Repeat>
 bool ResolveGroup(std::span<const Value> values, const Key& key, bool reusable,
                   std::vector<Binding>& group, GroupReuse<Value, Key>& reuse, Changes&& changes,
-                  Resolve&& resolve, Repeat&& repeat) {
+                  Resolve&& resolve, Repeat&& repeat,
+                  std::optional<std::span<const uint32_t>> changed_ranks = {}) {
 	using namespace GroupReuseDetail;
 	reuse.touched.clear();
 	if (reuse.valid && group.size() == values.size() && reuse.values.size() == values.size() &&
@@ -133,19 +135,37 @@ bool ResolveGroup(std::span<const Value> values, const Key& key, bool reusable,
 		bool reindex = false;
 		// A changed value resolves: a member in the walk loses its Held repeat, any other joins the
 		// stale ones. Nearly every call changes none, and its thousands of values compare faster as
-		// one block.
-		bool same_values = false;
-		if constexpr (std::has_unique_object_representations_v<Value>) {
-			same_values = std::memcmp(reuse.values.data(), values.data(), values.size_bytes()) == 0;
-		}
-		for (uint32_t member = 0; !same_values && member < values.size(); ++member) {
-			if (reuse.values[member] == values[member]) continue;
+		// one block. The optional sorted union is a caller-owned exact change proof: values outside
+		// it must match the previous successful resolve.
+		const auto change = [&](uint32_t member) {
+			if (reuse.values[member] == values[member]) return;
 			reuse.values[member] = values[member];
 			const auto outcome   = reuse.outcomes[member];
-			if (outcome == GroupOutcome::Held || outcome == GroupOutcome::Recheck) {
+			if (outcome == GroupOutcome::Held || outcome == GroupOutcome::Recheck)
 				reuse.outcomes[member] = GroupOutcome::Recheck;
-			} else {
+			else
 				reuse.next.push_back(member);
+		};
+		if (changed_ranks) {
+			for (auto member: *changed_ranks)
+				change(member);
+		} else {
+			bool same_values = false;
+			if constexpr (std::has_unique_object_representations_v<Value>) {
+				same_values =
+				    std::memcmp(reuse.values.data(), values.data(), values.size_bytes()) == 0;
+			}
+			for (uint32_t member = 0; !same_values && member < values.size(); ++member) {
+				if constexpr (std::has_unique_object_representations_v<Value>) {
+					constexpr uint32_t Chunk = 64;
+					if (member % Chunk == 0 && values.size() - member >= Chunk &&
+					    std::memcmp(reuse.values.data() + member, values.data() + member,
+					                Chunk * sizeof(Value)) == 0) {
+						member += Chunk - 1;
+						continue;
+					}
+				}
+				change(member);
 			}
 		}
 		if (!reuse.next.empty()) {

@@ -10,6 +10,7 @@
 #include <map>
 #include <mutex>
 #include <span>
+#include <thread>
 #include <tuple>
 #include <vector>
 #include <vk_mem_alloc.h>
@@ -193,6 +194,7 @@ struct GraphicContext {
 	uint32_t screen_height = 0;
 
 private:
+	std::jthread                                       m_memory_diagnostics;
 	mutable std::mutex                                 m_format_properties_mutex;
 	mutable std::map<vk::Format, vk::FormatProperties> m_format_properties;
 	mutable std::mutex                                 m_image_format_properties_mutex;

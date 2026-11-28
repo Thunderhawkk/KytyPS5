@@ -18,7 +18,18 @@ class RangeSet final {
 public:
 	void Add(uint64_t address, uint64_t size) {
 		const auto end = End(address, size);
-		auto       it  = m_ranges.lower_bound(address);
+		if (!m_ranges.empty()) {
+			const auto& first = *m_ranges.begin();
+			const auto& last  = *m_ranges.rbegin();
+			if ((address >= first.first && end <= first.second) ||
+			    (address >= last.first && end <= last.second))
+				return;
+			if (address > last.second) {
+				m_ranges.emplace_hint(m_ranges.end(), address, end);
+				return;
+			}
+		}
+		auto it = m_ranges.lower_bound(address);
 		if (it != m_ranges.begin() && std::prev(it)->second >= address) {
 			it = std::prev(it);
 		}
@@ -39,7 +50,10 @@ public:
 
 	void Subtract(uint64_t address, uint64_t size) {
 		const auto end = End(address, size);
-		auto       it  = m_ranges.lower_bound(address);
+		if (m_ranges.empty() || end <= m_ranges.begin()->first ||
+		    address >= m_ranges.rbegin()->second)
+			return;
+		auto it = m_ranges.lower_bound(address);
 		if (it != m_ranges.begin() && std::prev(it)->second > address) {
 			it = std::prev(it);
 		}
@@ -77,7 +91,11 @@ public:
 
 	[[nodiscard]] bool Intersects(uint64_t address, uint64_t size) const {
 		const auto end = End(address, size);
-		auto       it  = m_ranges.lower_bound(address);
+		if (m_ranges.empty() || end <= m_ranges.begin()->first ||
+		    address >= m_ranges.rbegin()->second)
+			return false;
+		if (m_ranges.begin()->second > address && m_ranges.begin()->first < end) return true;
+		auto it = m_ranges.lower_bound(address);
 		if (it != m_ranges.begin() && std::prev(it)->second > address) {
 			return true;
 		}
@@ -86,7 +104,15 @@ public:
 
 	[[nodiscard]] bool Contains(uint64_t address, uint64_t size) const {
 		const auto end = End(address, size);
-		auto       it  = m_ranges.upper_bound(address);
+		if (m_ranges.empty() || address < m_ranges.begin()->first ||
+		    end > m_ranges.rbegin()->second)
+			return false;
+		const auto& first = *m_ranges.begin();
+		const auto& last  = *m_ranges.rbegin();
+		if ((address >= first.first && end <= first.second) ||
+		    (address >= last.first && end <= last.second))
+			return true;
+		auto it = m_ranges.upper_bound(address);
 		if (it == m_ranges.begin()) {
 			return false;
 		}
@@ -97,7 +123,10 @@ public:
 	template <typename Func>
 	void ForEachInRange(uint64_t address, uint64_t size, Func&& func) const {
 		const auto end = End(address, size);
-		auto       it  = m_ranges.upper_bound(address);
+		if (m_ranges.empty() || end <= m_ranges.begin()->first ||
+		    address >= m_ranges.rbegin()->second)
+			return;
+		auto it = m_ranges.upper_bound(address);
 		if (it != m_ranges.begin()) {
 			--it;
 		}

@@ -5,7 +5,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 // Marvel's Wolverine's particle programs each have one image store, through a key read from a table
@@ -144,6 +146,111 @@ template <typename Read>
 // `narrowed` becomes `values` with every candidate over another image a null descriptor. `kept`
 // lists the ranks that aren't null, so that the next call only touches those and the candidates
 // that are in reach then.
+template <class Value>
+void ReachRanks(std::span<const Value> values, const Reach& reach, uint32_t begin, uint32_t end,
+                std::vector<uint32_t>& ranks) {
+	ranks.clear();
+	auto       sorted = reach.addresses;
+	const auto finish = sorted.begin() + reach.count;
+	if (reach.count > 4) std::sort(sorted.begin(), finish);
+	for (uint32_t rank = begin; rank < end; ++rank) {
+		const auto& value   = values[rank];
+		const auto  address = ImageAddress(value.dwords[0], value.dwords[1]);
+		if (reach.count > 4 ? std::binary_search(sorted.begin(), finish, address)
+		                    : reach.Holds(address))
+			ranks.push_back(rank);
+	}
+}
+template <class Value>
+void ApplyReachRanks(std::span<const Value>                      values,
+                     const std::array<std::vector<uint32_t>, 2>& parts,
+                     std::vector<Value>& narrowed, std::vector<uint32_t>& kept) {
+	Value null {};
+	if (!values.empty()) null.dword_count = values[0].dword_count;
+	if (narrowed.size() != values.size())
+		narrowed.assign(values.size(), null);
+	else
+		for (auto rank: kept)
+			narrowed[rank] = null;
+	kept.clear();
+	for (const auto& part: parts)
+		for (auto rank: part) {
+			narrowed[rank] = values[rank];
+			kept.push_back(rank);
+		}
+}
+
+template <class Value>
+class RankMemo {
+public:
+	// Bounded by the caller's fixed entry array and this entry limit.
+	static constexpr size_t MaxCandidates = 32768;
+	bool Lookup(std::span<const Value> values, const Reach& reach, std::vector<uint32_t>& ranks) {
+		if (values.size() > MaxCandidates) return false;
+		auto key = reach.addresses;
+		std::sort(key.begin(), key.begin() + reach.count);
+		bool same = valid && source.size() == values.size();
+		if (same) {
+			if constexpr (std::has_unique_object_representations_v<Value>)
+				same = values.empty() ||
+				       std::memcmp(source.data(), values.data(), values.size_bytes()) == 0;
+			else
+				same = std::equal(source.begin(), source.end(), values.begin());
+		}
+		if (same && count == reach.count && key == addresses) {
+			ranks = kept;
+			return true;
+		}
+		if (!same) {
+			source.assign(values.begin(), values.end());
+			index.clear();
+			ReachRanks(values, reach, 0, static_cast<uint32_t>(values.size()), kept);
+		} else {
+			if (index.empty()) {
+				index.reserve(values.size());
+				for (uint32_t i = 0; i < values.size(); ++i)
+					index.emplace_back(ImageAddress(values[i].dwords[0], values[i].dwords[1]), i);
+				std::sort(index.begin(), index.end());
+			}
+			kept.clear();
+			for (uint32_t i = 0; i < reach.count; ++i) {
+				const auto first =
+				    std::lower_bound(index.begin(), index.end(), std::pair {key[i], uint32_t {0}});
+				for (auto it = first; it != index.end() && it->first == key[i]; ++it)
+					kept.push_back(it->second);
+			}
+			std::sort(kept.begin(), kept.end());
+		}
+		addresses = key;
+		count     = reach.count;
+		valid     = true;
+		ranks     = kept;
+		return true;
+	}
+
+private:
+	bool                                       valid = false;
+	uint32_t                                   count = 0;
+	std::array<uint64_t, MaxRecords + 1>       addresses {};
+	std::vector<Value>                         source;
+	std::vector<std::pair<uint64_t, uint32_t>> index;
+	std::vector<uint32_t>                      kept;
+};
+template <class Value>
+void ApplyRanks(std::span<const Value> values, std::span<const uint32_t> ranks,
+                std::vector<Value>& narrowed, std::vector<uint32_t>& kept) {
+	Value null {};
+	if (!values.empty()) null.dword_count = values[0].dword_count;
+	if (narrowed.size() != values.size())
+		narrowed.assign(values.size(), null);
+	else
+		for (auto rank: kept)
+			narrowed[rank] = null;
+	kept.assign(ranks.begin(), ranks.end());
+	for (auto rank: kept)
+		narrowed[rank] = values[rank];
+}
+
 template <typename Value>
 void Narrow(std::span<const Value> values, const Reach& reach, std::vector<Value>& narrowed,
             std::vector<uint32_t>& kept) {
@@ -156,9 +263,16 @@ void Narrow(std::span<const Value> values, const Reach& reach, std::vector<Value
 			narrowed[rank] = null;
 	}
 	kept.clear();
+	auto       sorted = reach.addresses;
+	const auto end    = sorted.begin() + reach.count;
+	if (reach.count > 4) std::sort(sorted.begin(), end);
+	const auto holds = [&](uint64_t address) {
+		return reach.count > 4 ? std::binary_search(sorted.begin(), end, address)
+		                       : reach.Holds(address);
+	};
 	for (uint32_t rank = 0; rank < values.size(); ++rank) {
 		const auto& value = values[rank];
-		if (!reach.Holds(ImageAddress(value.dwords[0], value.dwords[1]))) continue;
+		if (!holds(ImageAddress(value.dwords[0], value.dwords[1]))) continue;
 		narrowed[rank] = value;
 		kept.push_back(rank);
 	}

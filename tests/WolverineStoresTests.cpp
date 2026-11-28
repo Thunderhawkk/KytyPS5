@@ -260,6 +260,44 @@ int main() {
 	TestReach();
 	TestTrailReach();
 	TestNarrow();
+    {
+        Reach reach;
+        for(uint64_t i=1;i<=MaxRecords;++i)reach.Add((MaxRecords+1-i)*0x100000000ull);
+        std::vector<Value> input;
+        for(uint64_t i=0;i<10000;++i)input.push_back(MakeValue((i%23)*0x100000000ull));
+        std::vector<Value> narrowed;std::vector<uint32_t> kept;
+        Narrow(std::span<const Value>(input),reach,narrowed,kept);
+        size_t n=0;
+        for(uint32_t i=0;i<input.size();++i) {
+            if(reach.Holds(ImageAddress(input[i].dwords[0],input[i].dwords[1]))) {
+                Check(n<kept.size() && kept[n++]==i && narrowed[i]==input[i],"sorted reach lost rank");
+            } else {Value null{};null.dword_count=input[0].dword_count;Check(narrowed[i]==null,"sorted reach admitted rank");}
+        }
+        Check(n==kept.size(),"extra rank");
+        std::array<std::vector<uint32_t>,2> parts;
+        ReachRanks(std::span<const Value>(input),reach,0,5000,parts[0]);
+        ReachRanks(std::span<const Value>(input),reach,5000,10000,parts[1]);
+        std::vector<Value> parallel;std::vector<uint32_t> parallel_kept;
+        ApplyReachRanks(std::span<const Value>(input),parts,parallel,parallel_kept);
+        Check(parallel==narrowed && parallel_kept==kept,"parallel rank equivalence");
+        Reach changed;changed.Add(0x100000000ull);
+        ReachRanks(std::span<const Value>(input),changed,0,5000,parts[0]);
+        ReachRanks(std::span<const Value>(input),changed,5000,10000,parts[1]);
+        ApplyReachRanks(std::span<const Value>(input),parts,parallel,parallel_kept);
+        Narrow(std::span<const Value>(input),changed,narrowed,kept);
+        Check(parallel==narrowed && parallel_kept==kept,"parallel rank invalidation");
+        RankMemo<Value> memo;
+        std::vector<uint32_t> ranks;
+        for(unsigned i=0;i<100;++i){
+            if(i%3==0)input[i]=MakeValue(0x100000000ull);
+            Reach test;test.Add((i%23+1)*0x100000000ull);
+            Check(memo.Lookup(std::span<const Value>(input),test,ranks),"rank memo refused");
+            ApplyRanks(std::span<const Value>(input),ranks,parallel,parallel_kept);
+            Narrow(std::span<const Value>(input),test,narrowed,kept);
+            Check(parallel==narrowed && parallel_kept==kept,"rank memo exact comparison");
+            Check(memo.Lookup(std::span<const Value>(input),test,ranks) && ranks==kept,"rank memo repeat");
+        }
+    }
 	std::puts("WolverineStoresTests: all passed");
 	return 0;
 }

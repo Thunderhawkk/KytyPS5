@@ -13,6 +13,27 @@ set(output_only
 	KYTY_PRECOMPILE          # the precompile on start and the recording
 	KYTY_PRECOMPILE_THREADS
 	KYTY_PRECOMPILE_REUSE
+	KYTY_PRECOMPILE_HURRY
+	KYTY_IR_DEMAND_WORKLIST
+	KYTY_IR_VERIFY_DEMANDS
+	KYTY_AHEAD_MEMORY_OPTIMIZE # CPU-only retention budgets
+	KYTY_BUFFER_REBIND_OPTIMIZE # exact upload memo; same contents
+	KYTY_RUNTIME_PROOF_MEMO # exact static proof reuse
+	KYTY_VERIFY_RUNTIME_PROOFS # differential verification
+	KYTY_TEXTURE_SPILL # staging lifetime only
+	KYTY_MIP_PARTIAL_UPLOAD # upload span only
+	KYTY_TEXTURE_EARLIEST_RETIRE # staging retirement only
+	KYTY_DRAW_PHASES_CSV # sampled diagnostics only
+	KYTY_FLIP_TIMINGS_CSV # individual flip diagnostics only
+	KYTY_SPARSE_GROUP_DIFF # exact narrowed candidate delta
+	KYTY_VERIFY_SPARSE_GROUP_DIFF # differential diagnostics only
+	KYTY_LARGE_FLAT_UPLOAD_MEMO # immutable same-tick uploads
+	KYTY_BULK_SHADER_READ # exact clean backing copy
+	KYTY_SRT_PEEK_REPLAY # strict clean byte comparison
+	KYTY_MIP_TAIL_MEMO # pure texture geometry only
+	KYTY_IMAGE_HEAP_VERSIONS # timeline-protected descriptor count
+	KYTY_PIPELINE_CACHE_MMAP # driver cache input storage
+	KYTY_CACHE_SAVE_ON_EXIT_ONLY # cache save cadence
 	KYTY_PRECOMPILE_HAND_OVER # hands created pipelines to the GPU thread; the SPIR-V is the same
 	KYTY_PRECOMPILE_READY_MAX # how many of them it keeps; the SPIR-V is the same
 	KYTY_PRECOMPILE_PAIR      # adds paired jobs; their SPIR-V and pipelines are what a draw would make

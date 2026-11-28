@@ -117,6 +117,19 @@ public:
 		});
 	}
 
+	// A slice boundary with a history-page copy is not optional. Preserve
+	// the original pre-flush snapshot and its guest-visible completion tick.
+	[[nodiscard]] bool HasPendingCopies() const {
+		if (!m_pending.empty()) return true;
+		if (m_pages.empty()) return false;
+		bool found = false;
+		m_written.ForEach([&](uint64_t first, uint64_t end) {
+			if (found) return;
+			const auto it = m_pages.lower_bound(first);
+			found         = it != m_pages.end() && it->first < end;
+		});
+		return found;
+	}
 	[[nodiscard]] size_t   Pages() const noexcept { return m_pages.size(); }
 	[[nodiscard]] uint32_t SlotsUsed() const noexcept { return m_next_slot; }
 

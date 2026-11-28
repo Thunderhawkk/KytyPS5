@@ -2,12 +2,15 @@
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_STAGESTORE_H_
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -21,7 +24,8 @@ namespace Libs::Graphics::Precompile {
 // ignored, and the next precompile writes it anew.
 class StageStore {
 public:
-	StageStore()                             = default;
+	StageStore() = default;
+	~StageStore();
 	StageStore(const StageStore&)            = delete;
 	StageStore& operator=(const StageStore&) = delete;
 
@@ -33,6 +37,8 @@ public:
 	std::optional<std::vector<uint8_t>> Find(uint64_t key);
 	// Adds key's record unless it has one; any thread, writing only.
 	void                   Append(uint64_t key, std::span<const uint8_t> record);
+	bool                   TryAppendAsync(uint64_t key, std::vector<uint8_t>&& record);
+	[[nodiscard]] bool     Contains(uint64_t key);
 	[[nodiscard]] size_t   Size();
 	[[nodiscard]] uint64_t Bytes();
 	[[nodiscard]] bool     Writing() const { return m_writing; }
@@ -61,6 +67,13 @@ private:
 	std::unordered_map<uint64_t, Entry> m_index;
 	uint64_t                            m_end     = 0;
 	std::atomic<bool>                   m_writing = false; // Append reads it before taking the lock
+	std::mutex                          m_async_mutex;
+	std::condition_variable             m_async_changed;
+	std::deque<std::pair<uint64_t, std::vector<uint8_t>>> m_async_queue;
+	std::thread                                           m_async_worker;
+	size_t                                                m_async_bytes = 0;
+	bool                                                  m_async_stop  = false;
+	void                                                  RunAsync();
 };
 
 } // namespace Libs::Graphics::Precompile

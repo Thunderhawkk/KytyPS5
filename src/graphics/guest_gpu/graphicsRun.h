@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/submissionBatching.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 
 #include <array>
@@ -73,11 +74,15 @@ private:
 		uint64_t                  flip_request_id = 0;
 		// The game's heap entries it changed before it submitted this (GuestImageHeap::Diff).
 		std::vector<ImageHeapChange> heap_changes;
+		uint64_t                     diagnostic_queued_ns = 0;
 		uint64_t                     seq = 0; // order of Enqueue, for compute ahead
 	};
 
 	void              Enqueue(Submission submission);
 	void              ProcessCommands();
+	void              FlushDeferredSlice();
+	bool              NextBatchCandidate(uint32_t queue_id);
+	void              FinishCommandSlice(Submission& submission, bool complete);
 	bool              Process(Submission& submission);
 	static void       ThreadRun(void* data);
 	CommandProcessor& GetProcessor(uint32_t queue_id);
@@ -106,9 +111,10 @@ private:
 	std::unique_ptr<CommandProcessor>                                m_gfx_cp;
 	std::array<std::unique_ptr<CommandProcessor>, ComputeQueueCount> m_compute_cp;
 
-	uint64_t        m_submit_id = 0;
-	std::atomic_int m_done_num  = 0;
-	std::jthread    m_thread;
+	SubmissionBatching::State m_submission_batch;
+	uint64_t                  m_submit_id = 0;
+	std::atomic_int           m_done_num  = 0;
+	std::jthread              m_thread;
 
 	friend class CommandProcessor;
 };

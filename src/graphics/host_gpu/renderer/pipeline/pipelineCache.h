@@ -147,6 +147,20 @@ bool ReadDriverCacheFile(const std::filesystem::path& path, std::string_view sig
 // a cache of over 1 GB is not charged to commit a second time, as a copy on the heap was at every
 // checkpoint and at exit. Finish hashes the bytes used, writes the prefix and renames the file into
 // place.
+class DriverCacheFileReader {
+public:
+	bool Open(const std::filesystem::path& path, std::string_view signature);
+	[[nodiscard]] std::span<const uint8_t> Payload() const { return m_payload; }
+	void                                   Close() {
+		m_payload = {};
+		m_file.Close();
+	}
+
+private:
+	Common::ReadOnlyMappedFile m_file;
+	std::span<const uint8_t>   m_payload;
+};
+
 class DriverCacheFileWriter {
 public:
 	bool Open(const std::filesystem::path& path, std::string_view signature, size_t payload_size);
@@ -184,6 +198,7 @@ public:
 	~PipelineCache();
 	KYTY_CLASS_NO_COPY(PipelineCache);
 	void Save();
+	void SampleMemoryDiagnostics();
 
 	struct Pipeline {
 		vk::PipelineLayout      pipeline_layout       = nullptr;
@@ -328,7 +343,8 @@ private:
 	                 const std::vector<uint32_t>&            static_key,
 	                 const ShaderRecompiler::CompileOptions& options, uint32_t push_data_cursor,
 	                 const ShaderRecompiler::IR::ResourceSpecialization& specialization,
-	                 std::vector<uint32_t>& spirv, ShaderRecompiler::IR::CompiledShaderInfo& info);
+	                 std::vector<uint32_t>& spirv, ShaderRecompiler::IR::CompiledShaderInfo& info,
+	                 bool note_ready = true);
 	bool TakeReadyModule(ShaderType stage, uint64_t hash, const std::vector<uint32_t>& static_key,
 	                     const ShaderRecompiler::IR::ResourceSpecialization& specialization,
 	                     uint32_t push_data_cursor, std::vector<uint32_t>& spirv,
@@ -373,8 +389,13 @@ private:
 	// The GPU thread's last pipeline: most draws use the pipeline of the draw before, and comparing
 	// costs less than hashing the key. Entries of the map stay where they are, and none is erased
 	// while the cache lives.
-	const GraphicsPipelineKey*                              m_last_graphics_key      = nullptr;
-	Pipeline*                                               m_last_graphics_pipeline = nullptr;
+	const GraphicsPipelineKey* m_last_graphics_key      = nullptr;
+	Pipeline*                  m_last_graphics_pipeline = nullptr;
+	struct RecentGraphics {
+		const GraphicsPipelineKey* key      = nullptr;
+		Pipeline*                  pipeline = nullptr;
+	};
+	std::array<RecentGraphics, 64>                          m_recent_graphics {};
 	std::unordered_map<uint64_t, std::unique_ptr<Pipeline>> m_compute_pipelines;
 	std::unique_ptr<Ahead>                                  m_ahead;
 	std::unique_ptr<PrecompileCompiler>                     m_precompile_compiler;

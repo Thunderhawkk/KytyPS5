@@ -5,6 +5,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/upstreamPaths.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
@@ -113,7 +114,25 @@ GuestImageHeap::GuestImageHeap(GraphicContext& graphics, PageManager& page_manag
 	layout.flags        = vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool;
 	layout.bindingCount = static_cast<uint32_t>(bindings.size());
 	layout.pBindings    = bindings.data();
-	const std::array sizes {
+	// Reserve room for the separately allocated resident image heap too.
+	vk::PhysicalDeviceVulkan12Properties limits {};
+	vk::PhysicalDeviceProperties2        properties {};
+	properties.pNext = &limits;
+	graphics.physical_device.getProperties2(&properties);
+	const uint64_t descriptors_per_version =
+	    uint64_t(image_count) + 1 + 2u * IR::ImageHeapSamplerSlots;
+	const uint64_t available =
+	    limits.maxUpdateAfterBindDescriptorsInAllPools > IR::ImageHeapCapacity
+	        ? limits.maxUpdateAfterBindDescriptorsInAllPools - IR::ImageHeapCapacity
+	        : 0;
+	unsigned count = static_cast<unsigned>(
+	    std::min<uint64_t>(ImageHeapVersions::MaxVersions, available / descriptors_per_version));
+	EXIT_IF(count == 0);
+	if (const char* requested = std::getenv("KYTY_IMAGE_HEAP_VERSIONS")) {
+		const auto n = std::strtoul(requested, nullptr, 10);
+		if (n >= 1 && n <= count) count = static_cast<unsigned>(n);
+	}
+	std::array sizes {
 	    vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, image_count},
 	    vk::DescriptorPoolSize {vk::DescriptorType::eStorageBuffer, 1},
 	    vk::DescriptorPoolSize {vk::DescriptorType::eSampler, 2u * IR::ImageHeapSamplerSlots}};
@@ -129,40 +148,84 @@ GuestImageHeap::GuestImageHeap(GraphicContext& graphics, PageManager& page_manag
 	allocate.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 	allocate.flags =
 	    VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-	VmaAllocationInfo             info {};
-	const auto                    raw = static_cast<VkBufferCreateInfo>(buffer);
-	vk::DescriptorSetAllocateInfo allocate_set {};
-	allocate_set.descriptorSetCount = 1;
-	allocate_set.pSetLayouts        = &graphics.guest_image_heap_layout;
+	const auto raw = static_cast<VkBufferCreateInfo>(buffer);
 	EXIT_IF(graphics.device.createDescriptorSetLayout(
-	            &layout, nullptr, &graphics.guest_image_heap_layout) != vk::Result::eSuccess ||
-	        graphics.device.createDescriptorPool(&pool, nullptr, &m_pool) != vk::Result::eSuccess ||
-	        (allocate_set.descriptorPool = m_pool,
-	         graphics.device.allocateDescriptorSets(&allocate_set, &m_set)) !=
-	            vk::Result::eSuccess ||
-	        vmaCreateBuffer(graphics.allocator, &raw, &allocate, &m_info_buffer, &m_info_allocation,
-	                        &info) != VK_SUCCESS);
-	m_info = static_cast<uint32_t*>(info.pMappedData);
-	std::fill_n(m_info, IR::ImageHeapSlots, 0u);
+	            &layout, nullptr, &graphics.guest_image_heap_layout) != vk::Result::eSuccess);
+	// A large bindless pool can be expensive on some drivers. Reduce the
+	// number of versions on allocation failure, not the descriptor capacity.
+	for (;;) {
+		sizes[0].descriptorCount = image_count * count;
+		sizes[1].descriptorCount = count;
+		sizes[2].descriptorCount = 2u * IR::ImageHeapSamplerSlots * count;
+		pool.maxSets             = count;
+		const auto result        = graphics.device.createDescriptorPool(&pool, nullptr, &m_pool);
+		if (result == vk::Result::eSuccess) {
+			std::vector<vk::DescriptorSetLayout> layouts(count, graphics.guest_image_heap_layout);
+			std::vector<vk::DescriptorSet>       sets(count);
+			vk::DescriptorSetAllocateInfo        allocate_set {};
+			allocate_set.descriptorPool     = m_pool;
+			allocate_set.descriptorSetCount = count;
+			allocate_set.pSetLayouts        = layouts.data();
+			const auto allocated =
+			    graphics.device.allocateDescriptorSets(&allocate_set, sets.data());
+			if (allocated == vk::Result::eSuccess) {
+				m_versions.resize(count);
+				for (unsigned i = 0; i < count; ++i)
+					m_versions[i].set = sets[i];
+				break;
+			}
+			graphics.device.destroyDescriptorPool(m_pool, nullptr);
+			m_pool = nullptr;
+			EXIT_IF(allocated != vk::Result::eErrorOutOfPoolMemory &&
+			        allocated != vk::Result::eErrorFragmentedPool &&
+			        allocated != vk::Result::eErrorOutOfDeviceMemory &&
+			        allocated != vk::Result::eErrorOutOfHostMemory);
+		} else {
+			EXIT_IF(result != vk::Result::eErrorOutOfDeviceMemory &&
+			        result != vk::Result::eErrorOutOfHostMemory);
+		}
+		EXIT_IF(count <= 1);
+		count /= 2;
+	}
+	m_version_state.Initialize(count,
+	                           (IR::ImageHeapIntegerSamplerBinding + 1u) * IR::ImageHeapSlots);
+	m_info.resize(IR::ImageHeapSlots);
 	m_images.resize(IR::ImageHeapSlots);
-	const vk::DescriptorBufferInfo info_range {vk::Buffer(m_info_buffer), 0, VK_WHOLE_SIZE};
-	vk::WriteDescriptorSet         write {};
-	write.dstSet          = m_set;
-	write.dstBinding      = IR::ImageHeapInfoBinding;
-	write.descriptorCount = 1;
-	write.descriptorType  = vk::DescriptorType::eStorageBuffer;
-	write.pBufferInfo     = &info_range;
-	graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
+	for (auto& samplers: m_shown_samplers)
+		samplers.resize(IR::ImageHeapSamplerSlots);
+	for (auto& version: m_versions) {
+		VmaAllocationInfo info {};
+		EXIT_IF(vmaCreateBuffer(graphics.allocator, &raw, &allocate, &version.buffer,
+		                        &version.allocation, &info) != VK_SUCCESS);
+		version.info = static_cast<uint32_t*>(info.pMappedData);
+		EXIT_IF(!version.info);
+		std::fill_n(version.info, IR::ImageHeapSlots, 0u);
+		EXIT_IF(vmaFlushAllocation(graphics.allocator, version.allocation, 0, VK_WHOLE_SIZE) !=
+		        VK_SUCCESS);
+		const vk::DescriptorBufferInfo info_range {vk::Buffer(version.buffer), 0, VK_WHOLE_SIZE};
+		vk::WriteDescriptorSet         write {};
+		write.dstSet          = version.set;
+		write.dstBinding      = IR::ImageHeapInfoBinding;
+		write.descriptorCount = 1;
+		write.descriptorType  = vk::DescriptorType::eStorageBuffer;
+		write.pBufferInfo     = &info_range;
+		graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
+	}
+	LOGF("Image heap: %u timeline-protected descriptor versions (%" PRIu64
+	     " descriptors reserved)\n",
+	     count, descriptors_per_version * count);
+	GpuActivity::heap_version_count.store(count, std::memory_order_relaxed);
 	graphics.guest_image_heap = this;
 }
 
 GuestImageHeap::~GuestImageHeap() {
-	if (m_set == nullptr) return;
+	if (m_versions.empty()) return;
 	m_graphics.guest_image_heap = nullptr;
 	m_graphics.device.destroyDescriptorPool(m_pool, nullptr);
 	m_graphics.device.destroyDescriptorSetLayout(m_graphics.guest_image_heap_layout, nullptr);
 	m_graphics.guest_image_heap_layout = nullptr;
-	vmaDestroyBuffer(m_graphics.allocator, m_info_buffer, m_info_allocation);
+	for (auto& version: m_versions)
+		vmaDestroyBuffer(m_graphics.allocator, version.buffer, version.allocation);
 }
 
 void GuestImageHeap::Watch(uint64_t base, uint64_t size, const RenderContext& context) {
@@ -189,13 +252,22 @@ void GuestImageHeap::Watch(uint64_t base, uint64_t size, const RenderContext& co
 	mappable();
 	// shortcut: one heap at a time; a game with several heaps would make them take turns here.
 	for (uint32_t slot = 1; slot < m_images.size(); ++slot) {
-		if (m_images[slot].image || m_info[slot] != 0u) Clear(slot);
+		Clear(slot);
 		m_images[slot].waiting = false;
 		m_images[slot].misses  = 0;
 	}
 	m_pending.clear();
+	m_ahead_cursor = 0;
 	m_waiting.clear();
 	m_lost.clear();
+	// Slot zero's fallback views are preserved across guest heap moves.
+	for (auto it = m_slots.begin(); it != m_slots.end();) {
+		std::erase_if(it->second, [](uint32_t slot) { return slot != 0; });
+		if (it->second.empty())
+			it = m_slots.erase(it);
+		else
+			++it;
+	}
 	LOGF("Image heap: the game's heap at 0x%016" PRIx64 ", %" PRIu64 " bytes\n", base, size);
 	m_size.store(size, std::memory_order_release);
 	m_base.store(base, std::memory_order_release);
@@ -327,10 +399,17 @@ void GuestImageHeap::Queue(std::vector<ImageHeapChange>&& changes) {
 		m_images.at(change.slot).misses = 0;
 	}
 	if (m_pending.empty()) {
-		m_pending = std::move(changes);
+		m_ahead_cursor = 0;
+		m_pending      = std::move(changes);
 	} else {
 		m_pending.insert(m_pending.end(), changes.begin(), changes.end());
 	}
+}
+
+std::optional<ImageHeapChange> GuestImageHeap::NextAheadChange() {
+	if (m_ahead_cursor >= m_pending.size()) return std::nullopt;
+	// Peek only; the normal draw still consumes the complete ordered change list.
+	return m_pending[m_ahead_cursor++];
 }
 
 void GuestImageHeap::Stale(Common::SlotId image) {
@@ -384,6 +463,7 @@ std::vector<ImageHeapChange> GuestImageHeap::TakeWork(std::span<const Common::Sl
 	}
 	auto work = std::move(m_pending);
 	m_pending.clear();
+	m_ahead_cursor     = 0;
 	last_retried       = std::exchange(m_retried, 0u);
 	const auto changed = work.size();
 	for (const auto& change: work)
@@ -402,7 +482,7 @@ std::vector<ImageHeapChange> GuestImageHeap::TakeWork(std::span<const Common::Sl
 		const auto found = m_slots.find(image.index);
 		if (found == m_slots.end()) continue;
 		for (const auto slot: found->second) {
-			if (m_images[slot].image == image) work.push_back({slot, m_images[slot].descriptor});
+			if (ShowsImage(slot, image)) work.push_back({slot, m_images[slot].descriptor});
 		}
 	}
 	last_stale = static_cast<uint32_t>(work.size() - changed);
@@ -432,85 +512,156 @@ GuestImageHeap::SamplerChanges(uint64_t base, uint64_t size) {
 	return changes;
 }
 
+void GuestImageHeap::Change(uint32_t binding, uint32_t slot) {
+	m_version_state.Change(binding * ShaderRecompiler::IR::ImageHeapSlots + slot);
+}
+
 void GuestImageHeap::ShowSampler(uint32_t slot, vk::Sampler float_sampler,
                                  vk::Sampler integer_sampler) {
 	namespace IR = ShaderRecompiler::IR;
 	EXIT_IF(slot >= IR::ImageHeapSamplerSlots);
-	const std::array infos {vk::DescriptorImageInfo {float_sampler, nullptr, {}},
-	                        vk::DescriptorImageInfo {integer_sampler, nullptr, {}}};
-	std::array<vk::WriteDescriptorSet, 2> writes {};
-	for (uint32_t integer = 0; integer < 2u; ++integer) {
-		writes[integer].dstSet = m_set;
-		writes[integer].dstBinding =
-		    integer != 0u ? IR::ImageHeapIntegerSamplerBinding : IR::ImageHeapFloatSamplerBinding;
-		writes[integer].dstArrayElement = slot;
-		writes[integer].descriptorCount = 1;
-		writes[integer].descriptorType  = vk::DescriptorType::eSampler;
-		writes[integer].pImageInfo      = &infos[integer];
+	const std::array samplers {float_sampler, integer_sampler};
+	for (unsigned i = 0; i < 2; ++i) {
+		if (m_shown_samplers[i][slot] == samplers[i]) continue;
+		m_shown_samplers[i][slot] = samplers[i];
+		Change(IR::ImageHeapFloatSamplerBinding + i, slot);
 	}
-	WriteDescriptor(writes.data(), static_cast<uint32_t>(writes.size()));
 }
-
 void GuestImageHeap::WriteInfo(uint32_t slot, uint32_t info) {
-	if (m_scheduler == nullptr || !m_scheduler->Threaded()) {
-		m_info[slot] = info;
-		return;
-	}
-	struct P {
-		uint32_t* where;
-		uint32_t  value;
-	};
-	m_scheduler->Recorder().PutBack(P {m_info + slot, info},
-	                                [](CmdBack&, const P& p) { *p.where = p.value; });
+	if (m_info[slot] == info) return;
+	m_info[slot] = info;
+	Change(ShaderRecompiler::IR::ImageHeapInfoBinding, slot);
 }
 
-void GuestImageHeap::WriteDescriptor(const vk::WriteDescriptorSet* writes, uint32_t count) {
-	if (m_scheduler == nullptr || !m_scheduler->Threaded()) {
-		m_graphics.device.updateDescriptorSets(count, writes, 0, nullptr);
-		return;
+void GuestImageHeap::PrepareVersion() {
+	if (m_versions.empty()) return;
+	EXIT_IF(!m_scheduler);
+	auto& master = m_scheduler->GetMasterSemaphore();
+	if (m_version_state.Writable(master.KnownGpuTick()) != ImageHeapVersions::NoVersion) return;
+	master.Refresh();
+	if (m_version_state.Writable(master.KnownGpuTick()) != ImageHeapVersions::NoVersion) return;
+	// Before any final draw/dispatch resource preparations, never from Set().
+	GpuActivity::Scope diagnostic(GpuActivity::HeapVersionWait);
+	if (GpuActivity::enabled)
+		GpuActivity::heap_version_waits.fetch_add(1, std::memory_order_relaxed);
+	m_scheduler->Wait(m_version_state.Oldest());
+	EXIT_IF(m_version_state.Writable(master.KnownGpuTick()) == ImageHeapVersions::NoVersion);
+}
+
+void GuestImageHeap::ApplyVersion(unsigned index) {
+	namespace IR        = ShaderRecompiler::IR;
+	auto&       version = m_versions[index];
+	const auto& dirty   = m_version_state.Dirty(index);
+	if (dirty.empty()) return;
+	EXIT_IF(!m_scheduler->GetMasterSemaphore().IsFree(m_version_state.LastUse(index)));
+	GpuActivity::Scope diagnostic(GpuActivity::HeapVersionUpdate);
+	// Stable payload vectors: pointers remain valid across each batched call.
+	// One full flush if info changed, including noncoherent host allocations.
+	std::vector<vk::DescriptorImageInfo> infos;
+	std::vector<vk::WriteDescriptorSet>  writes;
+	infos.reserve(dirty.size());
+	writes.reserve(dirty.size());
+	bool info_changed = false;
+	for (auto key: dirty) {
+		const uint32_t binding = key / IR::ImageHeapSlots;
+		const uint32_t slot    = key % IR::ImageHeapSlots;
+		if (binding == IR::ImageHeapInfoBinding) {
+			version.info[slot] = m_info[slot];
+			info_changed       = true;
+			continue;
+		}
+		vk::DescriptorType type;
+		if (binding >= IR::ImageHeapFloatSamplerBinding) {
+			type = vk::DescriptorType::eSampler;
+			infos.emplace_back(m_shown_samplers[binding - IR::ImageHeapFloatSamplerBinding][slot],
+			                   nullptr, vk::ImageLayout {});
+		} else {
+			type              = vk::DescriptorType::eSampledImage;
+			const auto& shown = m_shown.at(binding)[slot];
+			infos.emplace_back(nullptr, shown.view,
+			                   shown.view ? shown.layout : vk::ImageLayout::eShaderReadOnlyOptimal);
+		}
+		vk::WriteDescriptorSet write {};
+		write.dstSet          = version.set;
+		write.dstBinding      = binding;
+		write.dstArrayElement = slot;
+		write.descriptorCount = 1;
+		write.descriptorType  = type;
+		write.pImageInfo      = &infos.back();
+		writes.push_back(write);
 	}
-	m_scheduler->Recorder().UpdateDescriptorSets(m_graphics.device, count, writes);
+	if (info_changed)
+		EXIT_IF(vmaFlushAllocation(m_graphics.allocator, version.allocation, 0, VK_WHOLE_SIZE) !=
+		        VK_SUCCESS);
+	if (!writes.empty())
+		m_graphics.device.updateDescriptorSets(static_cast<uint32_t>(writes.size()), writes.data(),
+		                                       0, nullptr);
+	if (GpuActivity::enabled) {
+		GpuActivity::heap_version_updates.fetch_add(1, std::memory_order_relaxed);
+		GpuActivity::heap_version_descriptor_writes.fetch_add(writes.size(),
+		                                                      std::memory_order_relaxed);
+		GpuActivity::heap_version_info_writes.fetch_add(dirty.size() - writes.size(),
+		                                                std::memory_order_relaxed);
+	}
+	m_version_state.Applied(index);
+}
+
+vk::DescriptorSet GuestImageHeap::Set() {
+	EXIT_IF(!m_scheduler || m_versions.empty());
+	const auto selected = m_version_state.Select(m_scheduler->GetMasterSemaphore().KnownGpuTick());
+	// Preflight guarantees a writable version. A late wait would split a
+	// partially prepared draw and invalidate its stream allocation lifetime.
+	EXIT_IF(selected == ImageHeapVersions::NoVersion);
+	if (GpuActivity::enabled) {
+		if (selected != m_version_state.Current())
+			GpuActivity::heap_version_switches.fetch_add(1, std::memory_order_relaxed);
+		if (m_version_state.Dirty(selected).empty())
+			GpuActivity::heap_version_reuses.fetch_add(1, std::memory_order_relaxed);
+	}
+	ApplyVersion(selected);
+	m_version_state.Bound(selected, m_scheduler->CurrentTick());
+	return m_versions[selected].set;
+}
+
+bool GuestImageHeap::ShowsImage(uint32_t slot, Common::SlotId image) const {
+	if (m_images[slot].image == image) return true;
+	for (const auto& [binding, shown]: m_shown) {
+		(void)binding;
+		if (!shown.empty() && shown[slot].owner == image) return true;
+	}
+	return false;
 }
 
 bool GuestImageHeap::Holds(Common::SlotId image) const {
 	const auto found = m_slots.find(image.index);
 	return found != m_slots.end() && std::ranges::any_of(found->second, [&](uint32_t slot) {
-		       return m_images[slot].image == image;
+		       return ShowsImage(slot, image);
 	       });
 }
 
-// shortcut: a slot is rewritten (view, info) when commands are recorded, so a command buffer
-// still pending, or a draw recorded earlier in the current one, can read the slot's new texture
-// (or the null image) instead of its old one, and a pending one breaks Vulkan's rule for update-
-// after-bind descriptors. Slots change 10-50 times in 300 frames at Marvel's Wolverine's title;
-// waiting for the GPU on each would stall. Double-buffer the set if a glitch or a fault shows it.
+// Mutate the logical heap only. Old GPU versions retain their descriptor
+// and info contents until every command buffer that bound them completes.
 void GuestImageHeap::Show(uint32_t slot, uint32_t binding, Common::SlotId image, vk::ImageView view,
                           vk::ImageLayout layout, uint32_t info) {
 	// A null view is a native null descriptor.
 	EXIT_IF(slot >= m_images.size());
 	auto& shown = m_shown[binding];
 	if (shown.empty()) shown.resize(m_images.size());
-	if (shown[slot].view != view || shown[slot].layout != layout) {
-		const vk::DescriptorImageInfo image_info {nullptr, view, layout};
-		vk::WriteDescriptorSet        write {};
-		write.dstSet          = m_set;
-		write.dstBinding      = binding;
-		write.dstArrayElement = slot;
-		write.descriptorCount = 1;
-		write.descriptorType  = vk::DescriptorType::eSampledImage;
-		write.pImageInfo      = &image_info;
-		WriteDescriptor(&write, 1);
-		shown[slot] = {view, layout};
+	const bool owner_changed = shown[slot].owner != image;
+	if (shown[slot].view != view || shown[slot].layout != layout || owner_changed) {
+		shown[slot] = {view, layout, image};
+		Change(binding, slot);
 	}
-	if (image) m_images[slot].misses = 0;
-	if (m_images[slot].image != image) {
-		m_images[slot].image = image;
-		// A slot emptied and shown again with the same image is listed once.
-		if (image) {
+	if (image) {
+		m_images[slot].misses = 0;
+		// Track all per-binding owners, including alternate dimensional views
+		// and slot zero, not only the last image written to the slot.
+		if (owner_changed || m_images[slot].image != image) {
 			auto& slots = m_slots[image.index];
 			if (std::ranges::find(slots, slot) == slots.end()) slots.push_back(slot);
 		}
 	}
+	m_images[slot].image = image;
 	WriteInfo(slot, info);
 }
 
@@ -520,7 +671,12 @@ void GuestImageHeap::Clear(uint32_t slot) {
 	m_images[slot].image = {};
 	// Its image may go now; a later view may get the same handle.
 	for (auto& [binding, shown]: m_shown) {
-		if (!shown.empty()) shown[slot] = {};
+		if (!shown.empty() && (shown[slot].view || shown[slot].owner)) {
+			shown[slot] = {};
+			Change(binding, slot);
+			if (GpuActivity::enabled)
+				GpuActivity::heap_version_cleared_views.fetch_add(1, std::memory_order_relaxed);
+		}
 	}
 }
 
@@ -530,10 +686,16 @@ void GuestImageHeap::Forget(Common::SlotId image) {
 	const auto slots = std::move(found->second);
 	m_slots.erase(found);
 	for (const auto slot: slots) {
-		if (m_images[slot].image != image) continue;
+		if (!ShowsImage(slot, image)) continue;
+		if (slot == 0) {
+			Clear(slot);
+			continue;
+		}
+		const bool            secondary = m_images[slot].image != image;
 		ShaderTextureResource entry {};
 		std::memcpy(&entry, m_images[slot].descriptor.data(), sizeof(entry));
 		Wait(slot, entry.Base40());
+		if (secondary) Retry(slot);
 		m_lost.try_emplace(slot, uint8_t {0});
 	}
 }

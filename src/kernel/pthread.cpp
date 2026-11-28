@@ -5,6 +5,7 @@
 #include "common/emulatorConfig.h"
 #include "common/fpEnv.h"
 #include "common/hostException.h"
+#include "common/hostStats.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
 #include "common/stringUtils.h"
@@ -1035,6 +1036,7 @@ void PthreadDeleteStaticObjects(Loader::Program* program) {
 
 void PthreadInitSelfForMainThread() {
 	EXIT_IF(g_pthread_self != nullptr);
+	Common::RegisterFreezeGuestThread();
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	if (!Common::HostException::InitializeThreadSignalStack()) {
@@ -3218,6 +3220,7 @@ static void CleanupThread(void* arg) {
 }
 
 static void* RunThread(void* arg) {
+	Common::RegisterFreezeGuestThread();
 	Common::WriteFpEnv(Common::GuestFpEnv);
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
@@ -3240,6 +3243,18 @@ static void* RunThread(void* arg) {
 	os_thread_id = GetHostThreadId();
 #endif
 	thread->host_thread_id = os_thread_id;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// ETW uses OS thread descriptions, not the guest's pthread object.
+	// This is diagnostic only; no affinity, priority or clock changes.
+	{
+		std::wstring description = L"Guest: ";
+		for (unsigned char c: thread->name) {
+			if (description.size() >= 96) break;
+			description.push_back(c >= 32 && c < 127 ? static_cast<wchar_t>(c) : L'?');
+		}
+		SetThreadDescription(GetCurrentThread(), description.c_str());
+	}
+#endif
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	if (!thread->name.empty()) {
 #if defined(__APPLE__)

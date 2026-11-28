@@ -4,16 +4,20 @@
 #include "common/debugCounters.h"
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 
 namespace Config {
 
 static std::unique_ptr<ConfigOptions> g_config;
+// Hot RDTSC wrappers: publish the exact configured mode without dereferencing the options object.
+std::atomic<bool> g_guest_tsc_enabled {ConfigOptions {}.guest_tsc_enabled};
 
 void Initialize() {
 	EXIT_IF(g_config != nullptr);
 
 	g_config = std::make_unique<ConfigOptions>();
+	g_guest_tsc_enabled.store(g_config->guest_tsc_enabled, std::memory_order_relaxed);
 }
 
 void Shutdown() {
@@ -29,6 +33,7 @@ void Load(const ConfigOptions& cfg) {
 	EXIT_IF(cfg.keyboard_player > static_cast<uint32_t>(MAX_PLAYERS));
 
 	*g_config = cfg;
+	g_guest_tsc_enabled.store(cfg.guest_tsc_enabled, std::memory_order_relaxed);
 	Common::DebugCounters::SetEnabled(cfg.perf_overlay_enabled);
 }
 
@@ -135,10 +140,6 @@ const std::filesystem::path& GetFsrFolder() {
 
 bool AmdCpuEnabled() {
 	return g_config->amd_cpu_enabled;
-}
-
-bool GuestTscEnabled() {
-	return g_config->guest_tsc_enabled;
 }
 
 uint32_t GetVblankFrequency() {

@@ -2,12 +2,14 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 
 #include "common/assert.h"
+#include "common/dirtyPageProvenance.h"
 #include "common/upstreamPaths.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
 #include <array>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <type_traits>
 #include <utility>
@@ -92,6 +94,9 @@ public:
 		if (m_cpu_addr % TRACKER_REGION_SIZE != 0 && !KYTY_UPSTREAM_PATH("25fb20e53")) {
 			EXIT("invalid region tracking manager construction\n");
 		}
+		if (Common::DirtyPageProvenance::Enabled())
+			m_provenance =
+			    std::make_unique<Common::DirtyPageProvenance::Pages<TRACKER_REGION_PAGES>>();
 		m_cpu_dirty.Fill();
 		m_cpu_written.Fill();
 		m_writable.Fill();
@@ -99,12 +104,20 @@ public:
 		NoteCpuDirty(m_cpu_addr, TRACKER_REGION_SIZE);
 	}
 
-	// How often a page became CPU-dirty, counted per 256 MiB of address space (aliased past
-	// 1 TiB). A range whose counts add up to what they did when it was last found clean has no
+	// Smaller bindings use 4 MiB generations, large bindings keep the
+	// 256 MiB generations to bound lookup cost. Both alias past 1 TiB
+	// conservatively (false misses, never a false clean proof).
+	// A range whose counts add up to what they did when it was last found clean has no
 	// CPU-dirty page: a caller that binds the same large range over and over need not walk it.
 	// The count goes up after the page is marked, so a walk that misses the mark sees the count.
 	[[nodiscard]] static uint64_t CpuDirtied(uint64_t vaddr, uint64_t size) {
 		uint64_t sum = 0;
+		if (size && size <= 16ull * 1024 * 1024) {
+			for (auto part = vaddr >> 22u; part <= (vaddr + size - 1u) >> 22u; ++part)
+				sum += s_cpu_dirtied_fine[part % s_cpu_dirtied_fine.size()].load(
+				    std::memory_order_acquire);
+			return sum;
+		}
 		for (auto part = vaddr >> 28u; size != 0u && part <= (vaddr + size - 1u) >> 28u; ++part) {
 			sum += s_cpu_dirtied[part % s_cpu_dirtied.size()].load(std::memory_order_acquire);
 		}
@@ -126,17 +139,35 @@ public:
 	}
 
 	template <DirtySource source, bool enable>
-	void ChangeState(uint64_t vaddr, uint64_t size) {
+	void ChangeState(uint64_t vaddr, uint64_t size, Common::DirtyPageProvenance::Event event = {}) {
 		const auto [start, end] = GetPageRange(vaddr, size);
 		if constexpr (source == DirtySource::Cpu && enable) {
 			if (m_gpu_dirty.Any(start, end)) {
 				EXIT("CPU dirty state conflicts with GPU dirty state\n");
+			}
+			const auto dirty    = m_cpu_dirty.FirstRangeFrom(start);
+			const auto writable = m_writable.FirstRangeFrom(start);
+			if (dirty.first == start && dirty.second >= end && writable.first == start &&
+			    writable.second >= end && !m_zero.Any(start, end) && !m_kept.Any(start, end)) {
+				// ConsumeCpuWrites can have cleared these bits even while
+				// CPU ownership stayed dirty. Never skip their publication.
+				m_cpu_written.SetRange(start, end);
+				if (m_provenance)
+					m_provenance->MarkEvent(start, end, m_cpu_addr, TRACKER_PAGE_SIZE, event);
+				NoteCpuDirty(vaddr, size);
+				return;
 			}
 		}
 		if constexpr (source == DirtySource::Gpu && enable) {
 			if (m_cpu_dirty.Any(start, end) && !KYTY_UPSTREAM_PATH("25fb20e53")) {
 				EXIT("GPU dirty state conflicts with CPU dirty state\n");
 			}
+			// All these state bits are guarded by the region lock. No change
+			// to page ownership, zero/kept state or applied protection.
+			const auto run = m_gpu_dirty.FirstRangeFrom(start);
+			if (run.first == start && run.second >= end && !m_zero.Any(start, end) &&
+			    !m_kept.Any(start, end) && !m_readable.Any(start, end))
+				return;
 		}
 		auto& bits = GetBits<source>();
 		if constexpr (enable) {
@@ -144,7 +175,11 @@ public:
 			// Written (or possibly written) by the CPU or the GPU: no longer known to be zero. A
 			// GPU-dirty page is never CPU-dirty, so this changes no write protection.
 			m_zero.UnsetRange(start, end);
-			if constexpr (source == DirtySource::Cpu) NoteCpuDirty(vaddr, size);
+			if constexpr (source == DirtySource::Cpu) {
+				if (m_provenance)
+					m_provenance->MarkEvent(start, end, m_cpu_addr, TRACKER_PAGE_SIZE, event);
+				NoteCpuDirty(vaddr, size);
+			}
 		} else {
 			bits.UnsetRange(start, end);
 		}
@@ -204,6 +239,20 @@ public:
 		m_kept.UnsetRange(start, end);
 		UpdateProtection<false, true>();
 		return true;
+	}
+
+	// Read the same mask the upload walker is about to consume, under lock.
+	void CountCpuProvenance(uint64_t vaddr, uint64_t size,
+	                        Common::DirtyPageProvenance::Counts& out) const {
+		const auto [start, end] = GetPageRange(vaddr, size);
+		const RegionBits dirty(m_cpu_dirty, start, end);
+		if (dirty.None()) return;
+		if (m_provenance)
+			m_provenance->Count(dirty, TRACKER_PAGE_SIZE, out);
+		else
+			for (const auto [first, last]: dirty)
+				out[static_cast<size_t>(Common::DirtyPageProvenance::Reason::Unknown)] +=
+				    (last - first) * TRACKER_PAGE_SIZE;
 	}
 
 	// A func taking (address, bytes, zero) gets the CPU-dirty runs split where the known-zero state
@@ -307,11 +356,15 @@ public:
 
 private:
 	static void NoteCpuDirty(uint64_t vaddr, uint64_t size) {
+		for (auto part = vaddr >> 22u; size && part <= (vaddr + size - 1u) >> 22u; ++part)
+			s_cpu_dirtied_fine[part % s_cpu_dirtied_fine.size()].fetch_add(
+			    1, std::memory_order_release);
 		for (auto part = vaddr >> 28u; size != 0u && part <= (vaddr + size - 1u) >> 28u; ++part) {
 			s_cpu_dirtied[part % s_cpu_dirtied.size()].fetch_add(1, std::memory_order_release);
 		}
 	}
-	inline static std::array<std::atomic<uint64_t>, 4096> s_cpu_dirtied {};
+	inline static std::array<std::atomic<uint64_t>, 4096>     s_cpu_dirtied {};
+	inline static std::array<std::atomic<uint64_t>, 1u << 18> s_cpu_dirtied_fine {};
 
 	// After every change of m_cpu_dirty, under the lock.
 	void NoteCpuClean() { m_cpu_clean.store(m_cpu_dirty.None(), std::memory_order_release); }
@@ -369,6 +422,7 @@ private:
 	RegionBits m_writable;
 	RegionBits m_readable;
 	RegionBits m_kept; // read-protected without GPU-written bytes (KeepGpuProtection)
+	std::unique_ptr<Common::DirtyPageProvenance::Pages<TRACKER_REGION_PAGES>> m_provenance;
 };
 
 } // namespace Libs::Graphics

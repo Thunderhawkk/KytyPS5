@@ -263,8 +263,10 @@ struct Options {
 	bool     only    = false; // --precompile-only: every pipeline is created
 	bool     reuse   = false; // keep translations for the GPU thread (the reuse store)
 	bool hand_over = false; // keep created pipelines for the GPU thread: warm ones are created too
-	std::filesystem::path        inflight; // the running jobs' keys, for suspects after a crash
-	std::unordered_set<uint64_t> suspects; // jobs dropped (LoadSuspects)
+	// Offline: repair missing persisted stages without rebuilding warm driver pipelines.
+	std::function<bool(uint64_t)> has_persisted_stage;
+	std::filesystem::path         inflight; // the running jobs' keys, for suspects after a crash
+	std::unordered_set<uint64_t>  suspects; // jobs dropped (LoadSuspects)
 	// Vertex and mesh shaders (by hash) whose recorded pipelines are also created with each other
 	// vertex record set the journal holds for the shader in the same state: pipelines no run
 	// recorded, made of recorded parts only, queued after every recorded job and never handed over.

@@ -31,6 +31,24 @@ private:
 	uint64_t m_size = 0;
 };
 
+// Read-only mapping of an existing file. Never flushes, truncates or writes.
+// The view owns its mapping until Close/destruction.
+class ReadOnlyMappedFile final {
+public:
+	ReadOnlyMappedFile() = default;
+	~ReadOnlyMappedFile() { Close(); }
+	KYTY_CLASS_NO_COPY(ReadOnlyMappedFile);
+	bool                         Open(const std::filesystem::path& name, uint64_t max_size);
+	void                         Close();
+	[[nodiscard]] const uint8_t* Data() const { return m_data; }
+	[[nodiscard]] uint64_t       Size() const { return m_size; }
+
+private:
+	intptr_t       m_file = 0;
+	const uint8_t* m_data = nullptr;
+	uint64_t       m_size = 0;
+};
+
 } // namespace Common
 
 #endif /* KYTY_COMMON_MAPPEDFILE_H_ */

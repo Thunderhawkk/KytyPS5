@@ -8,11 +8,13 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/upstreamPaths.h"
+#include "graphics/guest_gpu/gpuActivity.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/computeDispatchFastPath.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -34,15 +36,203 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
+
+namespace {
+class ComputeTrace {
+public:
+	explicit ComputeTrace(uint64_t shader, bool indirect): m_shader(shader), m_indirect(indirect) {
+		static const bool enabled = [] {
+			const char* value = std::getenv("KYTY_COMPUTE_PHASES");
+			return value != nullptr && std::strcmp(value, "0") != 0;
+		}();
+		if (enabled) {
+			m_start = m_phase_start = GpuActivity::NowNs();
+			previous_costs          = std::exchange(GpuActivity::dispatch_costs, &costs);
+		}
+	}
+	void Phase(GpuActivity::Operation operation) {
+		if (!m_start) return;
+		EndPhase();
+		m_operation   = operation;
+		m_phase_start = GpuActivity::NowNs();
+		m_scope.emplace(operation);
+	}
+	void Groups(uint32_t x, uint32_t y, uint32_t z) {
+		groups       = {x, y, z};
+		known_groups = true;
+	}
+	void Shader(uint64_t address) { m_shader = address; }
+	void Program(uint64_t hash) {
+		m_hash              = hash;
+		costs.target_shader = hash == 0x7b9afb57ad4a6c7bull;
+	}
+	~ComputeTrace() {
+		if (!m_start) return;
+		EndPhase();
+		const auto elapsed          = GpuActivity::NowNs() - m_start;
+		GpuActivity::dispatch_costs = previous_costs;
+		if (elapsed < 10000000 && !(Common::DirtyPageProvenance::Enabled() && costs.target_shader &&
+		                            costs.slot6_dirty >= (16ull << 20)))
+			return;
+		std::fprintf(stderr,
+		             "slow_compute type=%s shader=0x%016" PRIx64 " hash=0x%016" PRIx64
+		             " total_ms=%.3f slowest=%s phase_ms=%.3f",
+		             m_indirect ? "indirect" : "direct", m_shader, m_hash, elapsed / 1e6,
+		             GpuActivity::Name(m_slowest), m_peak / 1e6);
+		if (known_groups)
+			std::fprintf(stderr, " groups=%ux%ux%u", groups[0], groups[1], groups[2]);
+		else
+			std::fprintf(stderr, " groups=gpu_indirect");
+		for (size_t i = 0; i < phases.size(); ++i) {
+			if (phases[i])
+				std::fprintf(stderr, " %s_ms=%.3f",
+				             GpuActivity::Name(GpuActivity::ComputeSetup + i), phases[i] / 1e6);
+		}
+		std::fprintf(stderr,
+		             " program_lookup_ms=%.3f specialization_ms=%.3f translation_ms=%.3f "
+		             "compilation_ms=%.3f",
+		             costs.lookup_ns / 1e6, costs.specialize_ns / 1e6, costs.translate_ns / 1e6,
+		             costs.compile_ns / 1e6);
+		std::fprintf(stderr,
+		             " program_repeat_ms=%.3f program_ahead_ms=%.3f program_plan_ms=%.3f "
+		             "program_module_ms=%.3f program_decode_ms=%.3f program_params_ms=%.3f "
+		             "program_extract_ms=%.3f program_record_ms=%.3f",
+		             costs.program_repeat_ns / 1e6, costs.program_ahead_ns / 1e6,
+		             costs.program_plan_ns / 1e6, costs.program_module_ns / 1e6,
+		             costs.program_decode_ns / 1e6, costs.program_params_ns / 1e6,
+		             costs.program_extract_ns / 1e6, costs.program_record_ns / 1e6);
+		std::fprintf(stderr,
+		             " texture_acquisitions=%" PRIu64 " texture_acquisition_hits=%" PRIu64
+		             " texture_dirty_acquisitions=%" PRIu64 " texture_refresh_ms=%.3f",
+		             costs.texture_acquisitions, costs.texture_acquisition_hits,
+		             costs.texture_dirty_acquisitions, costs.texture_refresh_ns / 1e6);
+		std::fprintf(
+		    stderr,
+		    " texture_staging_attempts=%" PRIu64 " texture_staging_hits=%" PRIu64
+		    " texture_staging_bytes=%" PRIu64 " texture_staging_waits=%" PRIu64
+		    " texture_staging_fallbacks=%" PRIu64 " texture_ring_ms=%.3f texture_source_ms=%.3f"
+		    " texture_record_ms=%.3f texture_alias_clean=%" PRIu64,
+		    costs.texture_staging_attempts, costs.texture_staging_hits, costs.texture_staging_bytes,
+		    costs.texture_staging_waits, costs.texture_staging_fallbacks,
+		    costs.texture_ring_ns / 1e6, costs.texture_source_ns / 1e6,
+		    costs.texture_record_ns / 1e6, costs.texture_alias_clean);
+		for (size_t i = 0; i < Common::TextureRefresh::Count; ++i) {
+			std::fprintf(stderr,
+			             " texture_refresh_%s_count=%" PRIu64 " texture_refresh_%s_bytes=%" PRIu64,
+			             Common::TextureRefresh::Names[i], costs.texture_refresh_counts[i],
+			             Common::TextureRefresh::Names[i], costs.texture_refresh_bytes[i]);
+		}
+		if (costs.target_shader) {
+			std::fprintf(stderr,
+			             " distinct_ids=%" PRIu64 " repeat_ids=%" PRIu64 " null_ids=%" PRIu64
+			             " rediscoveries=%" PRIu64 " changed_primary=%" PRIu64
+			             " heap_descriptor_visits=%" PRIu64
+			             " heap_descriptor_ms=%.3f find_view_ms=%.3f resolve_image_ms=%.3f",
+			             costs.image_unique, costs.image_repeats, costs.image_null,
+			             costs.image_resolves, costs.image_primary_changes,
+			             costs.heap_descriptor_visits, costs.heap_descriptor_ns / 1e6,
+			             costs.find_view_ns / 1e6, costs.resolve_image_ns / 1e6);
+			std::fprintf(stderr,
+			             " heap_ms=%.3f descriptor_loop_ms=%.3f shared_memory_ms=%.3f"
+			             " descriptor_visits=%" PRIu64 " heap_visits=%" PRIu64
+			             " slot6_calls=%" PRIu64 " slot6_range_bytes=%" PRIu64
+			             " slot6_dirty_bytes=%" PRIu64 " slot6_zero_fill_bytes=%" PRIu64
+			             " slot6_copied_bytes=%" PRIu64,
+			             costs.heap_ns / 1e6, costs.descriptor_ns / 1e6, costs.shared_ns / 1e6,
+			             costs.descriptor_visits, costs.heap_visits, costs.slot6_calls,
+			             costs.slot6_size, costs.slot6_dirty, costs.slot6_zero, costs.slot6_copied);
+			if (Common::DirtyPageProvenance::Enabled() && costs.slot6_calls) {
+				std::fprintf(stderr,
+				             " slot6_addr=0x%" PRIx64 " slot6_write_calls=%" PRIu64
+				             " slot6_sparse_calls=%" PRIu64,
+				             costs.slot6_address, costs.slot6_write_calls,
+				             costs.slot6_sparse_calls);
+				uint64_t attributed = 0;
+				for (size_t i = 0; i < Common::DirtyPageProvenance::ReasonCount; ++i) {
+					attributed += costs.slot6_provenance[i];
+					std::fprintf(stderr, " slot6_dirty_%s_bytes=%" PRIu64,
+					             Common::DirtyPageProvenance::Names[i], costs.slot6_provenance[i]);
+				}
+				const auto& m = costs.slot6_mapping;
+				const auto  mapped =
+				    m.backing_bytes + m.private_bytes + m.mapped_view_bytes + m.unmapped_zero_bytes;
+				std::fprintf(
+				    stderr,
+				    " slot6_provenance_total_bytes=%" PRIu64 " slot6_copy_backing_bytes=%" PRIu64
+				    " slot6_copy_private_bytes=%" PRIu64 " slot6_copy_mapped_view_bytes=%" PRIu64
+				    " slot6_copy_unmapped_zero_bytes=%" PRIu64
+				    " slot6_copy_classified_bytes=%" PRIu64 " slot6_accounting_match=%u"
+				    " slot6_mapping_skipped_bytes=%" PRIu64 " slot6_mapping_fill_bytes=%" PRIu64
+				    " slot6_mapping_fallbacks=%" PRIu64,
+				    attributed, m.backing_bytes, m.private_bytes, m.mapped_view_bytes,
+				    m.unmapped_zero_bytes, mapped,
+				    unsigned(attributed == costs.slot6_dirty && mapped == costs.slot6_copied),
+				    costs.slot6_mapping_skipped, costs.slot6_mapping_filled,
+				    costs.slot6_mapping_fallbacks);
+			}
+		}
+		for (const auto* binding: {&costs.image, &costs.buffer}) {
+			if (!binding->ns) continue;
+			const char* kind = binding == &costs.image ? "image" : "buffer";
+			std::fprintf(stderr,
+			             " %s_slot=%u %s_addr=0x%" PRIx64
+			             " %s_ms=%.3f %s_upload_ms=%.3f %s_wait_ms=%.3f",
+			             kind, binding->slot, kind, binding->address, kind, binding->ns / 1e6, kind,
+			             binding->upload_ns / 1e6, kind, binding->wait_ns / 1e6);
+		}
+		std::fprintf(
+		    stderr,
+		    " staging_ring_ms=%.3f stream_ring_ms=%.3f download_ring_ms=%.3f"
+		    " ring_watches=%" PRIu64 " ring_wait_calls=%" PRIu64 " ring_coalesced=%" PRIu64,
+		    costs.staging_ring_ns / 1e6, costs.stream_ring_ns / 1e6, costs.download_ring_ns / 1e6,
+		    costs.ring_watches, costs.ring_wait_calls, costs.ring_coalesced);
+		std::fprintf(stderr,
+		             " overflow_attempts=%" PRIu64 " overflow_hits=%" PRIu64
+		             " overflow_bytes=%" PRIu64 " overflow_fallbacks=%" PRIu64,
+		             costs.overflow_attempts, costs.overflow_hits, costs.overflow_bytes,
+		             costs.overflow_fallbacks);
+		std::fprintf(stderr, " nested_upload_ms=%.3f nested_wait_ms=%.3f\n", costs.upload_ns / 1e6,
+		             costs.wait_ns / 1e6);
+		std::fflush(stderr);
+	}
+
+private:
+	void EndPhase() {
+		if (!m_scope) return;
+		const auto ns = GpuActivity::NowNs() - m_phase_start;
+		phases[m_operation - GpuActivity::ComputeSetup] += ns;
+		m_scope.reset();
+		if (ns > m_peak) {
+			m_peak    = ns;
+			m_slowest = m_operation;
+		}
+	}
+	uint64_t                   m_shader = 0, m_hash = 0, m_start = 0, m_phase_start = 0, m_peak = 0;
+	GpuActivity::DispatchCosts costs {};
+	GpuActivity::DispatchCosts* previous_costs {};
+	std::array<uint64_t, GpuActivity::ComputeFinish - GpuActivity::ComputeSetup + 1> phases {};
+	std::array<uint32_t, 3>                                                          groups {};
+	bool                              known_groups = false;
+	bool                              m_indirect   = false;
+	GpuActivity::Operation            m_operation  = GpuActivity::ComputeSetup,
+	                                  m_slowest    = GpuActivity::ComputeSetup;
+	std::optional<GpuActivity::Scope> m_scope;
+};
+} // namespace
+
 static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
                                 GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
 	for (uint32_t i = 0; i < sources.size(); ++i) {
@@ -105,6 +295,11 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
+	if (ComputeDispatchFastPath::Enabled() &&
+	    (program.info.has_bitwise_xor ||
+	     std::none_of(program.info.buffers.begin(), program.info.buffers.end(),
+	                  [](const auto& resource) { return resource.written; })))
+		return false;
 	auto& cache = buffer.GetContext().GetTextureCache();
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		const auto& resource   = program.info.buffers[i];
@@ -231,7 +426,10 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	const auto& program   = *input.stage.program;
 	const auto& resources = *input.stage.resources;
 	const auto& fill      = resources.uniform_fill;
-	auto&       cache     = command.GetContext().GetTextureCache();
+	if (ComputeDispatchFastPath::Enabled() &&
+	    fill.kind == ShaderRecompiler::IR::UniformFillKind::None)
+		return false;
+	auto& cache = command.GetContext().GetTextureCache();
 	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Image) {
 		if (mode != 0x41u || input.dispatch_thread_dimensions || fill.value > 255 ||
 		    input.threads_num[2] != 1)
@@ -361,10 +559,16 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint32_t thread_group_x, uint32_t thread_group_y,
                                     uint32_t thread_group_z, uint32_t mode, bool async_compute) {
+	GpuActivity::Scope                 diagnostic(GpuActivity::Dispatch);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::DispatchHostNs);
 	EXIT_IF(buffer.IsInvalid() && !KYTY_UPSTREAM_PATH("45b35fafb"));
+	ComputeTrace trace(0, false);
+	trace.Groups(thread_group_x, thread_group_y, thread_group_z);
+	trace.Phase(GpuActivity::ComputeSetup);
 	m_context.GetCommandScheduler().PopPendingOperations();
 	auto& ctx    = buffer.GetRegisters();
 	auto& sh_ctx = buffer.GetShaders();
+	trace.Shader(sh_ctx.GetCs().cs_regs.data_addr);
 
 	buffer.SetDebugInfo(static_cast<uint32_t>(CommandBufferDebugOp::DispatchDirect), submit_id,
 	                    thread_group_x, thread_group_y, thread_group_z, mode,
@@ -426,10 +630,13 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
 		}
 	}
+	trace.Phase(GpuActivity::ComputeProgram);
 	m_context.GetImageHeap().BeginDraw();
 	const auto compute_program =
 	    m_context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info);
 	if (!compute_program) return;
+	trace.Program(input_info.stage.program->shader_hash);
+	trace.Phase(GpuActivity::ComputeClear);
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0] = thread_group_x;
 		input_info.dispatch_threads_num[1] = thread_group_y;
@@ -465,8 +672,14 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 	}
 
+	trace.Phase(GpuActivity::ComputePipeline);
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
+	trace.Phase(GpuActivity::ComputePrepare);
+	if (std::ranges::any_of(input_info.stage.program->info.images,
+	                        [](const auto& image) { return image.guest_heap && !image.heap; })) {
+		m_context.GetGuestImageHeap().PrepareVersion();
+	}
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
@@ -475,25 +688,37 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
 	}
 	PreparedBindings* descriptor_stage = &bindings;
+	trace.Phase(GpuActivity::ComputeBuffers);
 	BackAddressBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	// New target buffers must exist before PrepareBda uploads the CPU writes of cached buffers.
+	trace.Phase(GpuActivity::ComputeIndirectTargets);
 	const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings);
+	trace.Phase(GpuActivity::ComputeBda);
 	if (program.info.uses_dma) {
 		m_context.PrepareBda();
 	}
+	trace.Phase(GpuActivity::ComputeImages);
 	if (program.info.uses_image_heap) {
+		GpuActivity::DispatchTimer heap_timer(&GpuActivity::DispatchCosts::heap_ns);
 		m_context.GetImageHeap().Rebind(*this);
 	}
-	RebindImages(bindings);
-	BindSharedMemory(m_context, input_info, bindings);
+	{
+		GpuActivity::DispatchTimer descriptor_timer(&GpuActivity::DispatchCosts::descriptor_ns);
+		RebindImages(bindings);
+	}
+	{
+		GpuActivity::DispatchTimer shared_timer(&GpuActivity::DispatchCosts::shared_ns);
+		BindSharedMemory(m_context, input_info, bindings);
+	}
 	{
 		// A buffer-cache join inside the rebind leaves the bindings taken before it on the old
 		// buffer: repeat until a pass has no join; at the cap the dispatch goes on with what it
 		// has.
-		auto&    buffer_cache = m_context.GetBufferCache();
-		uint32_t passes       = 0;
-		bool     joined       = false;
+		auto& buffer_cache = m_context.GetBufferCache();
+		trace.Phase(GpuActivity::ComputeRebind);
+		uint32_t passes = 0;
+		bool     joined = false;
 		do {
 			const auto joins = buffer_cache.Joins();
 			RebindBuffers(bindings);
@@ -502,6 +727,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 
 	auto vk_buffer = buffer.Recorder();
+	trace.Phase(GpuActivity::ComputeCommit);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
@@ -580,6 +806,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 	}
 
+	trace.Phase(GpuActivity::ComputeRecord);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
@@ -611,15 +838,20 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 
 	// The removed host fence also ordered read-only dispatches before later writers.
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	trace.Phase(GpuActivity::ComputeFinish);
 	m_context.GetBufferCache().CloseTrackedWrites();
 	ResetBindings();
 }
 
 void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer, uint64_t args_addr,
                                       uint32_t mode, bool async_compute) {
+	GpuActivity::Scope                 diagnostic(GpuActivity::Dispatch);
+	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::DispatchHostNs);
 	EXIT_IF((buffer.IsInvalid() && !KYTY_UPSTREAM_PATH("45b35fafb")) || args_addr == 0 ||
 	        (args_addr & 3u) != 0 ||
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
+	ComputeTrace trace(0, true);
+	trace.Phase(GpuActivity::ComputeSetup);
 	m_context.GetCommandScheduler().PopPendingOperations();
 	buffer.SetDebugInfo(static_cast<uint32_t>(CommandBufferDebugOp::DispatchIndirect), submit_id,
 	                    static_cast<uint32_t>(args_addr), static_cast<uint32_t>(args_addr >> 32u),
@@ -627,48 +859,67 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	Common::LockGuard           lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
 	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
-	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
-	    (args.x == 0 || args.y == 0 || args.z == 0)) {
-		return;
+	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args))) {
+		trace.Groups(args.x, args.y, args.z);
+		if (args.x == 0 || args.y == 0 || args.z == 0) return;
 	}
 	const auto& cs_regs = buffer.GetShaders().GetCs();
+	trace.Shader(cs_regs.cs_regs.data_addr);
 	if (cs_regs.cs_regs.data_addr == 0) {
 		return;
 	}
 	ShaderComputeInputInfo input_info {};
 	input_info.async_compute         = async_compute;
 	input_info.indirect_args_address = args_addr;
+	trace.Phase(GpuActivity::ComputeProgram);
 	m_context.GetImageHeap().BeginDraw();
 	const auto compute_program = m_context.GetPipelineCache().GetComputeProgram(
 	    cs_regs, buffer.GetRegisters().GetShaderRegisters(), input_info);
 	if (!compute_program) return;
+	trace.Program(input_info.stage.program->shader_hash);
+	trace.Phase(GpuActivity::ComputeClear);
+	trace.Phase(GpuActivity::ComputePipeline);
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
+	trace.Phase(GpuActivity::ComputePrepare);
+	if (std::ranges::any_of(input_info.stage.program->info.images,
+	                        [](const auto& image) { return image.guest_heap && !image.heap; })) {
+		m_context.GetGuestImageHeap().PrepareVersion();
+	}
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
+	trace.Phase(GpuActivity::ComputeBuffers);
 	BackAddressBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	const auto& program = *input_info.stage.program;
 	// New target buffers must exist before PrepareBda uploads the CPU writes of cached buffers.
+	trace.Phase(GpuActivity::ComputeIndirectTargets);
 	const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings);
+	trace.Phase(GpuActivity::ComputeBda);
 	if (program.info.uses_dma) {
 		m_context.PrepareBda();
 	}
 	BindSharedMemory(m_context, input_info, bindings, args_addr);
+	trace.Phase(GpuActivity::ComputeImages);
 	if (program.info.uses_image_heap) {
+		GpuActivity::DispatchTimer heap_timer(&GpuActivity::DispatchCosts::heap_ns);
 		m_context.GetImageHeap().Rebind(*this);
 	}
-	RebindImages(bindings);
+	{
+		GpuActivity::DispatchTimer descriptor_timer(&GpuActivity::DispatchCosts::descriptor_ns);
+		RebindImages(bindings);
+	}
 	// Acquiring arguments can merge cache buffers; finalize shader bindings afterward. A join in
 	// either leaves what was taken before it on the old buffer: repeat until a pass has no join; at
 	// the cap the dispatch goes on with what it has.
 	Buffer*  args_buffer = nullptr;
 	uint64_t args_offset = 0;
 	{
-		auto&    buffer_cache = m_context.GetBufferCache();
-		uint32_t passes       = 0;
-		bool     joined       = false;
+		auto& buffer_cache = m_context.GetBufferCache();
+		trace.Phase(GpuActivity::ComputeRebind);
+		uint32_t passes = 0;
+		bool     joined = false;
 		do {
 			const auto joins = buffer_cache.Joins();
 			std::tie(args_buffer, args_offset) =
@@ -679,6 +930,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 			joined = buffer_cache.Joins() != joins;
 		} while (++passes < BufferCache::kJoinPasses && joined);
 	}
+	trace.Phase(GpuActivity::ComputeCommit);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	const auto vk_buffer = buffer.Recorder();
@@ -699,10 +951,12 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	    vk::PipelineStageFlagBits::eAllGraphics | vk::PipelineStageFlagBits::eComputeShader |
 	        vk::PipelineStageFlagBits::eTransfer,
 	    vk::PipelineStageFlagBits::eDrawIndirect, {}, 1, &barrier, 0, nullptr, 0, nullptr);
+	trace.Phase(GpuActivity::ComputeRecord);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	trace.Phase(GpuActivity::ComputeFinish);
 	m_context.GetBufferCache().CloseTrackedWrites();
 	ResetBindings();
 }
