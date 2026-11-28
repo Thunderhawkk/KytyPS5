@@ -36,7 +36,8 @@ uint64_t StageStore::BuildStamp() {
 	return error ? 0 : static_cast<uint64_t>(time);
 }
 
-bool StageStore::Open(const std::filesystem::path& path, std::span<const uint8_t> header, bool writing) {
+bool StageStore::Open(const std::filesystem::path& path, std::span<const uint8_t> header,
+                      bool writing) {
 	std::lock_guard lock(m_mutex);
 	m_index.clear();
 	m_writing = false;
@@ -45,20 +46,24 @@ bool StageStore::Open(const std::filesystem::path& path, std::span<const uint8_t
 	bool            same = false;
 	m_end                = Magic.size() + sizeof(uint32_t) + header.size();
 	if (!error && size >= m_end) {
-		std::ifstream file(path, std::ios::binary);
+		std::ifstream                  file(path, std::ios::binary);
 		std::array<char, Magic.size()> magic {};
 		uint32_t                       length = 0;
 		std::vector<uint8_t>           stored(header.size());
 		file.read(magic.data(), magic.size());
 		file.read(reinterpret_cast<char*>(&length), sizeof(length));
-		file.read(reinterpret_cast<char*>(stored.data()), static_cast<std::streamsize>(stored.size()));
-		same = file && magic == Magic && length == header.size() && std::ranges::equal(stored, header);
+		file.read(reinterpret_cast<char*>(stored.data()),
+		          static_cast<std::streamsize>(stored.size()));
+		same =
+		    file && magic == Magic && length == header.size() && std::ranges::equal(stored, header);
 		// The index: the frames up to the first one cut short.
 		for (Frame frame; same && file.read(reinterpret_cast<char*>(&frame), sizeof(frame));) {
 			const auto offset = m_end + sizeof(frame);
 			if (offset + frame.compressed > size) break;
-			m_index.try_emplace(frame.key, Entry {.offset = offset, .compressed = frame.compressed, .raw = frame.raw,
-			                                      .checksum = frame.checksum});
+			m_index.try_emplace(frame.key, Entry {.offset     = offset,
+			                                      .compressed = frame.compressed,
+			                                      .raw        = frame.raw,
+			                                      .checksum   = frame.checksum});
 			m_end = offset + frame.compressed;
 			file.seekg(static_cast<std::streamoff>(m_end));
 		}
@@ -76,7 +81,8 @@ bool StageStore::Open(const std::filesystem::path& path, std::span<const uint8_t
 		const auto    length = static_cast<uint32_t>(header.size());
 		file.write(Magic.data(), Magic.size());
 		file.write(reinterpret_cast<const char*>(&length), sizeof(length));
-		file.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+		file.write(reinterpret_cast<const char*>(header.data()),
+		           static_cast<std::streamsize>(header.size()));
 		if (!file) return false;
 	} else if (m_end != size) {
 		std::filesystem::resize_file(path, m_end, error); // a torn tail
@@ -98,7 +104,8 @@ std::optional<std::vector<uint8_t>> StageStore::Find(uint64_t key) {
 		compressed.resize(entry.compressed);
 		m_file.clear();
 		m_file.seekg(static_cast<std::streamoff>(entry.offset));
-		m_file.read(reinterpret_cast<char*>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
+		m_file.read(reinterpret_cast<char*>(compressed.data()),
+		            static_cast<std::streamsize>(compressed.size()));
 		if (!m_file) return std::nullopt;
 	}
 	if (XXH3_64bits(compressed.data(), compressed.size()) != entry.checksum) return std::nullopt;
@@ -118,21 +125,26 @@ void StageStore::Append(uint64_t key, std::span<const uint8_t> record) {
 	const auto size = ZSTD_compress(bytes.data(), bytes.size(), record.data(), record.size(), 3);
 	if (ZSTD_isError(size)) return;
 	bytes.resize(size);
-	const Frame frame {.compressed = static_cast<uint32_t>(size), .raw = static_cast<uint32_t>(record.size()), .key = key,
-	                   .checksum = XXH3_64bits(bytes.data(), bytes.size())};
+	const Frame     frame {.compressed = static_cast<uint32_t>(size),
+	                       .raw        = static_cast<uint32_t>(record.size()),
+	                       .key        = key,
+	                       .checksum   = XXH3_64bits(bytes.data(), bytes.size())};
 	std::lock_guard lock(m_mutex);
 	if (m_index.contains(key)) return;
 	m_file.clear();
 	m_file.seekp(static_cast<std::streamoff>(m_end));
 	m_file.write(reinterpret_cast<const char*>(&frame), sizeof(frame));
-	m_file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+	m_file.write(reinterpret_cast<const char*>(bytes.data()),
+	             static_cast<std::streamsize>(bytes.size()));
 	m_file.flush();
 	if (!m_file) {
 		m_writing = false; // a full disk: the store stops growing, its whole records stay
 		return;
 	}
-	m_index.emplace(key, Entry {.offset = m_end + sizeof(frame), .compressed = frame.compressed, .raw = frame.raw,
-	                            .checksum = frame.checksum});
+	m_index.emplace(key, Entry {.offset     = m_end + sizeof(frame),
+	                            .compressed = frame.compressed,
+	                            .raw        = frame.raw,
+	                            .checksum   = frame.checksum});
 	m_end += sizeof(frame) + bytes.size();
 }
 

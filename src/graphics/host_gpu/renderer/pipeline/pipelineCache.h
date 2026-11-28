@@ -9,22 +9,21 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/shader.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
-#include <atomic>
 #include <deque>
 #include <filesystem>
 #include <functional>
 #include <future>
-#include <map>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string_view>
-#include <vector>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -72,24 +71,24 @@ struct TemplateRecord;
 #pragma pack(push, 1)
 
 struct PipelineStaticParameters {
-	bool                       negative_one_to_one      = false;
-	bool                       depth_clip_enable        = true;
-	vk::PrimitiveTopology      topology                 = vk::PrimitiveTopology::ePointList;
-	bool                       primitive_restart_enable = false;
-	uint32_t                   samples                  = 1;
-	bool                       sample_shading_enable    = false;
-	bool                       alpha_to_coverage_enable = false;
-	uint32_t                   color_mask[RENDER_COLOR_ATTACHMENTS_MAX]           = {};
-	bool                       provoking_vtx_last                                 = false;
-	vk::PolygonMode            polygon_mode                                       = vk::PolygonMode::eFill;
-	uint8_t                    color_srcblend[RENDER_COLOR_ATTACHMENTS_MAX]       = {};
-	uint8_t                    color_comb_fcn[RENDER_COLOR_ATTACHMENTS_MAX]       = {};
-	uint8_t                    color_destblend[RENDER_COLOR_ATTACHMENTS_MAX]      = {};
-	uint8_t                    alpha_srcblend[RENDER_COLOR_ATTACHMENTS_MAX]       = {};
-	uint8_t                    alpha_comb_fcn[RENDER_COLOR_ATTACHMENTS_MAX]       = {};
-	uint8_t                    alpha_destblend[RENDER_COLOR_ATTACHMENTS_MAX]      = {};
-	bool                       separate_alpha_blend[RENDER_COLOR_ATTACHMENTS_MAX] = {};
-	bool                       blend_enable[RENDER_COLOR_ATTACHMENTS_MAX]         = {};
+	bool                  negative_one_to_one      = false;
+	bool                  depth_clip_enable        = true;
+	vk::PrimitiveTopology topology                 = vk::PrimitiveTopology::ePointList;
+	bool                  primitive_restart_enable = false;
+	uint32_t              samples                  = 1;
+	bool                  sample_shading_enable    = false;
+	bool                  alpha_to_coverage_enable = false;
+	uint32_t              color_mask[RENDER_COLOR_ATTACHMENTS_MAX]      = {};
+	bool                  provoking_vtx_last                            = false;
+	vk::PolygonMode       polygon_mode                                  = vk::PolygonMode::eFill;
+	uint8_t               color_srcblend[RENDER_COLOR_ATTACHMENTS_MAX]  = {};
+	uint8_t               color_comb_fcn[RENDER_COLOR_ATTACHMENTS_MAX]  = {};
+	uint8_t               color_destblend[RENDER_COLOR_ATTACHMENTS_MAX] = {};
+	uint8_t               alpha_srcblend[RENDER_COLOR_ATTACHMENTS_MAX]  = {};
+	uint8_t               alpha_comb_fcn[RENDER_COLOR_ATTACHMENTS_MAX]  = {};
+	uint8_t               alpha_destblend[RENDER_COLOR_ATTACHMENTS_MAX] = {};
+	bool                  separate_alpha_blend[RENDER_COLOR_ATTACHMENTS_MAX] = {};
+	bool                  blend_enable[RENDER_COLOR_ATTACHMENTS_MAX]         = {};
 
 	bool operator==(const PipelineStaticParameters& other) const noexcept;
 };
@@ -133,22 +132,24 @@ struct PipelineVertexInputState {
 struct ShaderProgram {
 	uint64_t         id     = 0;
 	vk::ShaderModule module = nullptr;
-	uint64_t         spirv_hash = 0; // XXH3 of its SPIR-V: graphics pipeline library parts are keyed by it
+	uint64_t spirv_hash = 0; // XXH3 of its SPIR-V: graphics pipeline library parts are keyed by it
 
 	explicit operator bool() const { return id != 0 && module != nullptr; }
 };
 
-// The driver's pipeline cache file: the signature, the payload's hash, the payload. Read gives false for a missing,
-// short, foreign or damaged file.
+// The driver's pipeline cache file: the signature, the payload's hash, the payload. Read gives
+// false for a missing, short, foreign or damaged file.
 bool WriteDriverCacheFile(const std::filesystem::path& path, std::string_view signature,
                           std::span<const uint8_t> payload);
-bool ReadDriverCacheFile(const std::filesystem::path& path, std::string_view signature, std::vector<uint8_t>& payload);
-// Writes that file with the payload filled in place: Payload() is a mapping of a temporary file, so a cache of over
-// 1 GB is not charged to commit a second time, as a copy on the heap was at every checkpoint and at exit. Finish hashes
-// the bytes used, writes the prefix and renames the file into place.
+bool ReadDriverCacheFile(const std::filesystem::path& path, std::string_view signature,
+                         std::vector<uint8_t>& payload);
+// Writes that file with the payload filled in place: Payload() is a mapping of a temporary file, so
+// a cache of over 1 GB is not charged to commit a second time, as a copy on the heap was at every
+// checkpoint and at exit. Finish hashes the bytes used, writes the prefix and renames the file into
+// place.
 class DriverCacheFileWriter {
 public:
-	bool                             Open(const std::filesystem::path& path, std::string_view signature, size_t payload_size);
+	bool Open(const std::filesystem::path& path, std::string_view signature, size_t payload_size);
 	[[nodiscard]] std::span<uint8_t> Payload() const;
 	bool                             Finish(size_t payload_size);
 
@@ -157,14 +158,15 @@ private:
 	std::string           m_signature;
 	Common::MappedFile    m_file;
 };
-// Graphics pipeline library parts (KYTY_GPL, GraphicContext::SplitsFragmentSet), shared by the GPU thread and the
-// ahead workers: a part another thread is building is waited for, not built twice.
+// Graphics pipeline library parts (KYTY_GPL, GraphicContext::SplitsFragmentSet), shared by the GPU
+// thread and the ahead workers: a part another thread is building is waited for, not built twice.
 class PipelineLibraries {
 public:
 	vk::Pipeline Get(uint64_t key, const std::function<vk::Pipeline()>& build);
-	// A part's own layouts: a part may use them until it is linked, so they live as long as the cache.
-	void         Keep(vk::PipelineLayout layout, std::initializer_list<vk::DescriptorSetLayout> sets);
-	void         Destroy(vk::Device device);
+	// A part's own layouts: a part may use them until it is linked, so they live as long as the
+	// cache.
+	void Keep(vk::PipelineLayout layout, std::initializer_list<vk::DescriptorSetLayout> sets);
+	void Destroy(vk::Device device);
 
 private:
 	std::mutex                                 m_mutex;
@@ -189,18 +191,20 @@ public:
 		vk::DescriptorSetLayout descriptor_set_layout = nullptr;
 		bool                    uses_push_descriptors = false;
 		bool                    uses_image_heap       = false;
-		// Upstream abc509d33: the task shader reads an indirect mesh draw's records; its stage is in the push range.
-		bool                    task_stage            = false;
+		// Upstream abc509d33: the task shader reads an indirect mesh draw's records; its stage is
+		// in the push range.
+		bool task_stage = false;
 		// The pixel shader's own set (IR::FragmentSet) where GraphicContext::SplitsFragmentSet.
 		vk::DescriptorSetLayout fragment_set_layout            = nullptr;
 		bool                    fragment_uses_push_descriptors = false;
-		// The image groups' own sets (IR::GroupSetFor): IR::GroupSet's (vertex or compute stage), IR::GroupSet + 1's (pixel).
+		// The image groups' own sets (IR::GroupSetFor): IR::GroupSet's (vertex or compute stage),
+		// IR::GroupSet + 1's (pixel).
 		std::array<vk::DescriptorSetLayout, 2> group_set_layouts {};
 	};
 
 	struct GraphicsPrograms {
 		std::array<ShaderProgram, 3> vertex;
-		ShaderProgram pixel;
+		ShaderProgram                pixel;
 
 		[[nodiscard]] uint32_t VertexStageCount() const { return vertex[1] ? 3u : 1u; }
 	};
@@ -211,13 +215,14 @@ public:
 	                    const HW::Context& context, const HW::UserConfig& user_config,
 	                    std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
 	                    bool pixel_active, std::array<ShaderVertexInputInfo, 3>& vertex_info,
-	                    ShaderPixelInputInfo& pixel_info, ShaderIndirectOffsets indirect_offsets = {},
-	                    bool indirect_draw = false);
+	                    ShaderPixelInputInfo& pixel_info,
+	                    ShaderIndirectOffsets indirect_offsets = {}, bool indirect_draw = false);
 	ShaderProgram GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                const HW::ShaderRegisters&   sh,
 	                                ShaderComputeInputInfo&      input_info);
 	// A compute shader GetComputeProgram skips (ray tracing): its dispatch needs nothing read.
-	[[nodiscard]] bool SkipsComputeShader(const HW::ComputeShaderInfo& regs, const HW::ShaderRegisters& sh);
+	[[nodiscard]] bool SkipsComputeShader(const HW::ComputeShaderInfo& regs,
+	                                      const HW::ShaderRegisters&   sh);
 
 	Pipeline& GetGraphicsPipeline(std::span<const RenderColorInfo>       colors,
 	                              const RenderDepthInfo&                 depth,
@@ -232,22 +237,26 @@ public:
 	                       ShaderComputeInputInfo input_info);
 	// Graphics ahead (the same thread): builds a draw's pixel shader with the states its vertex
 	// shader was built with before.
-	void BuildGraphicsAhead(const HW::VertexShaderInfo& vertex_regs, const HW::PixelShaderInfo& pixel_regs,
-	                        const HW::ShaderRegisters& sh, const HW::Context& context,
-	                        const HW::UserConfig& user_config,
-	                        std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
-	                        ShaderIndirectOffsets indirect_offsets, bool indirect_draw);
-	// The submission (GuestGpu's seq) the calling thread is in: the GPU thread's, or the one the scanner reads. A draw
-	// the GPU thread found no ahead result for in a submission is not materialized by the scanner in that submission.
+	void
+	BuildGraphicsAhead(const HW::VertexShaderInfo& vertex_regs,
+	                   const HW::PixelShaderInfo& pixel_regs, const HW::ShaderRegisters& sh,
+	                   const HW::Context& context, const HW::UserConfig& user_config,
+	                   std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
+	                   ShaderIndirectOffsets indirect_offsets, bool indirect_draw);
+	// The submission (GuestGpu's seq) the calling thread is in: the GPU thread's, or the one the
+	// scanner reads. A draw the GPU thread found no ahead result for in a submission is not
+	// materialized by the scanner in that submission.
 	static void AheadSubmission(uint64_t seq);
-	// --precompile-only (shaderPrecompile.h): imports or exports hints when asked, compiles the journal into the
-	// driver cache and saves it. The process's exit code: 0 done, 2 unavailable, 3 stopped, 4 save failed, 5 export
-	// failed, 6 import failed.
+	// --precompile-only (shaderPrecompile.h): imports or exports hints when asked, compiles the
+	// journal into the driver cache and saves it. The process's exit code: 0 done, 2 unavailable, 3
+	// stopped, 4 save failed, 5 export failed, 6 import failed.
 	int RunPrecompileOnly();
-	// Restores the hints' records from the game files with this GPU's host fields. Its callers stamp the file
-	// (StampHints, m_hints_path) once the journal holding them is written, so a start does not import it again.
-	Precompile::ImportResult ImportHintsFile(const std::filesystem::path&                         path,
-	                                         const std::function<void(uint64_t done, uint64_t total)>& progress = {});
+	// Restores the hints' records from the game files with this GPU's host fields. Its callers
+	// stamp the file (StampHints, m_hints_path) once the journal holding them is written, so a
+	// start does not import it again.
+	Precompile::ImportResult
+	ImportHintsFile(const std::filesystem::path&                              path,
+	                const std::function<void(uint64_t done, uint64_t total)>& progress = {});
 
 private:
 	void StampHints(const std::filesystem::path& path);
@@ -257,18 +266,21 @@ private:
 	struct AheadJob;
 	struct AheadRegisters;
 	enum class AheadStep : uint8_t;
-	void RunGraphicsAhead(AheadJob& job);
+	void      RunGraphicsAhead(AheadJob& job);
 	AheadStep PrepareGraphicsAhead(const AheadRegisters& draw, const HW::Context& context,
-	                               const std::shared_ptr<AheadJob>& handed, std::shared_ptr<AheadJob>& build);
+	                               const std::shared_ptr<AheadJob>& handed,
+	                               std::shared_ptr<AheadJob>&       build);
 	AheadStep PrepareComputeAhead(const AheadRegisters& dispatch, ShaderComputeInputInfo input_info,
-	                              const std::shared_ptr<AheadJob>& handed, std::shared_ptr<AheadJob>& build);
-	uint32_t PrepareExactVertex(const AheadRegisters& draw, const HW::Context& context,
-	                            const std::shared_ptr<AheadJob>& handed, AheadJob& job, AheadStep& step);
-	void StartComputeAhead();
-	void StopComputeAhead();
-	void RunComputeAhead();
-	void NoteGpuBuild(uint64_t identity);
-	void WaitForComputeAhead(uint64_t shader_hash, uint64_t identity);
+	                              const std::shared_ptr<AheadJob>& handed,
+	                              std::shared_ptr<AheadJob>&       build);
+	uint32_t  PrepareExactVertex(const AheadRegisters& draw, const HW::Context& context,
+	                             const std::shared_ptr<AheadJob>& handed, AheadJob& job,
+	                             AheadStep& step);
+	void      StartComputeAhead();
+	void      StopComputeAhead();
+	void      RunComputeAhead();
+	void      NoteGpuBuild(uint64_t identity);
+	void      WaitForComputeAhead(uint64_t shader_hash, uint64_t identity);
 
 	struct GraphicsPipelineKey {
 		PipelineRenderingState   rendering;
@@ -296,95 +308,117 @@ private:
 	};
 
 	void NoteReady(ShaderType stage, uint64_t hash, std::vector<uint32_t> static_key,
-	               const ShaderRecompiler::IR::ResourceSpecialization& specialization, const std::vector<uint32_t>& spirv,
-	               const ShaderRecompiler::IR::CompiledShaderInfo& info);
+	               const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+	               const std::vector<uint32_t>&                        spirv,
+	               const ShaderRecompiler::IR::CompiledShaderInfo&     info);
 	void NoteReadyPlan(ShaderType stage, uint64_t hash, const std::vector<uint32_t>& static_key,
 	                   const ShaderRecompiler::IR::Program& translated);
 	void NoteReadyPlan(ShaderType stage, uint64_t hash, const std::vector<uint32_t>& static_key,
 	                   std::unique_ptr<ShaderRecompiler::IR::ResourcePlan> plan);
-	std::unique_ptr<ShaderRecompiler::IR::ResourcePlan> TakeReadyPlan(ShaderType stage, uint64_t hash,
-	                                                                  const std::vector<uint32_t>& static_key);
-	// The Ahead workers' takes from the stage store, in place of a translation: a program's resource plan (any record
-	// of it), and one permutation's SPIR-V and compiled info, its plan noted for the GPU thread as a translation's is.
-	bool StorePlan(ShaderType stage, const ShaderParams& params, const std::vector<uint32_t>& static_key,
-	               const ShaderRecompiler::CompileOptions& options, ShaderRecompiler::IR::ResourcePlan& plan);
-	bool StoreModule(ShaderType stage, const ShaderParams& params, const std::vector<uint32_t>& static_key,
+	std::unique_ptr<ShaderRecompiler::IR::ResourcePlan>
+	TakeReadyPlan(ShaderType stage, uint64_t hash, const std::vector<uint32_t>& static_key);
+	// The Ahead workers' takes from the stage store, in place of a translation: a program's
+	// resource plan (any record of it), and one permutation's SPIR-V and compiled info, its plan
+	// noted for the GPU thread as a translation's is.
+	bool StorePlan(ShaderType stage, const ShaderParams& params,
+	               const std::vector<uint32_t>&            static_key,
+	               const ShaderRecompiler::CompileOptions& options,
+	               ShaderRecompiler::IR::ResourcePlan&     plan);
+	bool StoreModule(ShaderType stage, const ShaderParams& params,
+	                 const std::vector<uint32_t>&            static_key,
 	                 const ShaderRecompiler::CompileOptions& options, uint32_t push_data_cursor,
-	                 const ShaderRecompiler::IR::ResourceSpecialization& specialization, std::vector<uint32_t>& spirv,
-	                 ShaderRecompiler::IR::CompiledShaderInfo& info);
+	                 const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+	                 std::vector<uint32_t>& spirv, ShaderRecompiler::IR::CompiledShaderInfo& info);
 	bool TakeReadyModule(ShaderType stage, uint64_t hash, const std::vector<uint32_t>& static_key,
-	                     const ShaderRecompiler::IR::ResourceSpecialization& specialization, uint32_t push_data_cursor,
-	                     std::vector<uint32_t>& spirv, ShaderRecompiler::IR::CompiledShaderInfo& info, bool take = true);
-	void RecordGraphicsTemplate(const GraphicsPipelineKey& key, std::span<const ShaderVertexInputInfo> vertex_info,
+	                     const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+	                     uint32_t push_data_cursor, std::vector<uint32_t>& spirv,
+	                     ShaderRecompiler::IR::CompiledShaderInfo& info, bool take = true);
+	void RecordGraphicsTemplate(const GraphicsPipelineKey&             key,
+	                            std::span<const ShaderVertexInputInfo> vertex_info,
 	                            const GraphicsPrograms& programs, uint64_t state_signature);
-	void WaitForGraphicsAhead(uint64_t pixel_hash, uint64_t identity, const GraphicsPipelineKey& key);
-	uint64_t GraphicsIdentity(std::span<const ShaderVertexInputInfo> vertex_info, const ShaderPixelInputInfo& pixel_info,
-	                          const GraphicsPrograms& programs, const PipelineVertexInputState& vertex_input,
-	                          uint64_t state_signature) const;
-	GraphicsPipelineKey MakeGraphicsKey(std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,
-	                                    const HW::Context& ctx, bool rect_list, const ShaderPixelInputInfo* ps_input_info,
-	                                    vk::PrimitiveTopology topology, bool primitive_restart_enable,
+	void WaitForGraphicsAhead(uint64_t pixel_hash, uint64_t identity,
+	                          const GraphicsPipelineKey& key);
+	uint64_t            GraphicsIdentity(std::span<const ShaderVertexInputInfo> vertex_info,
+	                                     const ShaderPixelInputInfo&            pixel_info,
+	                                     const GraphicsPrograms&                programs,
+	                                     const PipelineVertexInputState&        vertex_input,
+	                                     uint64_t                               state_signature) const;
+	GraphicsPipelineKey MakeGraphicsKey(std::span<const RenderColorInfo> colors,
+	                                    const RenderDepthInfo& depth, const HW::Context& ctx,
+	                                    bool rect_list, const ShaderPixelInputInfo* ps_input_info,
+	                                    vk::PrimitiveTopology   topology,
+	                                    bool                    primitive_restart_enable,
 	                                    const GraphicsPrograms& programs) const;
-	static PipelineVertexInputState MakeVertexInput(const ShaderVertexInputInfo& vs_input_info, bool mesh);
-	std::array<ShaderParams, 3> PrepareVertexStages(const HW::VertexShaderInfo& vertex_regs, const HW::ShaderRegisters& sh,
-	                                                const HW::Context& context, const HW::UserConfig& user_config,
-	                                                bool pixel_active, std::array<ShaderVertexInputInfo, 3>& vertex_info,
-	                                                bool& object_primitive_id, uint32_t& push_data_cursor,
-	                                                ShaderIndirectOffsets indirect_offsets = {},
-	                                                bool indirect_draw = false,
-	                                                bool* exceeds_host = nullptr) const;
+	static PipelineVertexInputState MakeVertexInput(const ShaderVertexInputInfo& vs_input_info,
+	                                                bool                         mesh);
+	std::array<ShaderParams, 3>
+	PrepareVertexStages(const HW::VertexShaderInfo& vertex_regs, const HW::ShaderRegisters& sh,
+	                    const HW::Context& context, const HW::UserConfig& user_config,
+	                    bool pixel_active, std::array<ShaderVertexInputInfo, 3>& vertex_info,
+	                    bool& object_primitive_id, uint32_t& push_data_cursor,
+	                    ShaderIndirectOffsets indirect_offsets = {}, bool indirect_draw = false,
+	                    bool* exceeds_host = nullptr) const;
 
-	GraphicContext&               m_graphics;
-	std::unique_ptr<ProgramCache> m_program_cache;
-	std::unique_ptr<PipelineLibraries> m_libraries;
-	vk::PipelineCache             m_driver_cache = nullptr;
-	std::filesystem::path         m_driver_cache_path;
+	GraphicContext&                       m_graphics;
+	std::unique_ptr<ProgramCache>         m_program_cache;
+	std::unique_ptr<PipelineLibraries>    m_libraries;
+	vk::PipelineCache                     m_driver_cache = nullptr;
+	std::filesystem::path                 m_driver_cache_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
-	std::atomic<bool>             m_driver_cache_dirty = false;
-	std::future<void>             m_driver_cache_write; // the hash and write of the last checkpoint, on a worker
+	std::atomic<bool>                     m_driver_cache_dirty = false;
+	std::future<void>
+	    m_driver_cache_write; // the hash and write of the last checkpoint, on a worker
 	std::unordered_map<GraphicsPipelineKey, std::unique_ptr<Pipeline>, GraphicsPipelineKeyHash>
-	                                                        m_graphics_pipelines;
-	// The GPU thread's last pipeline: most draws use the pipeline of the draw before, and comparing costs less than
-	// hashing the key. Entries of the map stay where they are, and none is erased while the cache lives.
-	const GraphicsPipelineKey* m_last_graphics_key      = nullptr;
-	Pipeline*                  m_last_graphics_pipeline = nullptr;
+	    m_graphics_pipelines;
+	// The GPU thread's last pipeline: most draws use the pipeline of the draw before, and comparing
+	// costs less than hashing the key. Entries of the map stay where they are, and none is erased
+	// while the cache lives.
+	const GraphicsPipelineKey*                              m_last_graphics_key      = nullptr;
+	Pipeline*                                               m_last_graphics_pipeline = nullptr;
 	std::unordered_map<uint64_t, std::unique_ptr<Pipeline>> m_compute_pipelines;
 	std::unique_ptr<Ahead>                                  m_ahead;
 	std::unique_ptr<PrecompileCompiler>                     m_precompile_compiler;
 	std::unique_ptr<Precompile::JournalWriter>              m_journal;
 	std::unique_ptr<Precompile::WarmList>                   m_warm;
 	std::unique_ptr<Precompile::Precompiler>                m_precompiler;
-	std::unique_ptr<Precompile::StageStore>                 m_stage_store; // translated stages (stageStore.h)
-	// The journal's stage records without callees by program (StageProgramKey): one record's key each, for the Ahead
-	// workers' plan. Written once at start, before m_stage_index_ready; the workers start before it.
-	std::map<std::vector<uint32_t>, uint64_t>               m_stage_index;
-	std::atomic<bool>                                       m_stage_index_ready {false};
-	std::unordered_set<uint64_t>                            m_recorded_pipelines; // pipeline record keys in the journal
-	// Pipelines the precompile created in this process, by pipeline record key, with their stages' SPIR-V hashes
-	// (vertex stages, then pixel): the GPU thread takes one whose stages are its own instead of creating it again.
+	std::unique_ptr<Precompile::StageStore> m_stage_store; // translated stages (stageStore.h)
+	// The journal's stage records without callees by program (StageProgramKey): one record's key
+	// each, for the Ahead workers' plan. Written once at start, before m_stage_index_ready; the
+	// workers start before it.
+	std::map<std::vector<uint32_t>, uint64_t> m_stage_index;
+	std::atomic<bool>                         m_stage_index_ready {false};
+	std::unordered_set<uint64_t> m_recorded_pipelines; // pipeline record keys in the journal
+	// Pipelines the precompile created in this process, by pipeline record key, with their stages'
+	// SPIR-V hashes (vertex stages, then pixel): the GPU thread takes one whose stages are its own
+	// instead of creating it again.
 	struct ReadyPipeline {
 		Pipeline                pipeline;
 		std::array<uint64_t, 4> spirv {};
 	};
-	std::mutex                                              m_ready_mutex;
-	std::unordered_map<uint64_t, ReadyPipeline>             m_ready_pipelines;
-	std::deque<uint64_t>                                    m_ready_order; // their keys as handed over, oldest first
-	bool                                                    m_precompile_started = false;
-	uint64_t                                                m_driver_cache_loaded_bytes = 0;
-	std::atomic<bool>                                       m_driver_cache_save_failed  = false;
-	std::filesystem::path m_journal_path, m_warm_path, m_inflight_path, m_suspects_path, m_hints_path;
+	std::mutex                                  m_ready_mutex;
+	std::unordered_map<uint64_t, ReadyPipeline> m_ready_pipelines;
+	std::deque<uint64_t>  m_ready_order; // their keys as handed over, oldest first
+	bool                  m_precompile_started        = false;
+	uint64_t              m_driver_cache_loaded_bytes = 0;
+	std::atomic<bool>     m_driver_cache_save_failed  = false;
+	std::filesystem::path m_journal_path, m_warm_path, m_inflight_path, m_suspects_path,
+	    m_hints_path;
 
 	void InitializeDriverCache();
 	// The journal (recording), the warm list and the precompile on start (shaderPrecompile.h).
-	void InitializePrecompile();
-	void StartPrecompile();
+	void                                      InitializePrecompile();
+	void                                      StartPrecompile();
 	std::optional<Precompile::PipelineRecord> MakePipelineRecord(const GraphicsPipelineKey& key,
-	                                                             const GraphicsPrograms& programs, bool ps_active) const;
-	Precompile::TemplateRecord MakeTemplate(CommandBuffer& command, std::span<const RenderColorInfo> colors,
-	                                        const RenderDepthInfo& depth, vk::PrimitiveTopology topology,
-	                                        bool primitive_restart, const Precompile::PipelineRecord& record);
-	void CheckpointDriverCache();
-	// Takes the driver's data now and returns the hash and write of it; empty when there is nothing to save.
+	                                                             const GraphicsPrograms& programs,
+	                                                             bool ps_active) const;
+	Precompile::TemplateRecord MakeTemplate(CommandBuffer&                   command,
+	                                        std::span<const RenderColorInfo> colors,
+	                                        const RenderDepthInfo&           depth,
+	                                        vk::PrimitiveTopology topology, bool primitive_restart,
+	                                        const Precompile::PipelineRecord& record);
+	void                       CheckpointDriverCache();
+	// Takes the driver's data now and returns the hash and write of it; empty when there is nothing
+	// to save.
 	std::function<void()> SnapshotDriverCache();
 };
 
@@ -400,10 +434,13 @@ uint32_t DrawColorOutputMask(const HW::Context& ctx);
 bool GetDrawTopology(const HW::UserConfig& ucfg, vk::PrimitiveTopology& topology);
 // The format and samples of the depth attachment a draw with these registers renders to, as
 // ResolveRenderDepthTarget finds them (depthRenderTarget.cpp); false when it binds none.
-bool DrawDepthTargetFormat(GraphicContext& graphics, const HW::Context& hw, vk::Format& format, uint32_t& samples);
-bool BuildsFromLibraries(const GraphicContext& graphics, std::span<const ShaderVertexInputInfo> vertex_info,
-                         const ShaderPixelInputInfo* ps_input_info, const PipelineCache::GraphicsPrograms& programs,
-                         const PipelineStaticParameters& static_params);
+bool DrawDepthTargetFormat(GraphicContext& graphics, const HW::Context& hw, vk::Format& format,
+                           uint32_t& samples);
+bool BuildsFromLibraries(const GraphicContext&                  graphics,
+                         std::span<const ShaderVertexInputInfo> vertex_info,
+                         const ShaderPixelInputInfo*            ps_input_info,
+                         const PipelineCache::GraphicsPrograms& programs,
+                         const PipelineStaticParameters&        static_params);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const PipelineRenderingState&          rendering,
                             const PipelineVertexInputState&        vertex_input,
@@ -411,8 +448,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const ShaderPixelInputInfo*            ps_input_info,
                             const PipelineCache::GraphicsPrograms& programs,
                             const PipelineStaticParameters&        static_params,
-                            vk::PipelineCache                      driver_cache,
-                            PipelineLibraries*                     libraries = nullptr);
+                            vk::PipelineCache driver_cache, PipelineLibraries* libraries = nullptr);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderComputeInputInfo& input_info,
                             vk::ShaderModule compute_module, vk::PipelineCache driver_cache);

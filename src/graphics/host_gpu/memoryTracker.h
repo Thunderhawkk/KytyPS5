@@ -30,18 +30,21 @@ public:
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               MarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
-	// As UnmarkRegionAsGpuModified, but the pages stay read-protected (RegionManager::KeepGpuProtection).
-	void               KeepGpuProtection(uint64_t vaddr, uint64_t size);
-	// The same for each [begin, end) run, with one lock and one pass per region instead of one per run.
-	void               KeepGpuProtection(std::span<const std::pair<uint64_t, uint64_t>> runs);
-	// A read fault on a kept page lifts the kept protection of the aligned `window` around it; false if the
-	// page is not kept. Needs no GPU thread: a kept page has no GPU-written byte to read back.
+	// As UnmarkRegionAsGpuModified, but the pages stay read-protected
+	// (RegionManager::KeepGpuProtection).
+	void KeepGpuProtection(uint64_t vaddr, uint64_t size);
+	// The same for each [begin, end) run, with one lock and one pass per region instead of one per
+	// run.
+	void KeepGpuProtection(std::span<const std::pair<uint64_t, uint64_t>> runs);
+	// A read fault on a kept page lifts the kept protection of the aligned `window` around it;
+	// false if the page is not kept. Needs no GPU thread: a kept page has no GPU-written byte to
+	// read back.
 	[[nodiscard]] bool ReleaseKept(uint64_t vaddr, uint64_t window);
-	// Lifts the kept protection of every page in the range (before guest memory is read under a lock that a
-	// protection change needs).
-	void               ReleaseKeptRange(uint64_t vaddr, uint64_t size);
-	// Every region of the range is tracked and has no CPU-dirty page: an upload walk of it would find nothing. Takes
-	// no lock (RegionManager::CpuClean).
+	// Lifts the kept protection of every page in the range (before guest memory is read under a
+	// lock that a protection change needs).
+	void ReleaseKeptRange(uint64_t vaddr, uint64_t size);
+	// Every region of the range is tracked and has no CPU-dirty page: an upload walk of it would
+	// find nothing. Takes no lock (RegionManager::CpuClean).
 	[[nodiscard]] bool IsRangeCpuClean(uint64_t vaddr, uint64_t size) const {
 		if (size == 0) return false;
 		const auto last = (vaddr + size - 1u) / TRACKER_REGION_SIZE;
@@ -51,8 +54,9 @@ public:
 		}
 		return true;
 	}
-	void               UntrackMemory(uint64_t vaddr, uint64_t size);
-	// Known zero (RegionManager::MarkZero): guest memory nothing has written since its first mapping.
+	void UntrackMemory(uint64_t vaddr, uint64_t size);
+	// Known zero (RegionManager::MarkZero): guest memory nothing has written since its first
+	// mapping.
 	void MarkRegionAsZero(uint64_t vaddr, uint64_t size);
 	void UnmarkRegionAsZero(uint64_t vaddr, uint64_t size);
 	// Calls func(address, bytes) for each known-zero run in the range.
@@ -121,15 +125,14 @@ public:
 		std::vector<std::pair<uint64_t, uint64_t>> runs;
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			std::scoped_lock lock(manager->lock);
-			manager->ConsumeCpuWritten(manager->GetCpuAddr() + offset, bytes,
-			                           [&](uint64_t address, uint64_t length) {
-				                           if (!runs.empty() &&
-				                               runs.back().first + runs.back().second == address) {
-					                           runs.back().second += length;
-				                           } else {
-					                           runs.emplace_back(address, length);
-				                           }
-			                           });
+			manager->ConsumeCpuWritten(
+			    manager->GetCpuAddr() + offset, bytes, [&](uint64_t address, uint64_t length) {
+				    if (!runs.empty() && runs.back().first + runs.back().second == address) {
+					    runs.back().second += length;
+				    } else {
+					    runs.emplace_back(address, length);
+				    }
+			    });
 		});
 		const auto end = vaddr + size;
 		for (const auto& [address, length]: runs) {

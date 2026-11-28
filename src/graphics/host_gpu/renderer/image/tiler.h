@@ -71,7 +71,7 @@ private:
 	static constexpr uint32_t BytesPerElementCount = 5;
 	static constexpr uint32_t DirectionCount       = 2;
 	static constexpr uint32_t PipelineCount = FamilyCount * BytesPerElementCount * DirectionCount;
-	static constexpr uint32_t MaxMipLevels         = 16;
+	static constexpr uint32_t MaxMipLevels  = 16;
 
 	struct alignas(16) Mip {
 		uint32_t src_base;
@@ -90,7 +90,7 @@ private:
 	struct TilingParams {
 		uint32_t                      num_texels      = 0;
 		uint32_t                      color_transform = 0;
-		std::array<uint32_t, 2>        padding {};
+		std::array<uint32_t, 2>       padding {};
 		std::array<Mip, MaxMipLevels> mips;
 	};
 	struct Tiling {
@@ -132,7 +132,7 @@ private:
 	GraphicContext&                         m_graphics;
 	CommandScheduler&                       m_scheduler;
 	StreamBuffer&                           m_stream_buffer;
-	std::array<std::unique_ptr<Buffer>, 2>   m_scratch;
+	std::array<std::unique_ptr<Buffer>, 2>  m_scratch;
 	vk::DescriptorSetLayout                 m_descriptor_layout = nullptr;
 	vk::PipelineLayout                      m_pipeline_layout   = nullptr;
 	std::array<vk::Pipeline, PipelineCount> m_pipelines {};

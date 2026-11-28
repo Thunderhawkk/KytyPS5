@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
@@ -14,7 +15,7 @@ void RemoveIdentities(Program& program) {
 	// Resolve metadata before deleting its identity nodes; retain only folded native constants.
 	for (auto& write: program.scalar_writes) {
 		const auto value = write.value.Resolve();
-		write.value = value.IsImmediate() && value.GetType() == Type::U32 ? value : Value {};
+		write.value      = value.IsImmediate() && value.GetType() == Type::U32 ? value : Value {};
 	}
 	for (auto* block: program.blocks) {
 		block->condition       = block->condition.Resolve();
@@ -41,8 +42,10 @@ void EliminateDeadCode(const BlockList& blocks) {
 		for (auto* block: blocks) {
 			for (auto& inst: *block) {
 				// Retained resource-planning instructions live outside the block list.
-				inst.live = inst.MayHaveSideEffects() || std::ranges::any_of(inst.Uses(),
-				    [](const Use& use) { return use.user->Parent() == nullptr; });
+				inst.live = inst.MayHaveSideEffects() ||
+				            std::ranges::any_of(inst.Uses(), [](const Use& use) {
+					            return use.user->Parent() == nullptr;
+				            });
 				if (inst.live) pending.push_back(&inst);
 			}
 		}
@@ -68,7 +71,8 @@ void EliminateDeadCode(const BlockList& blocks) {
 		for (auto* block: blocks) {
 			const auto& term = block->terminator;
 			if (term.kind != CFG::TerminatorKind::ConditionalBranch || term.loop_header ||
-			    block->condition.IsImmediate()) continue;
+			    block->condition.IsImmediate())
+				continue;
 			for (const bool take_true: {false, true}) {
 				const auto* empty = take_true ? term.false_block : term.true_block;
 				const auto* merge = take_true ? term.true_block : term.false_block;
@@ -78,7 +82,8 @@ void EliminateDeadCode(const BlockList& blocks) {
 				    empty->terminator.true_block != merge ||
 				    std::ranges::any_of(*merge, [](const Inst& inst) {
 					    return inst.GetOpcode() == ValueOpcode::Phi;
-				    })) continue;
+				    }))
+					continue;
 				// Keep the CFG and SSA edges intact; only the empty detour's predicate is dead.
 				for (auto& inst: *block) {
 					if (inst.GetOpcode() == ValueOpcode::Reference &&
@@ -86,7 +91,7 @@ void EliminateDeadCode(const BlockList& blocks) {
 						inst.SetArg(0, Value(take_true));
 				}
 				block->condition = Value(take_true);
-				changed = true;
+				changed          = true;
 				break;
 			}
 		}
@@ -326,18 +331,21 @@ bool AddSignedAtoms(Value value, bool negate, Atoms& atoms) {
 }
 
 bool IsSelect(ValueOpcode op) {
-	return op == ValueOpcode::SelectU1 || op == ValueOpcode::SelectU32 || op == ValueOpcode::SelectF32;
+	return op == ValueOpcode::SelectU1 || op == ValueOpcode::SelectU32 ||
+	       op == ValueOpcode::SelectF32;
 }
 
 // The operand a select gives in every lane where the demand holds: 1 where its condition is set
 // there, 2 where it is clear there, 0 where that is not known.
 size_t ChosenOperand(const Inst& select, const Atoms& demand) {
 	Atoms set;
-	if (AddSignedAtoms(select.Arg(0), false, set) && !set.empty() && std::ranges::includes(demand, set)) {
+	if (AddSignedAtoms(select.Arg(0), false, set) && !set.empty() &&
+	    std::ranges::includes(demand, set)) {
 		return 1;
 	}
 	Atoms clear;
-	if (AddSignedAtoms(select.Arg(0), true, clear) && !clear.empty() && std::ranges::includes(demand, clear)) {
+	if (AddSignedAtoms(select.Arg(0), true, clear) && !clear.empty() &&
+	    std::ranges::includes(demand, clear)) {
 		return 2;
 	}
 	// A conjunction fails wherever one of its parts does.
@@ -352,7 +360,7 @@ size_t ChosenOperand(const Inst& select, const Atoms& demand) {
 // With holding, also every value on the way that is true where the whole is: a node itself, or
 // for a negated node, each LogicalNot of it (selects test their own copies).
 void AddAtoms(Value value, bool negate, Atoms& atoms, std::vector<const Inst*>* holding = nullptr) {
-	value = value.Resolve();
+	value            = value.Resolve();
 	const auto* inst = value.IsImmediate() ? nullptr : value.TryInstruction();
 	if (inst == nullptr && value.IsImmediate() && value.U1() != negate) {
 		return;
@@ -362,7 +370,8 @@ void AddAtoms(Value value, bool negate, Atoms& atoms, std::vector<const Inst*>* 
 			holding->push_back(inst);
 		} else {
 			for (const auto& use: inst->Uses()) {
-				if (use.user->GetOpcode() == ValueOpcode::LogicalNot && use.user->Parent() != nullptr) {
+				if (use.user->GetOpcode() == ValueOpcode::LogicalNot &&
+				    use.user->Parent() != nullptr) {
 					holding->push_back(use.user);
 				}
 			}
@@ -374,7 +383,8 @@ void AddAtoms(Value value, bool negate, Atoms& atoms, std::vector<const Inst*>* 
 			AddAtoms(inst->Arg(0), !negate, atoms, holding);
 			return;
 		}
-		if ((op == ValueOpcode::LogicalAnd && !negate) || (op == ValueOpcode::LogicalOr && negate)) {
+		if ((op == ValueOpcode::LogicalAnd && !negate) ||
+		    (op == ValueOpcode::LogicalOr && negate)) {
 			AddAtoms(inst->Arg(0), negate, atoms, holding);
 			AddAtoms(inst->Arg(1), negate, atoms, holding);
 			return;
@@ -459,13 +469,13 @@ bool IsCrossInvocation(const Program& program, const Inst& inst) {
 }
 
 struct ExecRegion {
-	Block*                          branch = nullptr;
-	Inst*                           vote   = nullptr;
-	Block*                          merge  = nullptr;
-	bool                            negated_vote = false; // the body runs where Not(predicate)
-	Atoms                           condition; // what the body's invocations satisfy
-	Atoms                           varying;   // its atoms that can differ between invocations
-	std::vector<Block*>             blocks;    // the body
+	Block*                           branch       = nullptr;
+	Inst*                            vote         = nullptr;
+	Block*                           merge        = nullptr;
+	bool                             negated_vote = false; // the body runs where Not(predicate)
+	Atoms                            condition;            // what the body's invocations satisfy
+	Atoms                            varying; // its atoms that can differ between invocations
+	std::vector<Block*>              blocks;  // the body
 	std::unordered_set<const Block*> body;
 };
 
@@ -478,7 +488,7 @@ struct Inactive {
 
 Inactive InactiveValue(const ExecRegion& region, Value value,
                        std::unordered_map<const Inst*, Inactive>& memo) {
-	value = value.Resolve();
+	value      = value.Resolve();
 	auto* inst = value.IsImmediate() ? nullptr : value.TryInstruction();
 	if (inst == nullptr || !region.body.contains(inst->Parent())) {
 		return {Inactive::Kind::Known, value};
@@ -602,7 +612,7 @@ BranchResult BranchPerInvocation(Program& program) {
 	if (program.dispatcher_fallback) {
 		return result;
 	}
-	const auto uniform = UniformConditions(program.blocks);
+	const auto              uniform = UniformConditions(program.blocks);
 	std::vector<ExecRegion> regions;
 	for (auto* block: program.blocks) {
 		const auto& term = block->terminator;
@@ -611,9 +621,10 @@ BranchResult BranchPerInvocation(Program& program) {
 		    term.false_block == nullptr || block->condition.IsEmpty()) {
 			continue;
 		}
-		auto* condition = block->condition.Resolve().TryInstruction();
-		auto* vote      = condition;
-		const bool negated = condition != nullptr && condition->GetOpcode() == ValueOpcode::LogicalNot;
+		auto*      condition = block->condition.Resolve().TryInstruction();
+		auto*      vote      = condition;
+		const bool negated =
+		    condition != nullptr && condition->GetOpcode() == ValueOpcode::LogicalNot;
 		if (negated) {
 			vote = condition->Arg(0).Resolve().TryInstruction();
 		}
@@ -634,8 +645,9 @@ BranchResult BranchPerInvocation(Program& program) {
 		const bool any       = !IsZeroVote(vote->Flags<CFG::BranchCondition>());
 		const bool body_true = any != negated;
 		ExecRegion region {.branch = block, .vote = vote, .merge = term.merge_block};
-		auto* entry = body_true ? term.true_block : term.false_block;
-		if ((body_true ? term.false_block : term.true_block) != region.merge || entry == region.merge) {
+		auto*      entry = body_true ? term.true_block : term.false_block;
+		if ((body_true ? term.false_block : term.true_block) != region.merge ||
+		    entry == region.merge) {
 			continue;
 		}
 		region.negated_vote = !any;
@@ -666,7 +678,8 @@ BranchResult BranchPerInvocation(Program& program) {
 		}
 		for (const auto* member: region.blocks) {
 			for (const auto* predecessor: member->ImmPredecessors()) {
-				if (!region.body.contains(predecessor) && !(member == entry && predecessor == block)) {
+				if (!region.body.contains(predecessor) &&
+				    !(member == entry && predecessor == block)) {
 					shaped = false;
 				}
 			}
@@ -726,8 +739,8 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks, const BlockConditions& 
 	// x1 = select(exec, f(x0), x0), the old value x0 is needed in both, so the select stays, but
 	// each of its uses reads one side only: f reads the new value and x1's old operand the old.
 	std::unordered_map<const Inst*, Demand> demands;
-	const auto meet = [&](Value value, const Atoms& conditions) {
-		value = value.Resolve();
+	const auto                              meet = [&](Value value, const Atoms& conditions) {
+		value            = value.Resolve();
 		const auto* inst = value.IsImmediate() ? nullptr : value.TryInstruction();
 		if (inst == nullptr) {
 			return false;
@@ -744,7 +757,7 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks, const BlockConditions& 
 		});
 		return demand.conditions.size() != before;
 	};
-	const Atoms every_lane;
+	const Atoms                             every_lane;
 	std::unordered_map<const Block*, Atoms> block_atoms;
 	for (const auto& [block, conditions]: block_conditions) {
 		auto& atoms = block_atoms[block];
@@ -759,10 +772,9 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks, const BlockConditions& 
 	// Calls visit(arg, lanes) with the lanes each operand of an instruction in a block running
 	// in lanes "here" is needed in, given the lanes its result is. Nothing for one not reached.
 	const auto operands = [&](const Inst& inst, const Atoms& here, auto&& visit) {
-		const auto op = inst.GetOpcode();
-		const bool external = std::ranges::any_of(inst.Uses(), [](const Use& use) {
-			return use.user->Parent() == nullptr;
-		});
+		const auto op       = inst.GetOpcode();
+		const bool external = std::ranges::any_of(
+		    inst.Uses(), [](const Use& use) { return use.user->Parent() == nullptr; });
 		if (IsLaneLocal(op) && !external) {
 			const auto found = demands.find(&inst);
 			if (found == demands.end() || !found->second.reached) {
@@ -777,7 +789,8 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks, const BlockConditions& 
 				}
 				return;
 			}
-			// The new value is only chosen where the condition is set, the old one where it is clear.
+			// The new value is only chosen where the condition is set, the old one where it is
+			// clear.
 			auto set   = conditions;
 			auto clear = conditions;
 			AddSignedAtoms(inst.Arg(0), false, set);
@@ -787,7 +800,7 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks, const BlockConditions& 
 			visit(2, clear);
 		} else if (IsPredicatedPerLane(inst) && !external) {
 			const auto predicate = inst.Arg(inst.NumArgs() - 1);
-			auto active = here;
+			auto       active    = here;
 			AddSignedAtoms(predicate, false, active);
 			for (size_t arg = 0; arg + 1 < inst.NumArgs(); arg++) {
 				visit(arg, active);
@@ -821,7 +834,8 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks, const BlockConditions& 
 		}
 	}
 	const auto external = [](const Inst& inst) {
-		return std::ranges::any_of(inst.Uses(), [](const Use& use) { return use.user->Parent() == nullptr; });
+		return std::ranges::any_of(inst.Uses(),
+		                           [](const Use& use) { return use.user->Parent() == nullptr; });
 	};
 	std::unordered_set<const Inst*> bypassed;
 	// A select whose every use is decided gives way as a whole, block conditions included.

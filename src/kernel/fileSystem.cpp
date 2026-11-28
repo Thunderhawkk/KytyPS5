@@ -43,8 +43,8 @@ enum class SpecialFile {
 class MountPoints {
 public:
 	struct MountPair {
-		std::filesystem::path dir;
-		std::string           point;
+		std::filesystem::path                  dir;
+		std::string                            point;
 		std::shared_ptr<Common::ArchiveReader> archive;
 	};
 
@@ -65,20 +65,20 @@ private:
 };
 
 struct File {
-	Common::File                        f;
-	std::string                         name;
-	std::filesystem::path               real_name;
-	std::atomic_bool                    opened;
-	std::atomic_bool                    directory;
-	std::atomic_bool                    readable;
-	std::atomic_bool                    writable;
-	std::atomic_bool                    append;
-	std::atomic_bool                    sync_writes;
-	std::atomic_bool                    close_on_exec;
-	SpecialFile                         special;
-	Common::Mutex                       mutex;
-	std::vector<uint8_t>                dirents;
-	uint64_t                            dents_offset;
+	Common::File          f;
+	std::string           name;
+	std::filesystem::path real_name;
+	std::atomic_bool      opened;
+	std::atomic_bool      directory;
+	std::atomic_bool      readable;
+	std::atomic_bool      writable;
+	std::atomic_bool      append;
+	std::atomic_bool      sync_writes;
+	std::atomic_bool      close_on_exec;
+	SpecialFile           special;
+	Common::Mutex         mutex;
+	std::vector<uint8_t>  dirents;
+	uint64_t              dents_offset;
 };
 
 class FileDescriptors {
@@ -127,7 +127,9 @@ static bool BackUpSaveFile(const std::filesystem::path& file) {
 	if (std::filesystem::file_size(file, error) == 0 || error) return !error;
 	auto part = backup;
 	part += ".part";
-	if (!std::filesystem::copy_file(file, part, std::filesystem::copy_options::overwrite_existing, error)) return false;
+	if (!std::filesystem::copy_file(file, part, std::filesystem::copy_options::overwrite_existing,
+	                                error))
+		return false;
 	std::filesystem::rename(part, backup, error);
 	return !error;
 }
@@ -138,7 +140,8 @@ void RestoreSaveBackups(const std::filesystem::path& folder) {
 		file.replace_extension();
 		std::error_code error;
 		std::filesystem::rename(backup, file, error);
-		LOGF("\tRestore save: %s, %s\n", Common::PathToString(file).c_str(), error ? "[fail]" : "[ok]");
+		LOGF("\tRestore save: %s, %s\n", Common::PathToString(file).c_str(),
+		     error ? "[fail]" : "[ok]");
 	}
 }
 
@@ -146,7 +149,8 @@ void CommitSaveBackups(const std::filesystem::path& folder) {
 	for (const auto& backup: FindSaveBackups(folder)) {
 		auto file = backup;
 		file.replace_extension();
-		// shortcut: flushes only files that replaced earlier contents; a new file has nothing to lose yet.
+		// shortcut: flushes only files that replaced earlier contents; a new file has nothing to
+		// lose yet.
 		Common::File saved;
 		if (saved.Open(file, Common::File::Mode::ReadWrite)) {
 			saved.Flush();
@@ -205,7 +209,8 @@ static std::vector<uint8_t> PackDirents(const std::vector<Common::File::DirEntry
 	uint64_t             last_reclen_offset = 0;
 	for (const auto& entry: entries) {
 		const auto& name = entry.name;
-		if (name.ends_with(SaveBackupSuffix) || name.ends_with(".kybak.part")) continue; // ours, not the guest's
+		if (name.ends_with(SaveBackupSuffix) || name.ends_with(".kybak.part"))
+			continue; // ours, not the guest's
 		EXIT_NOT_IMPLEMENTED(name.size() > 255);
 		const auto reclen = AlignUp(8 + name.size() + 1, 4);
 		if (offset + reclen > dirents.size()) {
@@ -332,13 +337,13 @@ void FileDescriptors::CloseAll() {
 void MountPoints::Mount(const std::filesystem::path& folder, const std::string& point) {
 	Common::LockGuard lock(m_mutex);
 
-	auto point_str  = Common::FixDirectorySlash(point);
+	auto point_str = Common::FixDirectorySlash(point);
 
 	Umount(point_str);
 
 	MountPair p;
-	p.dir   = folder;
-	p.point = point_str;
+	p.dir     = folder;
+	p.point   = point_str;
 	p.archive = Common::OpenArchive(folder);
 
 	m_mount_pairs.push_back(std::move(p));
@@ -351,7 +356,8 @@ void MountPoints::Umount(const std::string& folder_or_point) {
 
 	const auto it = std::find_if(
 	    m_mount_pairs.begin(), m_mount_pairs.end(), [&folder_or_point_str](const MountPair& p) {
-		    return Common::FixDirectorySlash(Common::PathToGenericString(p.dir)) == folder_or_point_str ||
+		    return Common::FixDirectorySlash(Common::PathToGenericString(p.dir)) ==
+		               folder_or_point_str ||
 		           p.point == folder_or_point_str;
 	    });
 	if (it != m_mount_pairs.end()) {
@@ -437,8 +443,8 @@ std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name) 
 	    m_mount_pairs.begin(), m_mount_pairs.end(),
 	    [&mounted_path](const MountPair& p) { return mounted_path.starts_with(p.point); });
 	if (it != m_mount_pairs.end()) {
-		const auto& p = *it;
-		auto rel_path = Common::RemoveFirst(normalized, p.point.size());
+		const auto& p        = *it;
+		auto        rel_path = Common::RemoveFirst(normalized, p.point.size());
 		while (rel_path.starts_with('/')) {
 			rel_path = Common::RemoveFirst(rel_path, 1);
 		}
@@ -446,7 +452,8 @@ std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name) 
 		const auto native_rel_path = Common::PathFromUtf8(rel_path);
 		// A guest path never leaves its mount: callers answer an empty path with ENOENT.
 		const auto normal = native_rel_path.lexically_normal();
-		if (normal.is_absolute() || normal.has_root_name() || (!normal.empty() && *normal.begin() == "..")) {
+		if (normal.is_absolute() || normal.has_root_name() ||
+		    (!normal.empty() && *normal.begin() == "..")) {
 			return {};
 		}
 		if (Common::IsArchivePath(p.dir)) {
@@ -588,8 +595,8 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 		return KERNEL_ERROR_EACCES;
 	}
 
-	const auto info = Common::File::GetInfo(file->real_name);
-	const bool dir_exist = info && !info->is_file;
+	const auto info       = Common::File::GetInfo(file->real_name);
+	const bool dir_exist  = info && !info->is_file;
 	const bool file_exist = info && info->is_file;
 
 	// A missing path opened without O_CREAT is ENOENT
@@ -627,7 +634,8 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 			return KERNEL_ERROR_EEXIST;
 		}
 
-		if (trunc && file_exist && file->name.starts_with("/savedata") && !BackUpSaveFile(file->real_name)) {
+		if (trunc && file_exist && file->name.starts_with("/savedata") &&
+		    !BackUpSaveFile(file->real_name)) {
 			g_files->DeleteDescriptor(descriptor);
 			return KERNEL_ERROR_ENOSPC;
 		}
@@ -710,7 +718,7 @@ int KYTY_SYSV_ABI KernelFcntl(int d, int command, int arg) {
 
 	switch (command) {
 		case 1: return file->close_on_exec.load(std::memory_order_relaxed); // F_GETFD
-		case 2: // F_SETFD, FD_CLOEXEC
+		case 2:                                                             // F_SETFD, FD_CLOEXEC
 			file->close_on_exec.store((arg & 1) != 0, std::memory_order_relaxed);
 			return OK;
 		default: return KERNEL_ERROR_EINVAL;
@@ -793,7 +801,7 @@ int64_t KYTY_SYSV_ABI KernelWrite(int d, const void* buf, size_t nbytes) {
 	}
 
 	if (d == 1 || d == 2) {
-		auto*      out      = (d == 1 ? stdout : stderr);
+		auto* out = (d == 1 ? stdout : stderr);
 		Memory::CommitGuestRange(reinterpret_cast<uint64_t>(buf), nbytes);
 		const auto written  = std::fwrite(buf, 1, nbytes, out);
 		const auto flush_ok = std::fflush(out) == 0;
@@ -834,7 +842,8 @@ int64_t KYTY_SYSV_ABI KernelWrite(int d, const void* buf, size_t nbytes) {
 	if (file->append) {
 		file->f.Seek(file->f.Size());
 	}
-	Memory::CommitGuestRange(reinterpret_cast<uint64_t>(buf), nbytes); // WriteFile fails on a reserved page
+	Memory::CommitGuestRange(reinterpret_cast<uint64_t>(buf),
+	                         nbytes); // WriteFile fails on a reserved page
 	file->f.Write(buf, static_cast<uint32_t>(nbytes), &bytes_written);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileWriteBytes, bytes_written);
 	if (file->sync_writes) {
@@ -1056,7 +1065,8 @@ int64_t KYTY_SYSV_ABI KernelPwrite(int d, const void* buf, size_t nbytes, int64_
 	auto     pos           = file->f.Tell();
 	uint32_t bytes_written = 0;
 	file->f.Seek(file->append ? file->f.Size() : static_cast<uint64_t>(offset));
-	Memory::CommitGuestRange(reinterpret_cast<uint64_t>(buf), nbytes); // WriteFile fails on a reserved page
+	Memory::CommitGuestRange(reinterpret_cast<uint64_t>(buf),
+	                         nbytes); // WriteFile fails on a reserved page
 	file->f.Write(buf, static_cast<uint32_t>(nbytes), &bytes_written);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileWriteBytes, bytes_written);
 	if (file->sync_writes) {

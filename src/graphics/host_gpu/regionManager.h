@@ -59,8 +59,9 @@ private:
 	static uint32_t CurrentThread() noexcept {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #if defined(_M_X64)
-		// GetCurrentThreadId's own read of the thread block (TEB ClientId.UniqueThread), without the call into kernel32:
-		// every lock and unlock of every tracker walk asks, about a millisecond a frame at the Trask outpost.
+		// GetCurrentThreadId's own read of the thread block (TEB ClientId.UniqueThread), without
+		// the call into kernel32: every lock and unlock of every tracker walk asks, about a
+		// millisecond a frame at the Trask outpost.
 		return __readgsdword(0x48);
 #else
 		return GetCurrentThreadId();
@@ -113,9 +114,10 @@ public:
 	KYTY_CLASS_NO_COPY(RegionManager);
 
 	[[nodiscard]] uint64_t GetCpuAddr() const { return m_cpu_addr; }
-	// No page of the region is CPU-dirty, so an upload walk of any part of it finds nothing. Read without the lock: a
-	// CPU write marks its page, then this, before the write goes on, so a reader that sees it clean came before the
-	// write, as a walk that took the lock first would have.
+	// No page of the region is CPU-dirty, so an upload walk of any part of it finds nothing. Read
+	// without the lock: a CPU write marks its page, then this, before the write goes on, so a
+	// reader that sees it clean came before the write, as a walk that took the lock first would
+	// have.
 	[[nodiscard]] bool CpuClean() const { return m_cpu_clean.load(std::memory_order_acquire); }
 	template <DirtySource source>
 	[[nodiscard]] bool IsModified(uint64_t offset, uint64_t size) const {
@@ -139,8 +141,8 @@ public:
 		auto& bits = GetBits<source>();
 		if constexpr (enable) {
 			bits.SetRange(start, end);
-			// Written (or possibly written) by the CPU or the GPU: no longer known to be zero. A GPU-dirty
-			// page is never CPU-dirty, so this changes no write protection.
+			// Written (or possibly written) by the CPU or the GPU: no longer known to be zero. A
+			// GPU-dirty page is never CPU-dirty, so this changes no write protection.
 			m_zero.UnsetRange(start, end);
 			if constexpr (source == DirtySource::Cpu) NoteCpuDirty(vaddr, size);
 		} else {
@@ -157,7 +159,8 @@ public:
 				m_cpu_written.SetRange(start, end);
 			}
 			UpdateProtection<!enable, false>();
-			// After the write side, so that a kept page goes from no access to read-write in one change.
+			// After the write side, so that a kept page goes from no access to read-write in one
+			// change.
 			if (kept) {
 				UpdateProtection<false, true>();
 			}
@@ -166,12 +169,13 @@ public:
 		}
 	}
 
-	// The pages stop being GPU-written but stay read-protected: the tracked dispatch that did not write them
-	// binds them again, and its mark is then no protection change. The CPU's first access lifts them
-	// (ReleaseKept, or a write's ChangeState). Guest memory holds their data: no GPU byte was written.
-	// Pages the CPU has touched before are kept too, so the CPU's touches fault again after each resolve; at
-	// Marvel's Wolverine's Trask stand that's about 150 faults a frame on its game threads, for less protection
-	// work on the GPU thread, which is the one that limits the frame there.
+	// The pages stop being GPU-written but stay read-protected: the tracked dispatch that did not
+	// write them binds them again, and its mark is then no protection change. The CPU's first
+	// access lifts them (ReleaseKept, or a write's ChangeState). Guest memory holds their data: no
+	// GPU byte was written. Pages the CPU has touched before are kept too, so the CPU's touches
+	// fault again after each resolve; at Marvel's Wolverine's Trask stand that's about 150 faults a
+	// frame on its game threads, for less protection work on the GPU thread, which is the one that
+	// limits the frame there.
 	void KeepGpuProtection(uint64_t vaddr, uint64_t size) {
 		const auto [start, end] = GetPageRange(vaddr, size);
 		m_kept |= RegionBits(m_gpu_dirty, start, end);
@@ -193,7 +197,8 @@ public:
 	// `page` == 0); false when there was nothing to lift.
 	[[nodiscard]] bool ReleaseKept(uint64_t page, uint64_t vaddr, uint64_t size) {
 		const auto [start, end] = GetPageRange(vaddr, size);
-		if (page != 0 ? !m_kept.Get(GetPageRange(page, 1).first) : RegionBits(m_kept, start, end).None()) {
+		if (page != 0 ? !m_kept.Get(GetPageRange(page, 1).first)
+		              : RegionBits(m_kept, start, end).None()) {
 			return false;
 		}
 		m_kept.UnsetRange(start, end);
@@ -201,11 +206,12 @@ public:
 		return true;
 	}
 
-	// A func taking (address, bytes, zero) gets the CPU-dirty runs split where the known-zero state changes.
+	// A func taking (address, bytes, zero) gets the CPU-dirty runs split where the known-zero state
+	// changes.
 	template <DirtySource source, bool clear, typename Func>
 	void ForEachModifiedRange(uint64_t vaddr, uint64_t size, Func&& func) {
 		const auto [start, end] = GetPageRange(vaddr, size);
-		auto&      bits         = GetBits<source>();
+		auto& bits              = GetBits<source>();
 		if (!bits.Any(start, end)) {
 			return;
 		}
@@ -222,10 +228,12 @@ public:
 		if constexpr (std::is_invocable_v<Func&, uint64_t, uint64_t, bool>) {
 			const auto zero = mask & m_zero;
 			for (const auto [first, last]: mask ^ zero) {
-				func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE, false);
+				func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE,
+				     false);
 			}
 			for (const auto [first, last]: zero) {
-				func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE, true);
+				func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE,
+				     true);
 			}
 		} else {
 			for (const auto [first, last]: mask) {
@@ -234,9 +242,10 @@ public:
 		}
 	}
 
-	// Known zero: guest memory that nothing has written since it was first mapped (direct memory never
-	// mapped before), so it reads as zeros. Such pages stay write-protected while CPU-dirty: the first
-	// write by anyone faults and ends the state (ChangeState). GPU-dirty pages are never marked.
+	// Known zero: guest memory that nothing has written since it was first mapped (direct memory
+	// never mapped before), so it reads as zeros. Such pages stay write-protected while CPU-dirty:
+	// the first write by anyone faults and ends the state (ChangeState). GPU-dirty pages are never
+	// marked.
 	void MarkZero(uint64_t vaddr, uint64_t size) {
 		const auto [start, end] = GetPageRange(vaddr, size);
 		for (const auto [first, last]: RegionBits(~m_gpu_dirty, start, end)) {
@@ -349,17 +358,17 @@ private:
 		        static_cast<size_t>((offset + size + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE)};
 	}
 
-	PageManager& m_page_manager;
-	uint64_t     m_cpu_addr = 0;
-	RegionBits   m_cpu_dirty;
+	PageManager&      m_page_manager;
+	uint64_t          m_cpu_addr = 0;
+	RegionBits        m_cpu_dirty;
 	std::atomic<bool> m_cpu_clean {false}; // m_cpu_dirty.None() (CpuClean)
 	// Pages that became CPU dirty since ConsumeCpuWritten last visited them.
-	RegionBits   m_cpu_written;
-	RegionBits   m_gpu_dirty;
-	RegionBits   m_zero;
-	RegionBits   m_writable;
-	RegionBits   m_readable;
-	RegionBits   m_kept; // read-protected without GPU-written bytes (KeepGpuProtection)
+	RegionBits m_cpu_written;
+	RegionBits m_gpu_dirty;
+	RegionBits m_zero;
+	RegionBits m_writable;
+	RegionBits m_readable;
+	RegionBits m_kept; // read-protected without GPU-written bytes (KeepGpuProtection)
 };
 
 } // namespace Libs::Graphics

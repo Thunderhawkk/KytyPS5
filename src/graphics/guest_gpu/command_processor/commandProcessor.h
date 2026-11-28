@@ -32,10 +32,11 @@ struct IndirectDrawRegisters {
 	uint32_t draw_index; // a multi-draw writes each draw's ordinal here
 };
 
-// The destinations of an IT_DRAW_INDIRECT, IT_DRAW_INDEX_INDIRECT or a MULTI form's packet (buffer: after the header).
+// The destinations of an IT_DRAW_INDIRECT, IT_DRAW_INDEX_INDIRECT or a MULTI form's packet (buffer:
+// after the header).
 IndirectDrawRegisters IndirectDrawPacketRegisters(uint32_t cmd_id, const uint32_t* buffer);
-// The GS user-data slots the packet patches; false when the shaders cannot read the offsets from GPU records (the
-// records are then drawn one at a time, as direct draws).
+// The GS user-data slots the packet patches; false when the shaders cannot read the offsets from
+// GPU records (the records are then drawn one at a time, as direct draws).
 bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets);
 
 class Pm4Execution {
@@ -126,16 +127,16 @@ public:
 	[[nodiscard]] bool     IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
 
 private:
-	void ProcessPm4(Pm4Execution& execution);
-	void SuspendPm4();
-	void                CountDraw();
-	void                CountWork();
-	uint32_t            NumInstances();
+	void     ProcessPm4(Pm4Execution& execution);
+	void     SuspendPm4();
+	void     CountDraw();
+	void     CountWork();
+	uint32_t NumInstances();
 	// The guest address of NUM_INSTANCES when a shader wrote it, else 0.
-	uint64_t            GpuNumInstances();
-	const void*         IndexAddress(uint32_t first_index) const;
-	CommandScheduler&   GetScheduler() const { return m_renderer.GetCommandScheduler(); }
-	CommandBuffer&      CurrentBuffer() { return GetScheduler().Current(); }
+	uint64_t          GpuNumInstances();
+	const void*       IndexAddress(uint32_t first_index) const;
+	CommandScheduler& GetScheduler() const { return m_renderer.GetCommandScheduler(); }
+	CommandBuffer&    CurrentBuffer() { return GetScheduler().Current(); }
 
 	RenderContext& m_renderer;
 	HW::Context    m_ctx;

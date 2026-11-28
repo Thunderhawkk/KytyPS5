@@ -63,10 +63,9 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 		usage |= vk::ImageUsageFlagBits::eSampled;
 		if (graphics.supports_block_texel_view) {
 			const auto storage = usage | vk::ImageUsageFlagBits::eStorage;
-			if (graphics.GetImageFormatProperties(info.pixel_format, HostImageType(info.type),
-			                                      vk::ImageTiling::eOptimal, storage,
-			                                      ImageCreateFlags(graphics, info, storage),
-			                                      nullptr) == vk::Result::eSuccess) {
+			if (graphics.GetImageFormatProperties(
+			        info.pixel_format, HostImageType(info.type), vk::ImageTiling::eOptimal, storage,
+			        ImageCreateFlags(graphics, info, storage), nullptr) == vk::Result::eSuccess) {
 				usage = storage;
 			} else {
 				static std::atomic_flag warned = ATOMIC_FLAG_INIT;
@@ -86,7 +85,8 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 	}
 	if (DepthAspectTransferFormat(info.pixel_format) != vk::Format::eUndefined) {
 		usage |= vk::ImageUsageFlagBits::eDepthStencilAttachment;
-		if (graphics.attachment_feedback_loop_enabled && (usage & vk::ImageUsageFlagBits::eSampled)) {
+		if (graphics.attachment_feedback_loop_enabled &&
+		    (usage & vk::ImageUsageFlagBits::eSampled)) {
 			usage |= vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT;
 		}
 		return usage;
@@ -234,7 +234,8 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 }
 
 void Image::NotifyHeap() {
-	if (heap_id && m_graphics.guest_image_heap != nullptr) m_graphics.guest_image_heap->Stale(heap_id);
+	if (heap_id && m_graphics.guest_image_heap != nullptr)
+		m_graphics.guest_image_heap->Stale(heap_id);
 }
 
 vk::PipelineStageFlags2 Image::TransitStage(vk::AccessFlags2 destination_access) {
@@ -256,11 +257,13 @@ bool Image::InState(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
                     std::optional<ImageSubresourceRange> range) const {
 	const auto stage = TransitStage(destination_access);
 	const auto same  = [&](const VulkanImageState& state) {
-		return state.layout == destination_layout && state.access_mask == destination_access && state.pl_stage == stage;
+		return state.layout == destination_layout && state.access_mask == destination_access &&
+		       state.pl_stage == stage;
 	};
 	const auto& states = backing.subresource_states;
 	if (states.empty()) return same(backing.state);
-	// As GetBarriers walks them. A transition of the whole image also folds the subresource states into one: Transit.
+	// As GetBarriers walks them. A transition of the whole image also folds the subresource states
+	// into one: Transit.
 	if (range && info.IsVolume()) {
 		range->base_layer  = 0;
 		range->layer_count = 1;
@@ -269,8 +272,10 @@ bool Image::InState(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	               range->base_layer == 0 && range->layer_count == info.resources.layers)) {
 		return false;
 	}
-	for (uint32_t level = range->base_level; level < range->base_level + range->level_count; level++) {
-		for (uint32_t layer = range->base_layer; layer < range->base_layer + range->layer_count; layer++) {
+	for (uint32_t level = range->base_level; level < range->base_level + range->level_count;
+	     level++) {
+		for (uint32_t layer = range->base_layer; layer < range->base_layer + range->layer_count;
+		     layer++) {
 			const auto index = level * info.resources.layers + layer;
 			if (index >= states.size() || !same(states[index])) return false;
 		}
@@ -717,7 +722,8 @@ void Validate(const ImageInfo& info) {
 		case ImageMetadataKind::Dcc:
 		case ImageMetadataKind::Cmask:
 			if (!GuestRange {info.metadata.range.address,
-			                 std::max<uint64_t>(info.metadata.range.size, 1)}.Valid() ||
+			                 std::max<uint64_t>(info.metadata.range.size, 1)}
+			         .Valid() ||
 			    info.metadata.compression == VideoOutCompression::Unsupported) {
 				EXIT("invalid color metadata\n");
 			}
@@ -726,26 +732,30 @@ void Validate(const ImageInfo& info) {
 }
 
 vk::Extent3D SparseBlock(GraphicContext& graphics, Prospero::BufferFormat format) {
-	static std::mutex                                      mutex;
+	static std::mutex                                     mutex;
 	static std::map<Prospero::BufferFormat, vk::Extent3D> blocks;
-	std::scoped_lock                                       lock(mutex);
+	std::scoped_lock                                      lock(mutex);
 	auto [block, inserted] = blocks.try_emplace(format, vk::Extent3D {0, 0, 0});
 	if (!inserted) return block->second;
 	ImageInfo info {};
 	info.guest_format = format;
 	info.pixel_format = TextureGetSurfaceFormatInfo(format).vk_format;
 	info.type         = Prospero::ImageType::kColor2D;
-	const auto usage = ImageUsageFlags(graphics, info);
-	const auto flags = ImageCreateFlags(graphics, info, usage) | vk::ImageCreateFlagBits::eSparseBinding |
-	                   vk::ImageCreateFlagBits::eSparseResidency;
+	const auto usage  = ImageUsageFlags(graphics, info);
+	const auto flags  = ImageCreateFlags(graphics, info, usage) |
+	                    vk::ImageCreateFlagBits::eSparseBinding |
+	                    vk::ImageCreateFlagBits::eSparseResidency;
 	if (info.pixel_format == vk::Format::eUndefined ||
-	    graphics.GetImageFormatProperties(info.pixel_format, vk::ImageType::e2D, vk::ImageTiling::eOptimal, usage,
-	                                      flags, nullptr) != vk::Result::eSuccess) {
+	    graphics.GetImageFormatProperties(info.pixel_format, vk::ImageType::e2D,
+	                                      vk::ImageTiling::eOptimal, usage, flags,
+	                                      nullptr) != vk::Result::eSuccess) {
 		return block->second;
 	}
 	for (const auto& properties: graphics.physical_device.getSparseImageFormatProperties(
-	         info.pixel_format, vk::ImageType::e2D, vk::SampleCountFlagBits::e1, usage, vk::ImageTiling::eOptimal)) {
-		if (properties.aspectMask & vk::ImageAspectFlagBits::eColor) block->second = properties.imageGranularity;
+	         info.pixel_format, vk::ImageType::e2D, vk::SampleCountFlagBits::e1, usage,
+	         vk::ImageTiling::eOptimal)) {
+		if (properties.aspectMask & vk::ImageAspectFlagBits::eColor)
+			block->second = properties.imageGranularity;
 	}
 	return block->second;
 }
@@ -789,7 +799,8 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	create.samples       = vulkan_sample_count(info.samples);
 	const bool sparse    = resident != HeldLevels::NotHeld;
 	if (sparse) {
-		create.flags |= vk::ImageCreateFlagBits::eSparseBinding | vk::ImageCreateFlagBits::eSparseResidency;
+		create.flags |=
+		    vk::ImageCreateFlagBits::eSparseBinding | vk::ImageCreateFlagBits::eSparseResidency;
 	}
 
 	vk::ImageFormatProperties properties {};
@@ -804,7 +815,8 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 		     static_cast<vk::ImageCreateFlags::MaskType>(create.flags), info.samples);
 	}
 
-	if (!(sparse ? graphics.CreateSparseImage(create, backing) : graphics.CreateImage(create, backing))) {
+	if (!(sparse ? graphics.CreateSparseImage(create, backing)
+	             : graphics.CreateImage(create, backing))) {
 		EXIT("failed to create image: extent=%ux%ux%u format=%d layers=%u levels=%u\n",
 		     create.extent.width, create.extent.height, create.extent.depth,
 		     static_cast<int>(create.format), create.arrayLayers, create.mipLevels);
@@ -816,37 +828,40 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 		held->tail     = create.mipLevels;
 		// One layer: the mip tail, and the metadata where the device has any, are one region each.
 		for (const auto& need: graphics.device.getImageSparseMemoryRequirements(backing.image)) {
-			const bool metadata =
-			    static_cast<bool>(need.formatProperties.aspectMask & vk::ImageAspectFlagBits::eMetadata);
+			const bool metadata = static_cast<bool>(need.formatProperties.aspectMask &
+			                                        vk::ImageAspectFlagBits::eMetadata);
 			if (!metadata) {
 				held->block = need.formatProperties.imageGranularity;
 				held->tail  = std::min(need.imageMipTailFirstLod, create.mipLevels);
 				if (held->tail == create.mipLevels) continue;
 			}
 			vk::SparseMemoryBind tail {};
-			held->tails.push_back(AllocateHeld(need.imageMipTailSize, tail.memory, tail.memoryOffset));
+			held->tails.push_back(
+			    AllocateHeld(need.imageMipTailSize, tail.memory, tail.memoryOffset));
 			tail.resourceOffset = need.imageMipTailOffset;
 			tail.size           = need.imageMipTailSize;
-			tail.flags = metadata ? vk::SparseMemoryBindFlagBits::eMetadata : vk::SparseMemoryBindFlags {};
+			tail.flags =
+			    metadata ? vk::SparseMemoryBindFlagBits::eMetadata : vk::SparseMemoryBindFlags {};
 			held->batch = m_scheduler.BindSparseTail(backing.image, tail);
 		}
 		held->full_size = info.data.size;
 		HoldLevels(resident);
 		info.data.size = info.LevelsFrom(resident).data.size;
 	}
-	SetVulkanObjectNameF(
-	    graphics.device, backing.image,
-	    "Kyty.Image[guest=0x{:016x} size=0x{:x} extent={}x{}x{} format={} mips={} layers={} samples={}]",
-	    info.data.address, info.data.size, info.extent.width, info.extent.height, info.extent.depth,
-	    static_cast<uint32_t>(info.pixel_format), info.resources.levels, info.resources.layers,
-	    info.samples);
+	SetVulkanObjectNameF(graphics.device, backing.image,
+	                     "Kyty.Image[guest=0x{:016x} size=0x{:x} extent={}x{}x{} format={} mips={} "
+	                     "layers={} samples={}]",
+	                     info.data.address, info.data.size, info.extent.width, info.extent.height,
+	                     info.extent.depth, static_cast<uint32_t>(info.pixel_format),
+	                     info.resources.levels, info.resources.layers, info.samples);
 }
 
 VmaAllocation Image::AllocateHeld(uint64_t size, vk::DeviceMemory& memory, vk::DeviceSize& offset) {
 	const auto allocation = m_graphics.AllocateSparse(held->memory, size, memory, offset);
 	if (allocation == nullptr) {
-		EXIT("failed to allocate %" PRIu64 " bytes of sparse image memory: extent=%ux%u format=%d\n", size,
-		     backing.extent.width, backing.extent.height, static_cast<int>(backing.format));
+		EXIT("failed to allocate %" PRIu64
+		     " bytes of sparse image memory: extent=%ux%u format=%d\n",
+		     size, backing.extent.width, backing.extent.height, static_cast<int>(backing.format));
 	}
 	return allocation;
 }
@@ -860,22 +875,29 @@ void Image::HoldLevels(uint32_t first, bool deferred) {
 		region.extent      = vk::Extent3D {std::max(backing.extent.width >> level, 1u),
 		                                   std::max(backing.extent.height >> level, 1u), 1u};
 		if (!memory) {
-			levels.batch = m_scheduler.UnbindSparse(backing.image, region, std::exchange(levels.levels[level], nullptr));
+			levels.batch = m_scheduler.UnbindSparse(backing.image, region,
+			                                        std::exchange(levels.levels[level], nullptr));
 			return;
 		}
 		if (levels.levels[level] != nullptr) return; // bound ahead by a deferred grow
-		const uint64_t blocks = uint64_t {(region.extent.width + levels.block.width - 1u) / levels.block.width} *
-		                        ((region.extent.height + levels.block.height - 1u) / levels.block.height);
+		const uint64_t blocks =
+		    uint64_t {(region.extent.width + levels.block.width - 1u) / levels.block.width} *
+		    ((region.extent.height + levels.block.height - 1u) / levels.block.height);
 		// The sparse block's bytes are the image's memory alignment.
-		levels.levels[level] = AllocateHeld(blocks * levels.memory.alignment, region.memory, region.memoryOffset);
-		levels.batch         = m_scheduler.BindSparse(backing.image, region, deferred);
+		levels.levels[level] =
+		    AllocateHeld(blocks * levels.memory.alignment, region.memory, region.memoryOffset);
+		levels.batch = m_scheduler.BindSparse(backing.image, region, deferred);
 	};
-	for (auto level = first; level < std::min(levels.resident, levels.tail); ++level) bind(level, true);
+	for (auto level = first; level < std::min(levels.resident, levels.tail); ++level)
+		bind(level, true);
 	if (deferred) return; // shown once the bind is sent (TextureCache::CompleteGrows)
-	for (auto level = levels.resident; level < std::min(first, levels.tail); ++level) bind(level, false);
+	for (auto level = levels.resident; level < std::min(first, levels.tail); ++level)
+		bind(level, false);
 	if (first > levels.resident && levels.upload != 0) {
-		// Of the levels still to upload, the dropped ones are gone; none left means all (still dirty).
-		levels.upload = levels.resident + levels.upload > first ? levels.resident + levels.upload - first : 0u;
+		// Of the levels still to upload, the dropped ones are gone; none left means all (still
+		// dirty).
+		levels.upload =
+		    levels.resident + levels.upload > first ? levels.resident + levels.upload - first : 0u;
 	}
 	levels.resident = first;
 }
@@ -883,7 +905,7 @@ void Image::HoldLevels(uint32_t first, bool deferred) {
 uint64_t Image::HashGuestEdges() const {
 	std::array<uint8_t, TRACKER_PAGE_SIZE * 2> bytes {};
 	const auto                                 range = info.data;
-	const uint64_t head_end =
+	const uint64_t                             head_end =
 	    std::min(range.End(), Common::AlignUp(range.address, TRACKER_PAGE_SIZE));
 	const uint64_t tail_begin =
 	    std::max(range.address, Common::AlignDown(range.End(), TRACKER_PAGE_SIZE));
@@ -917,7 +939,8 @@ Image::~Image() {
 		for (const auto allocation: held->levels) {
 			if (allocation != nullptr) vmaFreeMemory(m_graphics.allocator, allocation);
 		}
-		for (const auto allocation: held->tails) vmaFreeMemory(m_graphics.allocator, allocation);
+		for (const auto allocation: held->tails)
+			vmaFreeMemory(m_graphics.allocator, allocation);
 	}
 }
 

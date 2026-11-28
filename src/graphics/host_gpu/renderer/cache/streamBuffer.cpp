@@ -61,50 +61,65 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 } // namespace
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool sparse_residency, bool zero_page)
+               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
+               bool sparse_residency, bool zero_page)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
       m_size(size) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(graphics.allocator == nullptr || size == 0);
 	if (sparse_residency) {
 		EXIT_IF(usage != MemoryUsage::DeviceLocal);
-		// A device that offers sparse buffers but fails here gets the dense buffer: page 0 is bound and unbound once.
-		VmaAllocation probe = nullptr;
+		// A device that offers sparse buffers but fails here gets the dense buffer: page 0 is bound
+		// and unbound once.
+		VmaAllocation probe        = nullptr;
 		const auto    sparse_works = [&] {
 			vk::BufferCreateInfo sparse_info {};
-			sparse_info.flags = vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
+			sparse_info.flags = vk::BufferCreateFlagBits::eSparseBinding |
+			                    vk::BufferCreateFlagBits::eSparseResidency;
 			if (zero_page) sparse_info.flags |= vk::BufferCreateFlagBits::eSparseAliased;
 			sparse_info.size  = size;
 			sparse_info.usage = flags;
-			if (graphics.device.createBuffer(&sparse_info, nullptr, &m_buffer) != vk::Result::eSuccess) return false;
+			if (graphics.device.createBuffer(&sparse_info, nullptr, &m_buffer) !=
+			    vk::Result::eSuccess)
+				return false;
 			graphics.device.getBufferMemoryRequirements(m_buffer, &m_page_requirements);
 			m_page_size = m_page_requirements.alignment;
 			if (m_page_size == 0) return false;
-			// A buffer's sparse binds are whole blocks, its last one too (VUID-VkSparseMemoryBind-resourceOffset-09491): a guest
-			// range that ends inside a block (a 1075 MiB buffer at 0x1184b58000, 59-fg-trask2) gets a Vulkan buffer to the block's end.
+			// A buffer's sparse binds are whole blocks, its last one too
+			// (VUID-VkSparseMemoryBind-resourceOffset-09491): a guest range that ends inside a
+			// block (a 1075 MiB buffer at 0x1184b58000, 59-fg-trask2) gets a Vulkan buffer to the
+			// block's end.
 			m_sparse_size = Common::AlignUp(size, m_page_size);
 			if (m_sparse_size != size) {
 				graphics.device.destroyBuffer(m_buffer, nullptr);
 				m_buffer         = nullptr;
 				sparse_info.size = m_sparse_size;
-				if (graphics.device.createBuffer(&sparse_info, nullptr, &m_buffer) != vk::Result::eSuccess) return false;
+				if (graphics.device.createBuffer(&sparse_info, nullptr, &m_buffer) !=
+				    vk::Result::eSuccess)
+					return false;
 				graphics.device.getBufferMemoryRequirements(m_buffer, &m_page_requirements);
 				if (m_page_requirements.alignment != m_page_size) return false;
 			}
-			// A game buffer (zero page) is backed in 2 MiB units: Marvel's Wolverine's geometry pool commits 2 MiB-aligned 2 MiB
-			// pages, so it costs the same memory as 64 KiB units with 32 times fewer allocations and binds (43,776 binds of the
-			// zero page at 64 KiB held the title back by ~9 s).
-			if (zero_page) m_page_size = Common::AlignUp(std::max<uint64_t>(m_page_size, uint64_t {2} << 20u), m_page_size);
+			// A game buffer (zero page) is backed in 2 MiB units: Marvel's Wolverine's geometry
+			// pool commits 2 MiB-aligned 2 MiB pages, so it costs the same memory as 64 KiB units
+			// with 32 times fewer allocations and binds (43,776 binds of the zero page at 64 KiB
+			// held the title back by ~9 s).
+			if (zero_page)
+				m_page_size = Common::AlignUp(std::max<uint64_t>(m_page_size, uint64_t {2} << 20u),
+				                              m_page_size);
 			vk::DeviceMemory memory;
 			uint64_t         memory_offset = 0;
-			probe = graphics.AllocateSparse(m_page_requirements, m_page_size, memory, memory_offset);
+			probe =
+			    graphics.AllocateSparse(m_page_requirements, m_page_size, memory, memory_offset);
 			if (probe == nullptr) return false;
 			vk::Fence           fence;
 			vk::FenceCreateInfo fence_info {};
-			if (graphics.device.createFence(&fence_info, nullptr, &fence) != vk::Result::eSuccess) return false;
+			if (graphics.device.createFence(&fence_info, nullptr, &fence) != vk::Result::eSuccess)
+				return false;
 			bool ok = true;
 			for (const vk::DeviceMemory bound: {memory, vk::DeviceMemory {}}) { // bind, then unbind
-				const vk::SparseMemoryBind bind {0, std::min(m_page_size, m_sparse_size), bound, bound ? memory_offset : 0};
+				const vk::SparseMemoryBind bind {0, std::min(m_page_size, m_sparse_size), bound,
+				                                 bound ? memory_offset : 0};
 				const vk::SparseBufferMemoryBindInfo buffer_bind {m_buffer, 1, &bind};
 				vk::BindSparseInfo                   info {};
 				info.bufferBindCount = 1;
@@ -113,7 +128,9 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 					Common::LockGuard lock(graphics.queue_mutex);
 					ok = graphics.queue.bindSparse(1, &info, fence) == vk::Result::eSuccess;
 				}
-				ok = ok && graphics.device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX) == vk::Result::eSuccess &&
+				ok = ok &&
+				     graphics.device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX) ==
+				         vk::Result::eSuccess &&
 				     graphics.device.resetFences(1, &fence) == vk::Result::eSuccess;
 				if (!ok) break;
 			}
@@ -122,7 +139,8 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		};
 		const bool sparse = sparse_works();
 		if (!sparse && m_buffer != nullptr) {
-			graphics.device.destroyBuffer(m_buffer, nullptr); // before its probe page goes: that may still be bound
+			graphics.device.destroyBuffer(
+			    m_buffer, nullptr); // before its probe page goes: that may still be bound
 			m_buffer = nullptr;
 		}
 		if (probe != nullptr) vmaFreeMemory(graphics.allocator, probe);
@@ -135,17 +153,21 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 				EXIT_IF(m_device_address == 0);
 			}
 			if (zero_page) {
-				// Every page on the one zero page (binds out before the next submit), then zeroed through page 0, which
-				// reaches it: the page stays zero as long as nothing writes outside the backed pages.
+				// Every page on the one zero page (binds out before the next submit), then zeroed
+				// through page 0, which reaches it: the page stays zero as long as nothing writes
+				// outside the backed pages.
 				vk::DeviceMemory memory;
 				uint64_t         memory_offset = 0;
-				m_zero_page = graphics.AllocateSparse(m_page_requirements, m_page_size, memory, memory_offset);
+				m_zero_page = graphics.AllocateSparse(m_page_requirements, m_page_size, memory,
+				                                      memory_offset);
 				EXIT_NOT_IMPLEMENTED(m_zero_page == nullptr);
 				for (uint64_t begin = 0; begin < m_sparse_size; begin += m_page_size) {
-					m_scheduler->BindSparseBuffer(m_buffer,
-					                             {begin, std::min(m_page_size, m_sparse_size - begin), memory, memory_offset});
+					m_scheduler->BindSparseBuffer(
+					    m_buffer, {begin, std::min(m_page_size, m_sparse_size - begin), memory,
+					               memory_offset});
 				}
-				// Built before the first command buffer (BufferCache's page table): the owner zeroes it.
+				// Built before the first command buffer (BufferCache's page table): the owner
+				// zeroes it.
 				if (m_scheduler->Active()) Fill(0, std::min(m_page_size, size), 0);
 			}
 			return;
@@ -155,13 +177,12 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	}
 
 	vk::BufferCreateInfo buffer_info {};
-	buffer_info.size        = size;
-	buffer_info.usage       = flags;
+	buffer_info.size  = size;
+	buffer_info.usage = flags;
 
-	const bool with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
+	const bool              with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
 	VmaAllocationCreateInfo allocation_info {};
-	allocation_info.flags =
-	    VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | AllocationFlags(usage);
+	allocation_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | AllocationFlags(usage);
 	allocation_info.usage = AllocationUsage(usage);
 	allocation_info.preferredFlags = usage == MemoryUsage::DeviceLocal
 	                                     ? VkMemoryPropertyFlags {}
@@ -169,9 +190,9 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
-	const auto        result        = static_cast<vk::Result>(vmaCreateBuffer(
-	    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
-	    &native_buffer, &m_allocation, &allocation_result));
+	const auto        result        = static_cast<vk::Result>(
+	    vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
+	                    &allocation_info, &native_buffer, &m_allocation, &allocation_result));
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
 	}
@@ -209,23 +230,31 @@ Buffer::~Buffer() {
 void Buffer::Back(uint64_t offset, uint64_t size) {
 	if (!IsSparse() || size == 0) return;
 	EXIT_IF(offset > m_size || size > m_size - offset);
-	// Bound memory starts undefined; this submit waits for the binds. One fill per run of new pages.
+	// Bound memory starts undefined; this submit waits for the binds. One fill per run of new
+	// pages.
 	uint64_t run_begin = 0;
 	uint64_t run_end   = 0;
-	for (uint64_t page = offset / m_page_size, last = (offset + size - 1) / m_page_size; page <= last; ++page) {
+	for (uint64_t page = offset / m_page_size, last = (offset + size - 1) / m_page_size;
+	     page <= last; ++page) {
 		if (m_pages[page] != nullptr) continue;
-		const uint64_t   begin = page * m_page_size;
-		const uint64_t   bytes = std::min(m_page_size, m_sparse_size - begin); // whole blocks: the last page may be shorter
+		const uint64_t begin = page * m_page_size;
+		const uint64_t bytes = std::min(
+		    m_page_size, m_sparse_size - begin); // whole blocks: the last page may be shorter
 		vk::DeviceMemory memory;
 		uint64_t         memory_offset = 0;
-		m_pages[page] = m_graphics->AllocateSparse(m_page_requirements, m_page_size, memory, memory_offset);
-		if (m_pages[page] == nullptr && m_scheduler->Active() && !CommandScheduler::InDeferredOperation()) {
-			// Out of video memory (a 12 GB card in Telambang, 2026-11-16). A sparse buffer allows only device-local memory on
-			// NVIDIA, so there is no system-memory fallback; but buffers and images freed earlier are released only once the
-			// GPU is done with them. Wait for it, release them, and try once more.
-			LOGF("Video memory full: a sparse buffer page waits for the GPU to release freed memory\n");
+		m_pages[page] =
+		    m_graphics->AllocateSparse(m_page_requirements, m_page_size, memory, memory_offset);
+		if (m_pages[page] == nullptr && m_scheduler->Active() &&
+		    !CommandScheduler::InDeferredOperation()) {
+			// Out of video memory (a 12 GB card in Telambang, 2026-11-16). A sparse buffer allows
+			// only device-local memory on NVIDIA, so there is no system-memory fallback; but
+			// buffers and images freed earlier are released only once the GPU is done with them.
+			// Wait for it, release them, and try once more.
+			LOGF("Video memory full: a sparse buffer page waits for the GPU to release freed "
+			     "memory\n");
 			m_scheduler->Finish();
-			m_pages[page] = m_graphics->AllocateSparse(m_page_requirements, m_page_size, memory, memory_offset);
+			m_pages[page] =
+			    m_graphics->AllocateSparse(m_page_requirements, m_page_size, memory, memory_offset);
 		}
 		EXIT_NOT_IMPLEMENTED(m_pages[page] == nullptr);
 		m_backed_pages++;
@@ -242,8 +271,7 @@ void Buffer::Back(uint64_t offset, uint64_t size) {
 void Buffer::Flush(uint64_t offset, uint64_t size) {
 	EXIT_IF(m_mapped.empty() || offset > Size() || size > Size() - offset);
 	if (!IsCoherent() && size != 0) {
-		const auto result =
-		    vmaFlushAllocation(m_graphics->allocator, m_allocation, offset, size);
+		const auto result = vmaFlushAllocation(m_graphics->allocator, m_allocation, offset, size);
 		EXIT_NOT_IMPLEMENTED(static_cast<vk::Result>(result) != vk::Result::eSuccess);
 	}
 }

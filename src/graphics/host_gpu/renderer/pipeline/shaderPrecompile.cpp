@@ -34,8 +34,8 @@ namespace Libs::Graphics::Precompile {
 namespace {
 
 // Raised by hand when a recorded struct changes without changing its size.
-// 2: a program without push data is recorded at cursor PushData::NoStart. 3: a shader hash covers only the program
-// code and literal buffer (upstream ae67e2db), so every recorded key changed.
+// 2: a program without push data is recorded at cursor PushData::NoStart. 3: a shader hash covers
+// only the program code and literal buffer (upstream ae67e2db), so every recorded key changed.
 constexpr uint32_t LayoutVersion  = 3;
 constexpr uint32_t JournalVersion = 1;
 constexpr uint32_t HintsVersion   = 1;
@@ -156,9 +156,11 @@ void Frame(Writer& file, std::span<const uint32_t> payload) {
 	file.U64(XXH3_64bits(payload.data(), payload.size_bytes()));
 }
 
-// Walks the frames after a header. A frame whose hash fails is skipped; a size past the end tears the file there.
+// Walks the frames after a header. A frame whose hash fails is skipped; a size past the end tears
+// the file there.
 template <typename Visit>
-void ForEachFrame(std::span<const uint32_t> words, size_t at, uint32_t& rejected, bool& torn, Visit&& visit) {
+void ForEachFrame(std::span<const uint32_t> words, size_t at, uint32_t& rejected, bool& torn,
+                  Visit&& visit) {
 	while (at < words.size()) {
 		const auto size = words[at];
 		if (size > words.size() - at - 1u || words.size() - at - 1u - size < 2u) {
@@ -167,7 +169,7 @@ void ForEachFrame(std::span<const uint32_t> words, size_t at, uint32_t& rejected
 		}
 		const auto payload = words.subspan(at + 1u, size);
 		const auto hash    = static_cast<uint64_t>(words[at + 1u + size]) |
-		                  (static_cast<uint64_t>(words[at + 2u + size]) << 32u);
+		                     (static_cast<uint64_t>(words[at + 2u + size]) << 32u);
 		at += size + 3u;
 		if (XXH3_64bits(payload.data(), payload.size_bytes()) != hash) {
 			rejected++;
@@ -184,7 +186,8 @@ bool ReadWords(const std::filesystem::path& path, std::vector<uint32_t>& words, 
 	file.seekg(0);
 	words.assign(size / 4u, 0u);
 	torn = size % 4u != 0;
-	return static_cast<bool>(file.read(reinterpret_cast<char*>(words.data()), static_cast<std::streamsize>(words.size() * 4u))) ||
+	return static_cast<bool>(file.read(reinterpret_cast<char*>(words.data()),
+	                                   static_cast<std::streamsize>(words.size() * 4u))) ||
 	       words.empty();
 }
 
@@ -195,7 +198,9 @@ bool WriteWordsAtomically(const std::filesystem::path& path, std::span<const uin
 	temp += ".tmp";
 	{
 		std::ofstream file(temp, std::ios::binary | std::ios::trunc);
-		if (!file || !file.write(reinterpret_cast<const char*>(words.data()), static_cast<std::streamsize>(words.size_bytes())) ||
+		if (!file ||
+		    !file.write(reinterpret_cast<const char*>(words.data()),
+		                static_cast<std::streamsize>(words.size_bytes())) ||
 		    !file.flush()) {
 			return false;
 		}
@@ -209,14 +214,19 @@ std::span<const uint8_t> AsBytes(std::span<const uint32_t> words) {
 }
 
 const std::span<const uint8_t> InputBytes(const InputInfo& input) {
-	return std::visit([](const auto& info) {
-		return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&info), sizeof(info));
-	}, input);
+	return std::visit(
+	    [](const auto& info) {
+		    return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&info), sizeof(info));
+	    },
+	    input);
 }
 
-// Two bits of an image's flags: an image that doesn't decode writes the same bytes, so its stage key stays.
+// Two bits of an image's flags: an image that doesn't decode writes the same bytes, so its stage
+// key stays.
 uint32_t SrgbDecodeBits(Prospero::BufferFormat format) {
-	return format == Prospero::BufferFormat::k8Srgb ? 1u : format == Prospero::BufferFormat::k8_8Srgb ? 2u : 0u;
+	return format == Prospero::BufferFormat::k8Srgb     ? 1u
+	       : format == Prospero::BufferFormat::k8_8Srgb ? 2u
+	                                                    : 0u;
 }
 
 Prospero::BufferFormat SrgbDecodeFormat(uint32_t bits) {
@@ -225,42 +235,52 @@ Prospero::BufferFormat SrgbDecodeFormat(uint32_t bits) {
 	                    : Prospero::BufferFormat::kInvalid;
 }
 
-void WriteSpecialization(Writer& out, const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+void WriteSpecialization(Writer&                                             out,
+                         const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
 	// the table variant in the count's top bit; normal keys stay as they were.
-	out.U32(static_cast<uint32_t>(specialization.buffers.size()) | (specialization.buffer_table ? 0x80000000u : 0u));
+	out.U32(static_cast<uint32_t>(specialization.buffers.size()) |
+	        (specialization.buffer_table ? 0x80000000u : 0u));
 	for (const auto& buffer: specialization.buffers) {
-		for (const uint32_t value: {buffer.packed_stride, static_cast<uint32_t>(buffer.descriptor_format), buffer.descriptor_swizzle,
-		                            static_cast<uint32_t>(buffer.zero_stride_oob), static_cast<uint32_t>(buffer.scalar_empty),
-		                            buffer.indirect_root, buffer.indirect_mapping_offset, buffer.indirect_search_iterations}) {
+		for (const uint32_t value:
+		     {buffer.packed_stride, static_cast<uint32_t>(buffer.descriptor_format),
+		      buffer.descriptor_swizzle, static_cast<uint32_t>(buffer.zero_stride_oob),
+		      static_cast<uint32_t>(buffer.scalar_empty), buffer.indirect_root,
+		      buffer.indirect_mapping_offset, buffer.indirect_search_iterations}) {
 			out.U32(value);
 		}
 	}
 	out.U32(static_cast<uint32_t>(specialization.images.size()));
 	for (const auto& image: specialization.images) {
-		const uint32_t flags = static_cast<uint32_t>(image.cube) | (static_cast<uint32_t>(image.fmask) << 1u) |
-		                       (static_cast<uint32_t>(image.heap) << 2u) | (static_cast<uint32_t>(image.guest_heap) << 3u) |
-		                       (static_cast<uint32_t>(image.skip_degamma) << 4u) | (SrgbDecodeBits(image.srgb_decode) << 5u);
-		for (const uint32_t value: {static_cast<uint32_t>(image.numeric_class), static_cast<uint32_t>(image.dimension),
-		                            image.mip_count, static_cast<uint32_t>(image.conversion_format), image.shader_swizzle,
-		                            image.indirect_root, image.indirect_mapping_offset, image.indirect_search_iterations,
-		                            image.indirect_capacity, flags}) {
+		const uint32_t flags = static_cast<uint32_t>(image.cube) |
+		                       (static_cast<uint32_t>(image.fmask) << 1u) |
+		                       (static_cast<uint32_t>(image.heap) << 2u) |
+		                       (static_cast<uint32_t>(image.guest_heap) << 3u) |
+		                       (static_cast<uint32_t>(image.skip_degamma) << 4u) |
+		                       (SrgbDecodeBits(image.srgb_decode) << 5u);
+		for (const uint32_t value:
+		     {static_cast<uint32_t>(image.numeric_class), static_cast<uint32_t>(image.dimension),
+		      image.mip_count, static_cast<uint32_t>(image.conversion_format), image.shader_swizzle,
+		      image.indirect_root, image.indirect_mapping_offset, image.indirect_search_iterations,
+		      image.indirect_capacity, flags}) {
 			out.U32(value);
 		}
 	}
 	out.U32(static_cast<uint32_t>(specialization.samplers.size()));
 	for (const auto& sampler: specialization.samplers) {
-		for (const uint32_t value: {sampler.indirect_root, sampler.indirect_mapping_offset, sampler.indirect_search_iterations,
-		                            static_cast<uint32_t>(sampler.guest_heap)}) {
+		for (const uint32_t value:
+		     {sampler.indirect_root, sampler.indirect_mapping_offset,
+		      sampler.indirect_search_iterations, static_cast<uint32_t>(sampler.guest_heap)}) {
 			out.U32(value);
 		}
 	}
 }
 
 bool ReadSpecialization(Reader& in, ShaderRecompiler::IR::ResourceSpecialization& specialization) {
-	// shortcut: 4096 of each at most, against a damaged count; the game's largest have a few hundred.
-	constexpr uint32_t Most = 4096;
-	const auto         counted = in.U32();
-	const auto         buffers = counted & 0x7fffffffu;
+	// shortcut: 4096 of each at most, against a damaged count; the game's largest have a few
+	// hundred.
+	constexpr uint32_t Most     = 4096;
+	const auto         counted  = in.U32();
+	const auto         buffers  = counted & 0x7fffffffu;
 	specialization.buffer_table = (counted & 0x80000000u) != 0u;
 	if (!in.Ok() || buffers > Most) return false;
 	specialization.buffers.resize(buffers);
@@ -278,12 +298,12 @@ bool ReadSpecialization(Reader& in, ShaderRecompiler::IR::ResourceSpecialization
 	if (!in.Ok() || images > Most) return false;
 	specialization.images.resize(images);
 	for (auto& image: specialization.images) {
-		image.numeric_class              = static_cast<Prospero::TextureNumericClass>(in.U32());
-		image.dimension                  = static_cast<ShaderRecompiler::Decoder::ImageDimension>(in.U32());
-		image.mip_count                  = in.U32();
-		image.conversion_format          = static_cast<Prospero::BufferFormat>(in.U32());
-		image.shader_swizzle             = in.U32();
-		image.indirect_root              = in.U32();
+		image.numeric_class     = static_cast<Prospero::TextureNumericClass>(in.U32());
+		image.dimension         = static_cast<ShaderRecompiler::Decoder::ImageDimension>(in.U32());
+		image.mip_count         = in.U32();
+		image.conversion_format = static_cast<Prospero::BufferFormat>(in.U32());
+		image.shader_swizzle    = in.U32();
+		image.indirect_root     = in.U32();
 		image.indirect_mapping_offset    = in.U32();
 		image.indirect_search_iterations = in.U32();
 		image.indirect_capacity          = in.U32();
@@ -312,7 +332,8 @@ void WriteStage(Writer& out, const StageRecord& record, bool with_code) {
 	out.U64(record.shader_hash);
 	out.U32(record.user_data_count);
 	out.Words(with_code ? std::span<const uint32_t>(record.code) : std::span<const uint32_t> {});
-	out.Words(with_code ? std::span<const uint32_t>(record.back_code) : std::span<const uint32_t> {});
+	out.Words(with_code ? std::span<const uint32_t>(record.back_code)
+	                    : std::span<const uint32_t> {});
 	const auto input = InputBytes(record.input);
 	out.Bytes(input.data(), input.size());
 	out.U32(record.push_data_cursor);
@@ -327,7 +348,8 @@ void WriteStagePayload(Writer& payload, const StageRecord& record) {
 	WriteStage(payload, record, true);
 	if (record.callees.empty()) return;
 	payload.U32(static_cast<uint32_t>(record.callees.size()));
-	for (const auto& callee: record.callees) payload.Words(callee);
+	for (const auto& callee: record.callees)
+		payload.Words(callee);
 }
 
 InputInfo InputFor(ShaderType stage) {
@@ -360,7 +382,8 @@ bool ReadStage(Reader& in, StageRecord& record) {
 	record.code            = in.Words();
 	record.back_code       = in.Words();
 	record.input           = InputFor(record.stage);
-	bool input_read        = std::visit([&](auto& info) { return in.Bytes(&info, sizeof(info)); }, record.input);
+	bool input_read =
+	    std::visit([&](auto& info) { return in.Bytes(&info, sizeof(info)); }, record.input);
 	record.push_data_cursor = in.U32();
 	if (!input_read || !ReadSpecialization(in, record.specialization)) return false;
 	record.spirv_hash = in.U64();
@@ -369,10 +392,12 @@ bool ReadStage(Reader& in, StageRecord& record) {
 }
 
 void WritePipeline(Writer& out, const PipelineRecord& record) {
-	for (const auto key: record.vertex) out.U64(key);
+	for (const auto key: record.vertex)
+		out.U64(key);
 	out.U64(record.pixel);
 	out.U32(record.rendering.color_count);
-	for (const auto format: record.rendering.color_formats) out.U32(static_cast<uint32_t>(format));
+	for (const auto format: record.rendering.color_formats)
+		out.U32(static_cast<uint32_t>(format));
 	out.U32(static_cast<uint32_t>(record.rendering.depth_format));
 	out.U32(static_cast<uint32_t>(record.rendering.stencil_format));
 	out.U32(record.vertex_input.binding_count);
@@ -389,10 +414,12 @@ void WritePipeline(Writer& out, const PipelineRecord& record) {
 }
 
 bool ReadPipeline(Reader& in, PipelineRecord& record) {
-	for (auto& key: record.vertex) key = in.U64();
+	for (auto& key: record.vertex)
+		key = in.U64();
 	record.pixel                 = in.U64();
 	record.rendering.color_count = in.U32();
-	for (auto& format: record.rendering.color_formats) format = static_cast<vk::Format>(in.U32());
+	for (auto& format: record.rendering.color_formats)
+		format = static_cast<vk::Format>(in.U32());
 	record.rendering.depth_format   = static_cast<vk::Format>(in.U32());
 	record.rendering.stencil_format = static_cast<vk::Format>(in.U32());
 	const auto bindings             = in.U32();
@@ -412,7 +439,8 @@ bool ReadPipeline(Reader& in, PipelineRecord& record) {
 		record.vertex_input.attributes[i].offset  = in.U32();
 		record.vertex_input.attributes[i].binding = static_cast<uint8_t>(in.U32());
 	}
-	return in.Bytes(&record.static_params, sizeof(record.static_params)) && in.Ok() && record.vertex[0] != 0;
+	return in.Bytes(&record.static_params, sizeof(record.static_params)) && in.Ok() &&
+	       record.vertex[0] != 0;
 }
 
 void WriteTemplate(Writer& out, const TemplateRecord& record) {
@@ -424,12 +452,14 @@ void WriteTemplate(Writer& out, const TemplateRecord& record) {
 	out.Bytes(record.export_mapping.data(), record.export_mapping.size());
 	out.U32(static_cast<uint32_t>(record.colors.size()));
 	for (const auto& color: record.colors) {
-		for (const uint32_t value: {color.slot, color.format, color.guest_format, color.samples, uint32_t {color.mapping}}) {
+		for (const uint32_t value: {color.slot, color.format, color.guest_format, color.samples,
+		                            uint32_t {color.mapping}}) {
 			out.U32(value);
 		}
 	}
-	for (const uint32_t value: {record.depth_format, record.depth_samples, uint32_t {record.depth_bound},
-	                            uint32_t {record.depth_test}, record.topology, uint32_t {record.primitive_restart}}) {
+	for (const uint32_t value:
+	     {record.depth_format, record.depth_samples, uint32_t {record.depth_bound},
+	      uint32_t {record.depth_test}, record.topology, uint32_t {record.primitive_restart}}) {
 		out.U32(value);
 	}
 }
@@ -441,7 +471,8 @@ bool ReadBlock(Reader& in, std::vector<uint8_t>& block) {
 	if (!in.Ok() || size > (1u << 20u)) return false;
 	block.resize(size);
 	std::vector<uint32_t> packed(words);
-	for (auto& word: packed) word = in.U32();
+	for (auto& word: packed)
+		word = in.U32();
 	if (size != 0) std::memcpy(block.data(), packed.data(), size);
 	return in.Ok();
 }
@@ -450,8 +481,9 @@ bool ReadTemplate(Reader& in, TemplateRecord& record) {
 	record.pixel    = in.U64();
 	record.pipeline = in.U64();
 	std::vector<uint8_t> mapping;
-	if (!ReadBlock(in, record.context) || !ReadBlock(in, record.user_config) || !ReadBlock(in, record.pixel_regs) ||
-	    !ReadBlock(in, mapping) || mapping.size() != record.export_mapping.size()) {
+	if (!ReadBlock(in, record.context) || !ReadBlock(in, record.user_config) ||
+	    !ReadBlock(in, record.pixel_regs) || !ReadBlock(in, mapping) ||
+	    mapping.size() != record.export_mapping.size()) {
 		return false;
 	}
 	std::ranges::copy(mapping, record.export_mapping.begin());
@@ -488,11 +520,13 @@ size_t HeaderWords(std::string_view magic) {
 	return 1u + (magic.size() + 3u) / 4u + 1u + 2u + 2u;
 }
 
-bool CheckHeader(std::span<const uint32_t> words, std::string_view magic, uint32_t version, uint64_t& extra) {
+bool CheckHeader(std::span<const uint32_t> words, std::string_view magic, uint32_t version,
+                 uint64_t& extra) {
 	if (words.size() < HeaderWords(magic)) return false;
 	Reader      in(words.first(HeaderWords(magic)));
 	std::string read(magic.size(), '\0');
-	if (!in.Bytes(read.data(), read.size()) || read != magic || in.U32() != version || in.U64() != SchemaFingerprint()) {
+	if (!in.Bytes(read.data(), read.size()) || read != magic || in.U32() != version ||
+	    in.U64() != SchemaFingerprint()) {
 		return false;
 	}
 	extra = in.U64();
@@ -510,12 +544,15 @@ uint64_t CodeHash(std::span<const uint32_t> code, std::span<const uint32_t> back
 
 uint64_t SchemaFingerprint() {
 	static const uint64_t fingerprint = [] {
-		const auto text = fmt::format(
-		    "L{} V{} P{} C{} B{} I{} S{} R{} A{} SP{} RES{}", LayoutVersion, sizeof(ShaderVertexInputInfo),
-		    sizeof(ShaderPixelInputInfo), sizeof(ShaderComputeInputInfo),
-		    sizeof(ShaderRecompiler::IR::ResourceSpecialization::Buffer), sizeof(ShaderRecompiler::IR::ResourceSpecialization::Image),
-		    sizeof(ShaderRecompiler::IR::ResourceSpecialization::Sampler), sizeof(PipelineRenderingState),
-		    RENDER_COLOR_ATTACHMENTS_MAX, sizeof(PipelineStaticParameters), ShaderVertexInputInfo::RES_MAX);
+		const auto text =
+		    fmt::format("L{} V{} P{} C{} B{} I{} S{} R{} A{} SP{} RES{}", LayoutVersion,
+		                sizeof(ShaderVertexInputInfo), sizeof(ShaderPixelInputInfo),
+		                sizeof(ShaderComputeInputInfo),
+		                sizeof(ShaderRecompiler::IR::ResourceSpecialization::Buffer),
+		                sizeof(ShaderRecompiler::IR::ResourceSpecialization::Image),
+		                sizeof(ShaderRecompiler::IR::ResourceSpecialization::Sampler),
+		                sizeof(PipelineRenderingState), RENDER_COLOR_ATTACHMENTS_MAX,
+		                sizeof(PipelineStaticParameters), ShaderVertexInputInfo::RES_MAX);
 		return XXH3_64bits(text.data(), text.size());
 	}();
 	return fingerprint;
@@ -523,15 +560,17 @@ uint64_t SchemaFingerprint() {
 
 uint64_t Origin() {
 	static const uint64_t origin = [] {
-		// The switches that change a module's SPIR-V or its pipelines (a grep of the recompiler and pipeline code for
-		// getenv("KYTY_, 2026-10-29), and the options that do. Not every KYTY_ variable: the Yotei fork's lesson 4.1.
-		// The ctest precompile_env_guard reads this list: a new switch must be here or in its output-only list. Of the
-		// options only the debug dump changes SPIR-V (debug info); the shader log direction only logs.
+		// The switches that change a module's SPIR-V or its pipelines (a grep of the recompiler and
+		// pipeline code for getenv("KYTY_, 2026-10-29), and the options that do. Not every KYTY_
+		// variable: the Yotei fork's lesson 4.1. The ctest precompile_env_guard reads this list: a
+		// new switch must be here or in its output-only list. Of the options only the debug dump
+		// changes SPIR-V (debug info); the shader log direction only logs.
 		std::string text = KYTY_GIT_REVISION;
-		// KYTY_UPSTREAM_PATHS and KYTY_LEAN_PATHS (common/upstreamPaths.h) pick between upstream's and lean's code,
-		// some of it in the recompiler.
-		for (const char* name: {"KYTY_GPL", "KYTY_IMAGE_HEAP", "KYTY_IMAGE_FORMS", "KYTY_NULL_IMAGE_DIMS",
-		                         "KYTY_UPSTREAM_PATHS", "KYTY_LEAN_PATHS", "KYTY76_LDS_SYNC"}) {
+		// KYTY_UPSTREAM_PATHS and KYTY_LEAN_PATHS (common/upstreamPaths.h) pick between upstream's
+		// and lean's code, some of it in the recompiler.
+		for (const char* name:
+		     {"KYTY_GPL", "KYTY_IMAGE_HEAP", "KYTY_IMAGE_FORMS", "KYTY_NULL_IMAGE_DIMS",
+		      "KYTY_UPSTREAM_PATHS", "KYTY_LEAN_PATHS", "KYTY76_LDS_SYNC"}) {
 			const char* value = std::getenv(name);
 			text += fmt::format("|{}={}", name, value != nullptr ? value : "");
 		}
@@ -552,12 +591,19 @@ static InputInfo Cleared(const Info& input) {
 	copy.stage = {};
 	return copy;
 }
-InputInfo RecordedInput(const ShaderVertexInputInfo& input) { return Cleared(input); }
-InputInfo RecordedInput(const ShaderPixelInputInfo& input) { return Cleared(input); }
-InputInfo RecordedInput(const ShaderComputeInputInfo& input) { return Cleared(input); }
+InputInfo RecordedInput(const ShaderVertexInputInfo& input) {
+	return Cleared(input);
+}
+InputInfo RecordedInput(const ShaderPixelInputInfo& input) {
+	return Cleared(input);
+}
+InputInfo RecordedInput(const ShaderComputeInputInfo& input) {
+	return Cleared(input);
+}
 
-static void WriteStageKey(Writer& key, ShaderType stage, uint64_t shader_hash, uint32_t user_data_count, size_t code_size,
-                          size_t back_code_size, std::span<const uint32_t> static_key, uint32_t push_data_cursor,
+static void WriteStageKey(Writer& key, ShaderType stage, uint64_t shader_hash,
+                          uint32_t user_data_count, size_t code_size, size_t back_code_size,
+                          std::span<const uint32_t> static_key, uint32_t push_data_cursor,
                           const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
 	key.U32(static_cast<uint32_t>(stage));
 	key.U64(shader_hash);
@@ -569,12 +615,13 @@ static void WriteStageKey(Writer& key, ShaderType stage, uint64_t shader_hash, u
 	WriteSpecialization(key, specialization);
 }
 
-uint64_t StageKey(ShaderType stage, uint64_t shader_hash, uint32_t user_data_count, size_t code_size, size_t back_code_size,
-                  std::span<const uint32_t> static_key, uint32_t push_data_cursor,
+uint64_t StageKey(ShaderType stage, uint64_t shader_hash, uint32_t user_data_count,
+                  size_t code_size, size_t back_code_size, std::span<const uint32_t> static_key,
+                  uint32_t                                            push_data_cursor,
                   const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
 	Writer key;
-	WriteStageKey(key, stage, shader_hash, user_data_count, code_size, back_code_size, static_key, push_data_cursor,
-	              specialization);
+	WriteStageKey(key, stage, shader_hash, user_data_count, code_size, back_code_size, static_key,
+	              push_data_cursor, specialization);
 	const auto hash = XXH3_64bits(key.Data().data(), key.Data().size() * sizeof(uint32_t));
 	return hash != 0 ? hash : 1;
 }
@@ -583,11 +630,12 @@ uint64_t StageRecord::Key() const {
 	Writer                key;
 	std::vector<uint32_t> static_key;
 	std::visit([&](const auto& info) { BuildStageStaticKey(info, static_key); }, input);
-	WriteStageKey(key, stage, shader_hash, user_data_count, code.size(), back_code.size(), static_key, push_data_cursor,
-	              specialization);
+	WriteStageKey(key, stage, shader_hash, user_data_count, code.size(), back_code.size(),
+	              static_key, push_data_cursor, specialization);
 	if (!callees.empty()) {
 		key.U32(static_cast<uint32_t>(callees.size()));
-		for (const auto& callee: callees) key.U64(XXH3_64bits(callee.data(), callee.size() * sizeof(uint32_t)));
+		for (const auto& callee: callees)
+			key.U64(XXH3_64bits(callee.data(), callee.size() * sizeof(uint32_t)));
 	}
 	const auto hash = XXH3_64bits(key.Data().data(), key.Data().size() * sizeof(uint32_t));
 	return hash != 0 ? hash : 1;
@@ -608,23 +656,26 @@ uint64_t TemplateRecord::Key() const {
 
 void Journal::Dedupe() {
 	std::unordered_set<uint64_t> seen;
-	std::erase_if(stages, [&](const StageRecord& record) { return !seen.insert(record.Key()).second; });
+	std::erase_if(stages,
+	              [&](const StageRecord& record) { return !seen.insert(record.Key()).second; });
 	seen.clear();
-	std::erase_if(pipelines, [&](const PipelineRecord& record) { return !seen.insert(record.Key()).second; });
+	std::erase_if(pipelines,
+	              [&](const PipelineRecord& record) { return !seen.insert(record.Key()).second; });
 	seen.clear();
-	std::erase_if(templates, [&](const TemplateRecord& record) { return !seen.insert(record.Key()).second; });
+	std::erase_if(templates,
+	              [&](const TemplateRecord& record) { return !seen.insert(record.Key()).second; });
 }
 
-// A recorded stage in the variant this run draws with: the buffer table for a stage with buffers. Records of the
-// other variant are rewritten (the shipped hints are recorded in the normal one), and
-// the pipeline and template records that name them follow the new keys.
+// A recorded stage in the variant this run draws with: the buffer table for a stage with buffers.
+// Records of the other variant are rewritten (the shipped hints are recorded in the normal one),
+// and the pipeline and template records that name them follow the new keys.
 bool MigrateBufferTable(Journal& journal) {
 	// Old stage key -> its key in this run's variant, for the stages that moved.
 	std::unordered_map<uint64_t, uint64_t> keys;
 	for (auto& record: journal.stages) {
 		const bool want = !record.specialization.buffers.empty();
 		if (record.specialization.buffer_table == want) continue;
-		const auto key                    = record.Key();
+		const auto key                     = record.Key();
 		record.specialization.buffer_table = want;
 		record.spirv_hash                  = 0;
 		record.origin                      = 0; // no recorded translation to check it against
@@ -638,7 +689,8 @@ bool MigrateBufferTable(Journal& journal) {
 	std::unordered_map<uint64_t, uint64_t> pipeline_keys;
 	for (auto& record: journal.pipelines) {
 		const auto key = record.Key();
-		for (auto& stage: record.vertex) stage = remap(stage);
+		for (auto& stage: record.vertex)
+			stage = remap(stage);
 		record.pixel       = remap(record.pixel);
 		pipeline_keys[key] = record.Key();
 	}
@@ -656,45 +708,47 @@ Journal ReadJournal(const std::filesystem::path& path, uint64_t device) {
 	Journal               journal;
 	std::vector<uint32_t> words;
 	if (!ReadWords(path, words, journal.torn)) return journal;
-	journal.found  = true;
+	journal.found         = true;
 	uint64_t found_device = 0;
-	if (!CheckHeader(words, JournalMagic, JournalVersion, found_device) || (device != 0 && found_device != device)) {
+	if (!CheckHeader(words, JournalMagic, JournalVersion, found_device) ||
+	    (device != 0 && found_device != device)) {
 		journal.foreign = true;
 		return journal;
 	}
-	ForEachFrame(words, HeaderWords(JournalMagic), journal.rejected, journal.torn, [&](std::span<const uint32_t> payload) {
-		Reader     in(payload);
-		const auto tag = in.U32();
-		if (tag == TagStage || tag == TagStageCalls) {
-			StageRecord record;
-			bool        ok = ReadStage(in, record);
-			if (ok && tag == TagStageCalls) {
-				const auto count = in.U32();
-				ok               = in.Ok() && count != 0 && count <= 64;
-				for (uint32_t i = 0; ok && i < count; i++) {
-					record.callees.push_back(in.Words());
-					ok = in.Ok() && !record.callees.back().empty();
-				}
-			}
-			if (ok && in.Done()) {
-				journal.stages.push_back(std::move(record));
-				return;
-			}
-		} else if (tag == TagPipeline) {
-			PipelineRecord record;
-			if (ReadPipeline(in, record) && in.Done()) {
-				journal.pipelines.push_back(record);
-				return;
-			}
-		} else if (tag == TagTemplate) {
-			TemplateRecord record;
-			if (ReadTemplate(in, record) && in.Done()) {
-				journal.templates.push_back(std::move(record));
-				return;
-			}
-		}
-		journal.rejected++;
-	});
+	ForEachFrame(words, HeaderWords(JournalMagic), journal.rejected, journal.torn,
+	             [&](std::span<const uint32_t> payload) {
+		             Reader     in(payload);
+		             const auto tag = in.U32();
+		             if (tag == TagStage || tag == TagStageCalls) {
+			             StageRecord record;
+			             bool        ok = ReadStage(in, record);
+			             if (ok && tag == TagStageCalls) {
+				             const auto count = in.U32();
+				             ok               = in.Ok() && count != 0 && count <= 64;
+				             for (uint32_t i = 0; ok && i < count; i++) {
+					             record.callees.push_back(in.Words());
+					             ok = in.Ok() && !record.callees.back().empty();
+				             }
+			             }
+			             if (ok && in.Done()) {
+				             journal.stages.push_back(std::move(record));
+				             return;
+			             }
+		             } else if (tag == TagPipeline) {
+			             PipelineRecord record;
+			             if (ReadPipeline(in, record) && in.Done()) {
+				             journal.pipelines.push_back(record);
+				             return;
+			             }
+		             } else if (tag == TagTemplate) {
+			             TemplateRecord record;
+			             if (ReadTemplate(in, record) && in.Done()) {
+				             journal.templates.push_back(std::move(record));
+				             return;
+			             }
+		             }
+		             journal.rejected++;
+	             });
 	return journal;
 }
 
@@ -725,7 +779,8 @@ bool WriteJournal(const std::filesystem::path& path, uint64_t device, const Jour
 	return WriteWordsAtomically(path, file.Data());
 }
 
-bool JournalWriter::Open(const std::filesystem::path& path, uint64_t device, const Journal& journal, bool rewrite) {
+bool JournalWriter::Open(const std::filesystem::path& path, uint64_t device, const Journal& journal,
+                         bool rewrite) {
 	std::lock_guard lock(m_mutex);
 	std::error_code error;
 	if (!rewrite && std::filesystem::exists(path, error)) {
@@ -742,7 +797,8 @@ void JournalWriter::Write(std::span<const uint32_t> payload) {
 	Frame(frame, payload);
 	std::lock_guard lock(m_mutex);
 	if (!m_file.is_open()) return;
-	m_file.write(reinterpret_cast<const char*>(frame.Data().data()), static_cast<std::streamsize>(frame.Data().size() * 4u));
+	m_file.write(reinterpret_cast<const char*>(frame.Data().data()),
+	             static_cast<std::streamsize>(frame.Data().size() * 4u));
 	m_file.flush();
 }
 
@@ -775,8 +831,9 @@ uint64_t FooterHash(std::span<const uint8_t> block) {
 
 namespace {
 
-// A block of code in the game's files. footer: the hash of the footer the block ends in; 0 for a program the shader
-// map trimmed (upstream ae67e2db: code and literal buffer), which ends where its metadata starts, before the footer.
+// A block of code in the game's files. footer: the hash of the footer the block ends in; 0 for a
+// program the shader map trimmed (upstream ae67e2db: code and literal buffer), which ends where its
+// metadata starts, before the footer.
 struct HintCode {
 	uint32_t bytes  = 0;
 	uint64_t footer = 0;
@@ -785,8 +842,9 @@ struct HintCode {
 
 HintCode MakeHintCode(std::span<const uint32_t> code) {
 	const auto bytes = AsBytes(code);
-	return {.bytes = static_cast<uint32_t>(bytes.size()), .footer = FooterHash(bytes),
-	        .hash = XXH3_64bits(bytes.data(), bytes.size())};
+	return {.bytes  = static_cast<uint32_t>(bytes.size()),
+	        .footer = FooterHash(bytes),
+	        .hash   = XXH3_64bits(bytes.data(), bytes.size())};
 }
 
 void WriteHintCode(Writer& out, const HintCode& code) {
@@ -805,7 +863,8 @@ HintCode ReadHintCode(Reader& in) {
 
 } // namespace
 
-ExportResult ExportHints(const Journal& journal, const HintsInfo& info, const std::filesystem::path& path) {
+ExportResult ExportHints(const Journal& journal, const HintsInfo& info,
+                         const std::filesystem::path& path) {
 	ExportResult result;
 	Writer       file;
 	file.Data() = Header(HintsMagic, HintsVersion, 0);
@@ -821,7 +880,8 @@ ExportResult ExportHints(const Journal& journal, const HintsInfo& info, const st
 		const auto code = MakeHintCode(record.code);
 		const auto back = record.back_code.empty() ? HintCode {} : MakeHintCode(record.back_code);
 		std::vector<HintCode> callees;
-		for (const auto& callee: record.callees) callees.push_back(MakeHintCode(callee));
+		for (const auto& callee: record.callees)
+			callees.push_back(MakeHintCode(callee));
 		if (code.footer == 0) result.no_footer++;
 		Writer payload;
 		payload.U32(callees.empty() ? TagHintStage : TagHintStageCalls);
@@ -829,7 +889,8 @@ ExportResult ExportHints(const Journal& journal, const HintsInfo& info, const st
 		WriteHintCode(payload, back);
 		if (!callees.empty()) {
 			payload.U32(static_cast<uint32_t>(callees.size()));
-			for (const auto& callee: callees) WriteHintCode(payload, callee);
+			for (const auto& callee: callees)
+				WriteHintCode(payload, callee);
 		}
 		WriteStage(payload, record, false);
 		Frame(file, payload.Data());
@@ -837,9 +898,11 @@ ExportResult ExportHints(const Journal& journal, const HintsInfo& info, const st
 		result.stages++;
 	}
 	for (const auto& record: journal.pipelines) {
-		const bool resolved = exported.contains(record.vertex[0]) &&
-		                      std::ranges::all_of(record.vertex, [&](uint64_t key) { return key == 0 || exported.contains(key); }) &&
-		                      (record.pixel == 0 || exported.contains(record.pixel));
+		const bool resolved =
+		    exported.contains(record.vertex[0]) &&
+		    std::ranges::all_of(record.vertex,
+		                        [&](uint64_t key) { return key == 0 || exported.contains(key); }) &&
+		    (record.pixel == 0 || exported.contains(record.pixel));
 		if (!resolved) continue;
 		Writer payload;
 		payload.U32(TagPipeline);
@@ -853,8 +916,8 @@ ExportResult ExportHints(const Journal& journal, const HintsInfo& info, const st
 
 namespace {
 
-// The files of a game folder in the order an import reads them: eboot.bin, Marvel's Wolverine's material archives
-// (where the rest of its shaders are), then every other file, smallest first.
+// The files of a game folder in the order an import reads them: eboot.bin, Marvel's Wolverine's
+// material archives (where the rest of its shaders are), then every other file, smallest first.
 std::vector<std::filesystem::path> ScanOrder(const std::filesystem::path& game_dir) {
 	std::vector<std::pair<int, std::pair<uintmax_t, std::filesystem::path>>> files;
 	const auto rank_of = [](const std::string& name) {
@@ -878,23 +941,28 @@ std::vector<std::filesystem::path> ScanOrder(const std::filesystem::path& game_d
 		}
 		std::ranges::sort(files);
 		std::vector<std::filesystem::path> order;
-		for (auto& [rank, file]: files) order.push_back(std::move(file.second));
+		for (auto& [rank, file]: files)
+			order.push_back(std::move(file.second));
 		return order;
 	}
 	std::error_code error;
 	for (auto it = std::filesystem::recursive_directory_iterator(
-	         game_dir, std::filesystem::directory_options::follow_directory_symlink |
-	                       std::filesystem::directory_options::skip_permission_denied,
+	         game_dir,
+	         std::filesystem::directory_options::follow_directory_symlink |
+	             std::filesystem::directory_options::skip_permission_denied,
 	         error);
 	     !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
 		if (!it->is_regular_file(error)) continue;
 		const auto name = it->path().filename().string();
-		const int  rank = name == "eboot.bin" ? 0 : (name == "material" || name == "materialgraph") ? 1 : 2;
+		const int  rank = name == "eboot.bin"                               ? 0
+		                  : (name == "material" || name == "materialgraph") ? 1
+		                                                                    : 2;
 		files.push_back({rank, {it->file_size(error), it->path()}});
 	}
 	std::ranges::sort(files);
 	std::vector<std::filesystem::path> order;
-	for (auto& [rank, file]: files) order.push_back(std::move(file.second));
+	for (auto& [rank, file]: files)
+		order.push_back(std::move(file.second));
 	return order;
 }
 
@@ -912,7 +980,7 @@ std::filesystem::path ShippedHints(const std::string& title_id) {
 	const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", link_error);
 	if (link_error) return {};
 #endif
-	auto path = exe.parent_path() / "hints" / (title_id + ".kyhints");
+	auto            path = exe.parent_path() / "hints" / (title_id + ".kyhints");
 	std::error_code error;
 	return std::filesystem::is_regular_file(path, error) ? path : std::filesystem::path {};
 }
@@ -926,13 +994,13 @@ std::string HintsStamp(const std::filesystem::path& path) {
 	return fmt::format("{}:{}", size, time.time_since_epoch().count());
 }
 
-ImportResult ImportHints(const std::filesystem::path& path, const std::filesystem::path& game_dir, const HintsInfo& info,
-                         const std::function<void(StageRecord&)>& adjust,
+ImportResult ImportHints(const std::filesystem::path& path, const std::filesystem::path& game_dir,
+                         const HintsInfo& info, const std::function<void(StageRecord&)>& adjust,
                          const std::function<void(uint64_t done, uint64_t total)>& progress) {
 	ImportResult          result;
 	const auto            start = std::chrono::steady_clock::now();
 	std::vector<uint32_t> words;
-	bool                  torn = false;
+	bool                  torn  = false;
 	uint64_t              extra = 0;
 	if (!ReadWords(path, words, torn)) {
 		result.reason = "unreadable";
@@ -951,34 +1019,38 @@ ImportResult ImportHints(const std::filesystem::path& path, const std::filesyste
 	std::vector<PipelineRecord> pipelines;
 	HintsInfo                   file_info;
 	uint32_t                    rejected = 0;
-	ForEachFrame(words, HeaderWords(HintsMagic), rejected, torn, [&](std::span<const uint32_t> payload) {
-		Reader     in(payload);
-		const auto tag = in.U32();
-		if (tag == TagHintInfo) {
-			file_info.title_id    = in.Text();
-			file_info.app_version = in.Text();
-		} else if (tag == TagHintStage || tag == TagHintStageCalls) {
-			Hint hint;
-			hint.code = ReadHintCode(in);
-			hint.back = ReadHintCode(in);
-			if (tag == TagHintStageCalls) {
-				const auto count = in.U32();
-				if (!in.Ok() || count == 0 || count > 64) return;
-				for (uint32_t i = 0; i < count; i++) hint.callees.push_back(ReadHintCode(in));
-			}
-			if (ReadStage(in, hint.record) && in.Done()) hints.push_back(std::move(hint));
-		} else if (tag == TagPipeline) {
-			PipelineRecord record;
-			if (ReadPipeline(in, record) && in.Done()) pipelines.push_back(record);
-		}
-	});
-	if (!file_info.title_id.empty() && !info.title_id.empty() && file_info.title_id != info.title_id) {
+	ForEachFrame(words, HeaderWords(HintsMagic), rejected, torn,
+	             [&](std::span<const uint32_t> payload) {
+		             Reader     in(payload);
+		             const auto tag = in.U32();
+		             if (tag == TagHintInfo) {
+			             file_info.title_id    = in.Text();
+			             file_info.app_version = in.Text();
+		             } else if (tag == TagHintStage || tag == TagHintStageCalls) {
+			             Hint hint;
+			             hint.code = ReadHintCode(in);
+			             hint.back = ReadHintCode(in);
+			             if (tag == TagHintStageCalls) {
+				             const auto count = in.U32();
+				             if (!in.Ok() || count == 0 || count > 64) return;
+				             for (uint32_t i = 0; i < count; i++)
+					             hint.callees.push_back(ReadHintCode(in));
+			             }
+			             if (ReadStage(in, hint.record) && in.Done())
+				             hints.push_back(std::move(hint));
+		             } else if (tag == TagPipeline) {
+			             PipelineRecord record;
+			             if (ReadPipeline(in, record) && in.Done()) pipelines.push_back(record);
+		             }
+	             });
+	if (!file_info.title_id.empty() && !info.title_id.empty() &&
+	    file_info.title_id != info.title_id) {
 		result.reason = "other_game";
 		return result;
 	}
 
-	// Footer hash -> (bytes, block hash) of each block wanted that ends in its footer; the programs wanted, by hash, and
-	// their sizes; the blocks found, by block hash.
+	// Footer hash -> (bytes, block hash) of each block wanted that ends in its footer; the programs
+	// wanted, by hash, and their sizes; the blocks found, by block hash.
 	std::unordered_multimap<uint64_t, std::pair<uint32_t, uint64_t>> wanted;
 	std::unordered_set<uint64_t>                                     programs;
 	std::unordered_set<uint32_t>                                     program_bytes;
@@ -989,7 +1061,8 @@ ImportResult ImportHints(const std::filesystem::path& path, const std::filesyste
 		std::vector<HintCode> blocks {hint.code, hint.back};
 		blocks.insert(blocks.end(), hint.callees.begin(), hint.callees.end());
 		for (const auto& code: blocks) {
-			if (code.bytes == 0 || code.bytes % 4u != 0 || !distinct.insert(code.hash).second) continue;
+			if (code.bytes == 0 || code.bytes % 4u != 0 || !distinct.insert(code.hash).second)
+				continue;
 			if (code.footer != 0) {
 				wanted.emplace(code.footer, std::make_pair(code.bytes, code.hash));
 			} else {
@@ -999,13 +1072,14 @@ ImportResult ImportHints(const std::filesystem::path& path, const std::filesyste
 			max_bytes = std::max<size_t>(max_bytes, code.bytes);
 		}
 	}
-	// A program's footer gives its size and its metadata's (ShaderProgramSize): code, literal buffer, metadata and
-	// footer, each of the first three from a 16-byte boundary. All 14,586 Marvel's Wolverine binaries are laid out so.
+	// A program's footer gives its size and its metadata's (ShaderProgramSize): code, literal
+	// buffer, metadata and footer, each of the first three from a 16-byte boundary. All 14,586
+	// Marvel's Wolverine binaries are laid out so.
 	constexpr size_t ProgramMetadataMax = 1u << 20u; // the metadata a chunk's kept tail allows for
-	const auto       align16            = [](uint64_t value) { return (value + 15u) & ~uint64_t {15u}; };
-	const auto files   = ScanOrder(game_dir);
-	const bool archive = Common::IsArchivePath(game_dir);
-	uint64_t   total   = 0;
+	const auto       align16 = [](uint64_t value) { return (value + 15u) & ~uint64_t {15u}; };
+	const auto       files   = ScanOrder(game_dir);
+	const bool       archive = Common::IsArchivePath(game_dir);
+	uint64_t         total   = 0;
 	for (const auto& file: files) {
 		if (archive) {
 			total += Common::File::Size(file);
@@ -1014,10 +1088,10 @@ ImportResult ImportHints(const std::filesystem::path& path, const std::filesyste
 		std::error_code error;
 		total += std::filesystem::file_size(file, error);
 	}
-	constexpr size_t Chunk   = 64u << 20u;
-	const size_t     overlap = max_bytes + FooterBytes + (programs.empty() ? 0u : ProgramMetadataMax);
+	constexpr size_t Chunk = 64u << 20u;
+	const size_t overlap   = max_bytes + FooterBytes + (programs.empty() ? 0u : ProgramMetadataMax);
 	std::vector<uint8_t> buffer;
-	const auto*                              marker = reinterpret_cast<const uint8_t*>(FooterMarker.data());
+	const auto*          marker = reinterpret_cast<const uint8_t*>(FooterMarker.data());
 	const std::boyer_moore_horspool_searcher searcher(marker, marker + FooterMarker.size());
 	for (const auto& file: files) {
 		if (found.size() == distinct.size()) break;
@@ -1037,7 +1111,8 @@ ImportResult ImportHints(const std::filesystem::path& path, const std::filesyste
 				archived.Read(buffer.data() + kept, static_cast<uint32_t>(Chunk), &got);
 				read = got;
 			} else {
-				stream.read(reinterpret_cast<char*>(buffer.data() + kept), static_cast<std::streamsize>(Chunk));
+				stream.read(reinterpret_cast<char*>(buffer.data() + kept),
+				            static_cast<std::streamsize>(Chunk));
 				read = static_cast<size_t>(stream.gcount());
 			}
 			buffer.resize(kept + read);
@@ -1045,9 +1120,10 @@ ImportResult ImportHints(const std::filesystem::path& path, const std::filesyste
 			if (progress) progress(result.bytes_read, total);
 			const auto* begin = buffer.data();
 			const auto* end   = buffer.data() + buffer.size();
-			for (auto at = std::search(begin, end, searcher); at != end; at = std::search(at + 1, end, searcher)) {
+			for (auto at = std::search(begin, end, searcher); at != end;
+			     at      = std::search(at + 1, end, searcher)) {
 				if (static_cast<size_t>(end - at) < FooterBytes) break;
-				const auto footer = XXH3_64bits(at, FooterBytes) | 1u;
+				const auto footer    = XXH3_64bits(at, FooterBytes) | 1u;
 				const auto block_end = static_cast<size_t>(at - begin) + FooterBytes;
 				for (auto [it, last] = wanted.equal_range(footer); it != last; ++it) {
 					const auto [bytes, hash] = it->second;
@@ -1063,8 +1139,9 @@ ImportResult ImportHints(const std::filesystem::path& path, const std::filesyste
 					std::memcpy(words.data(), at, FooterBytes);
 					const auto bytes = align16(words[5]) + words[6];
 					const auto whole = align16(bytes) + align16(words[7]) + FooterBytes;
-					if (words[4] == 1u && words[5] != 0u && bytes % 4u == 0 && words[7] <= ProgramMetadataMax &&
-					    whole <= block_end && program_bytes.contains(static_cast<uint32_t>(bytes))) {
+					if (words[4] == 1u && words[5] != 0u && bytes % 4u == 0 &&
+					    words[7] <= ProgramMetadataMax && whole <= block_end &&
+					    program_bytes.contains(static_cast<uint32_t>(bytes))) {
 						const auto* block = begin + (block_end - whole);
 						const auto  hash  = XXH3_64bits(block, bytes);
 						if (programs.contains(hash) && !found.contains(hash)) {
@@ -1077,11 +1154,13 @@ ImportResult ImportHints(const std::filesystem::path& path, const std::filesyste
 			}
 			if (read < Chunk || found.size() == distinct.size()) break;
 			// The tail stays: a block that ends in the next chunk starts within it.
-			if (buffer.size() > overlap) buffer.erase(buffer.begin(), buffer.end() - static_cast<ptrdiff_t>(overlap));
+			if (buffer.size() > overlap)
+				buffer.erase(buffer.begin(), buffer.end() - static_cast<ptrdiff_t>(overlap));
 		}
 	}
 
-	std::unordered_map<uint64_t, uint64_t> renamed; // a hint's stage key -> the restored record's (adjust may change it)
+	std::unordered_map<uint64_t, uint64_t>
+	    renamed; // a hint's stage key -> the restored record's (adjust may change it)
 	for (auto& hint: hints) {
 		const auto code = found.find(hint.code.hash);
 		const auto back = hint.back.bytes == 0 ? found.end() : found.find(hint.back.hash);
@@ -1089,7 +1168,7 @@ ImportResult ImportHints(const std::filesystem::path& path, const std::filesyste
 			result.missing++;
 			continue;
 		}
-		auto& record = hint.record;
+		auto& record        = hint.record;
 		bool  callees_found = true;
 		for (const auto& callee: hint.callees) {
 			const auto block = found.find(callee.hash);
@@ -1100,7 +1179,7 @@ ImportResult ImportHints(const std::filesystem::path& path, const std::filesyste
 			result.missing++;
 			continue;
 		}
-		record.code  = code->second;
+		record.code = code->second;
 		if (back != found.end()) record.back_code = back->second;
 		if (CodeHash(record.code, record.back_code) != record.shader_hash) {
 			result.missing++;
@@ -1128,8 +1207,9 @@ ImportResult ImportHints(const std::filesystem::path& path, const std::filesyste
 		result.pipelines++;
 	}
 	result.journal.Dedupe();
-	result.ok      = true;
-	result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+	result.ok = true;
+	result.seconds =
+	    std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 	return result;
 }
 
@@ -1138,7 +1218,8 @@ uint64_t WarmList::Entry(uint64_t key, bool graphics) {
 	return XXH3_64bits(words, sizeof(words));
 }
 
-void WarmList::Load(const std::filesystem::path& path, const std::string& signature, uint64_t cache_bytes) {
+void WarmList::Load(const std::filesystem::path& path, const std::string& signature,
+                    uint64_t cache_bytes) {
 	std::lock_guard lock(m_mutex);
 	m_path      = path;
 	m_signature = signature;
@@ -1147,7 +1228,8 @@ void WarmList::Load(const std::filesystem::path& path, const std::string& signat
 	std::vector<uint32_t> words;
 	bool                  torn = false;
 	if (cache_bytes == 0 || !ReadWords(path, words, torn) || torn || words.size() < 2u) return;
-	const auto hash = static_cast<uint64_t>(words[words.size() - 2u]) | (static_cast<uint64_t>(words.back()) << 32u);
+	const auto hash = static_cast<uint64_t>(words[words.size() - 2u]) |
+	                  (static_cast<uint64_t>(words.back()) << 32u);
 	if (XXH3_64bits(words.data(), (words.size() - 2u) * 4u) != hash) return;
 	Reader      in(std::span(words).first(words.size() - 2u));
 	std::string magic(WarmMagic.size(), '\0');
@@ -1155,7 +1237,8 @@ void WarmList::Load(const std::filesystem::path& path, const std::string& signat
 	    in.Text() != signature) {
 		return;
 	}
-	// The cache shrank since: another run started it over, and the entries no longer say what it holds.
+	// The cache shrank since: another run started it over, and the entries no longer say what it
+	// holds.
 	if (in.U64() > cache_bytes) return;
 	const auto sections = in.U32();
 	for (uint32_t i = 0; in.Ok() && i < sections; i++) {
@@ -1163,7 +1246,8 @@ void WarmList::Load(const std::filesystem::path& path, const std::string& signat
 		const auto count  = in.U64();
 		if (!in.Ok() || count > words.size()) return;
 		std::vector<uint64_t> entries(count);
-		for (auto& entry: entries) entry = in.U64();
+		for (auto& entry: entries)
+			entry = in.U64();
 		if (!in.Ok()) return;
 		if (origin == Origin()) {
 			m_saved.insert(entries.begin(), entries.end());
@@ -1204,11 +1288,13 @@ void WarmList::Commit(std::vector<uint64_t> entries, bool written, uint64_t cach
 	file.U32(static_cast<uint32_t>(1u + m_older.size()));
 	file.U64(Origin());
 	file.U64(m_saved.size());
-	for (const auto entry: m_saved) file.U64(entry);
+	for (const auto entry: m_saved)
+		file.U64(entry);
 	for (const auto& [origin, older]: m_older) {
 		file.U64(origin);
 		file.U64(older.size());
-		for (const auto entry: older) file.U64(entry);
+		for (const auto entry: older)
+			file.U64(entry);
 	}
 	file.U64(XXH3_64bits(file.Data().data(), file.Data().size() * 4u));
 	WriteWordsAtomically(m_path, file.Data());
@@ -1224,10 +1310,12 @@ void LowerCurrentThreadPriority() {
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 }
 void* CurrentThreadHandle() {
-	return OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, GetCurrentThreadId());
+	return OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE,
+	                  GetCurrentThreadId());
 }
 void SetThreadPriorityNormal(void* handle, bool normal) {
-	if (handle != nullptr) SetThreadPriority(handle, normal ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
+	if (handle != nullptr)
+		SetThreadPriority(handle, normal ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
 }
 void CloseThreadHandle(void* handle) {
 	if (handle != nullptr) CloseHandle(handle);
@@ -1240,7 +1328,8 @@ void* CurrentThreadHandle() {
 	return reinterpret_cast<void*>(static_cast<intptr_t>(syscall(SYS_gettid)));
 }
 void SetThreadPriorityNormal(void* handle, bool normal) {
-	setpriority(PRIO_PROCESS, static_cast<id_t>(reinterpret_cast<intptr_t>(handle)), normal ? 0 : 5);
+	setpriority(PRIO_PROCESS, static_cast<id_t>(reinterpret_cast<intptr_t>(handle)),
+	            normal ? 0 : 5);
 }
 void CloseThreadHandle(void* /*handle*/) {}
 #else
@@ -1273,25 +1362,29 @@ std::vector<std::pair<uint64_t, uint64_t>> ReadKeyLines(const std::filesystem::p
 	std::ifstream                              file(path);
 	std::string                                origin, key;
 	while (file >> origin >> key) {
-		lines.emplace_back(std::strtoull(origin.c_str(), nullptr, 16), std::strtoull(key.c_str(), nullptr, 16));
+		lines.emplace_back(std::strtoull(origin.c_str(), nullptr, 16),
+		                   std::strtoull(key.c_str(), nullptr, 16));
 	}
 	return lines;
 }
 
 } // namespace
 
-std::unordered_set<uint64_t> LoadSuspects(const std::filesystem::path& inflight, const std::filesystem::path& suspects) {
+std::unordered_set<uint64_t> LoadSuspects(const std::filesystem::path& inflight,
+                                          const std::filesystem::path& suspects) {
 	auto left = ReadKeyLines(inflight);
 	if (!left.empty()) {
 		std::ofstream file(suspects, std::ios::app);
 		for (const auto& [origin, key]: left) {
 			file << fmt::format("{:016x} {:016x}\n", origin, key);
-			Log::WriteToConsoleAndLog(fmt::format("SHADER_PRECOMPILE suspect {:016x}: a run ended while it compiled\n", key));
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "SHADER_PRECOMPILE suspect {:016x}: a run ended while it compiled\n", key));
 		}
 	}
 	std::error_code error;
 	std::filesystem::remove(inflight, error);
-	// One end of a run proves little: every other job in flight is listed with the one that crashed.
+	// One end of a run proves little: every other job in flight is listed with the one that
+	// crashed.
 	std::unordered_map<uint64_t, uint32_t> ends;
 	std::unordered_set<uint64_t>           keys;
 	for (const auto& [origin, key]: ReadKeyLines(suspects)) {
@@ -1316,19 +1409,23 @@ static void DropCode(StageRecord& record) {
 	std::vector<std::vector<uint32_t>>().swap(record.callees);
 }
 
-// Options::predict_volume_pixels: a pixel record's specialization as a later draw of the shader may want it. The game
-// binds a plain 2D image and an empty buffer, and later a 3D image and a buffer of stride 4 (a guess at what it is: a
-// placeholder swapped for a real volume texture). False: not a record of that form.
+// Options::predict_volume_pixels: a pixel record's specialization as a later draw of the shader may
+// want it. The game binds a plain 2D image and an empty buffer, and later a 3D image and a buffer
+// of stride 4 (a guess at what it is: a placeholder swapped for a real volume texture). False: not
+// a record of that form.
 static bool PredictVolumeForm(ShaderRecompiler::IR::ResourceSpecialization& specialization) {
 	using Image = ShaderRecompiler::IR::ResourceSpecialization::Image;
 	if (specialization.buffers.empty()) return false;
 	auto& buffer = specialization.buffers.back();
 	if (buffer.packed_stride != 0 || !buffer.zero_stride_oob || !buffer.scalar_empty) return false;
 	const Image plain {};
-	for (auto image = specialization.images.rbegin(); image != specialization.images.rend(); ++image) {
+	for (auto image = specialization.images.rbegin(); image != specialization.images.rend();
+	     ++image) {
 		if (image->numeric_class != decltype(Image::numeric_class)::Float ||
-		    image->dimension != decltype(Image::dimension)::Dim2D || image->mip_count != plain.mip_count ||
-		    image->conversion_format != plain.conversion_format || image->shader_swizzle != plain.shader_swizzle ||
+		    image->dimension != decltype(Image::dimension)::Dim2D ||
+		    image->mip_count != plain.mip_count ||
+		    image->conversion_format != plain.conversion_format ||
+		    image->shader_swizzle != plain.shader_swizzle ||
 		    image->indirect_root != plain.indirect_root) {
 			continue;
 		}
@@ -1349,22 +1446,25 @@ Precompiler::Precompiler(Compiler& compiler, Options options, Journal journal, c
 	}
 	const auto add = [&](Job job) {
 		if (m_options.suspects.contains(job.key) ||
-		    std::ranges::any_of(job.stages, [&](uint64_t key) { return key != 0 && m_options.suspects.contains(key); })) {
+		    std::ranges::any_of(job.stages, [&](uint64_t key) {
+			    return key != 0 && m_options.suspects.contains(key);
+		    })) {
 			m_progress.suspects++;
 			return;
 		}
 		if (warm != nullptr && warm->Contains(job.key, job.graphics)) {
 			m_progress.warm++;
 			if (job.paired || !m_options.reuse || m_options.only) return;
-			// A warm pipeline is a driver-cache hit: created only to be handed over to the GPU thread.
+			// A warm pipeline is a driver-cache hit: created only to be handed over to the GPU
+			// thread.
 			job.create = m_options.hand_over;
 		}
 		if (!m_by_key.try_emplace(job.key, m_jobs.size()).second) return;
 		job.table = job.graphics && std::ranges::any_of(job.stages, [&](uint64_t key) {
-			if (key == 0) return false;
-			const auto* record = m_stages[key].record;
-			return record != nullptr && record->specialization.buffer_table;
-		});
+			            if (key == 0) return false;
+			            const auto* record = m_stages[key].record;
+			            return record != nullptr && record->specialization.buffer_table;
+		            });
 		for (const auto key: job.stages) {
 			if (key == 0) continue;
 			auto& stage = m_stages[key];
@@ -1375,8 +1475,9 @@ Precompiler::Precompiler(Compiler& compiler, Options options, Journal journal, c
 		if (job.paired) m_progress.paired++;
 		m_jobs.push_back(job);
 	};
-	// Compute records and graphics pipelines, each list in journal order (the order a run first needed them),
-	// interleaved in proportion: the jobs done then approximate the share of time spent.
+	// Compute records and graphics pipelines, each list in journal order (the order a run first
+	// needed them), interleaved in proportion: the jobs done then approximate the share of time
+	// spent.
 	std::vector<Job> compute, graphics;
 	for (const auto& record: m_journal.stages) {
 		if (record.stage != ShaderType::Compute || record.code.empty()) continue;
@@ -1385,22 +1486,28 @@ Precompiler::Precompiler(Compiler& compiler, Options options, Journal journal, c
 	}
 	uint32_t unresolved = 0;
 	for (const auto& record: m_journal.pipelines) {
-		const std::array<uint64_t, 4> stages {record.vertex[0], record.vertex[1], record.vertex[2], record.pixel};
-		if (std::ranges::any_of(stages, [&](uint64_t key) { return key != 0 && !m_stages.contains(key); })) {
+		const std::array<uint64_t, 4> stages {record.vertex[0], record.vertex[1], record.vertex[2],
+		                                      record.pixel};
+		if (std::ranges::any_of(
+		        stages, [&](uint64_t key) { return key != 0 && !m_stages.contains(key); })) {
 			unresolved++;
 			continue;
 		}
-		graphics.push_back({.key = record.Key(), .graphics = true, .pipeline = &record, .stages = stages});
+		graphics.push_back(
+		    {.key = record.Key(), .graphics = true, .pipeline = &record, .stages = stages});
 	}
-	// Pairing: a recorded pipeline of a vertex shader in Options::pair_vertex_shaders, with each other vertex record set
-	// recorded for that shader in the same state. Such a shader's records differ in specialization, push cursor and
-	// indirect draw (Marvel's Wolverine's b1b8b8b4ce99b497: 10 of them): one program, so the pixel stage's inputs are the
-	// ones it was recorded with. A run's new pipelines of recorded parts were mostly such swaps (session 14).
+	// Pairing: a recorded pipeline of a vertex shader in Options::pair_vertex_shaders, with each
+	// other vertex record set recorded for that shader in the same state. Such a shader's records
+	// differ in specialization, push cursor and indirect draw (Marvel's Wolverine's
+	// b1b8b8b4ce99b497: 10 of them): one program, so the pixel stage's inputs are the ones it was
+	// recorded with. A run's new pipelines of recorded parts were mostly such swaps (session 14).
 	std::vector<Job> paired;
 	if (!m_options.pair_vertex_shaders.empty()) {
 		const auto shader_of = [&](const PipelineRecord& record) {
 			const auto found = m_stages.find(record.vertex[0]);
-			return found != m_stages.end() && found->second.record != nullptr ? found->second.record->shader_hash : 0;
+			return found != m_stages.end() && found->second.record != nullptr
+			           ? found->second.record->shader_hash
+			           : 0;
 		};
 		const auto state_of = [](PipelineRecord record) {
 			record.vertex = {};
@@ -1408,8 +1515,9 @@ Precompiler::Precompiler(Compiler& compiler, Options options, Journal journal, c
 			return record.Key();
 		};
 		// By state: the vertex record sets recorded in it, with their shader.
-		std::unordered_map<uint64_t, std::vector<std::pair<uint64_t, std::array<uint64_t, 3>>>> sets;
-		std::unordered_set<uint64_t>                                                         keys;
+		std::unordered_map<uint64_t, std::vector<std::pair<uint64_t, std::array<uint64_t, 3>>>>
+		                             sets;
+		std::unordered_set<uint64_t> keys;
 		for (const auto& job: graphics) {
 			const auto shader = shader_of(*job.pipeline);
 			if (!m_options.pair_vertex_shaders.contains(shader)) continue;
@@ -1420,11 +1528,12 @@ Precompiler::Precompiler(Compiler& compiler, Options options, Journal journal, c
 		}
 		for (const auto& job: graphics) {
 			const auto shader = shader_of(*job.pipeline);
-			if (job.pipeline->pixel == 0 || !m_options.pair_vertex_shaders.contains(shader)) continue;
+			if (job.pipeline->pixel == 0 || !m_options.pair_vertex_shaders.contains(shader))
+				continue;
 			for (const auto& [other, vertex]: sets[state_of(*job.pipeline)]) {
 				if (other != shader || vertex == job.pipeline->vertex) continue;
-				auto record   = *job.pipeline;
-				record.vertex = vertex;
+				auto record    = *job.pipeline;
+				record.vertex  = vertex;
 				const auto key = record.Key();
 				if (!keys.insert(key).second) continue;
 				m_paired.push_back(record);
@@ -1436,8 +1545,9 @@ Precompiler::Precompiler(Compiler& compiler, Options options, Journal journal, c
 			}
 		}
 	}
-	// Prediction: each recorded pipeline over the predicted form of its pixel record. A run's new pipelines were mostly
-	// such records of known shaders (session 14); a wrong guess costs its compile and no draw changes.
+	// Prediction: each recorded pipeline over the predicted form of its pixel record. A run's new
+	// pipelines were mostly such records of known shaders (session 14); a wrong guess costs its
+	// compile and no draw changes.
 	std::vector<Job> predicted;
 	uint64_t         predicted_stages = 0;
 	if (m_options.predict_volume_pixels) {
@@ -1459,9 +1569,11 @@ Precompiler::Precompiler(Compiler& compiler, Options options, Journal journal, c
 			}
 			return key;
 		};
-		std::unordered_map<uint64_t, uint64_t> pixels; // a recorded pixel stage's predicted one, 0 for none
-		std::unordered_set<uint64_t>           keys;
-		for (const auto& job: graphics) keys.insert(job.key);
+		std::unordered_map<uint64_t, uint64_t>
+		                             pixels; // a recorded pixel stage's predicted one, 0 for none
+		std::unordered_set<uint64_t> keys;
+		for (const auto& job: graphics)
+			keys.insert(job.key);
 		for (const auto& job: graphics) {
 			if (job.pipeline->pixel == 0) continue;
 			const auto [found, fresh] = pixels.try_emplace(job.pipeline->pixel, 0);
@@ -1472,11 +1584,12 @@ Precompiler::Precompiler(Compiler& compiler, Options options, Journal journal, c
 			const auto key = record.Key();
 			if (!keys.insert(key).second) continue;
 			m_paired.push_back(record);
-			predicted.push_back({.key      = key,
-			                     .graphics = true,
-			                     .pipeline = &m_paired.back(),
-			                     .stages   = {record.vertex[0], record.vertex[1], record.vertex[2], record.pixel},
-			                     .paired   = true});
+			predicted.push_back(
+			    {.key      = key,
+			     .graphics = true,
+			     .pipeline = &m_paired.back(),
+			     .stages   = {record.vertex[0], record.vertex[1], record.vertex[2], record.pixel},
+			     .paired   = true});
 		}
 	}
 	for (size_t c = 0, g = 0; c < compute.size() || g < graphics.size();) {
@@ -1485,16 +1598,20 @@ Precompiler::Precompiler(Compiler& compiler, Options options, Journal journal, c
 		add(take_compute ? compute[c++] : graphics[g++]);
 	}
 	// After every recorded job: a prediction and a pairing only guess that a draw will need them.
-	for (const auto& job: predicted) add(job);
+	for (const auto& job: predicted)
+		add(job);
 	const uint64_t predicted_jobs = m_progress.paired.load();
 	if (!predicted.empty()) {
-		Log::WriteToConsoleAndLog(fmt::format("SHADER_PRECOMPILE predicted: {} pipelines of {} pixel records queued after the recorded jobs\n",
+		Log::WriteToConsoleAndLog(fmt::format("SHADER_PRECOMPILE predicted: {} pipelines of {} "
+		                                      "pixel records queued after the recorded jobs\n",
 		                                      predicted_jobs, predicted_stages));
 	}
-	for (const auto& job: paired) add(job);
+	for (const auto& job: paired)
+		add(job);
 	if (!paired.empty()) {
-		Log::WriteToConsoleAndLog(fmt::format("SHADER_PRECOMPILE paired: {} pipelines of {} vertex shaders queued last\n",
-		                                      m_progress.paired.load() - predicted_jobs, m_options.pair_vertex_shaders.size()));
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "SHADER_PRECOMPILE paired: {} pipelines of {} vertex shaders queued last\n",
+		    m_progress.paired.load() - predicted_jobs, m_options.pair_vertex_shaders.size()));
 	}
 	m_progress.total = m_jobs.size();
 	// The code of a stage no job uses is not needed (a journal holds hundreds of MB of it).
@@ -1520,14 +1637,15 @@ void Precompiler::Start() {
 		m_progress.started = true;
 		return;
 	}
-	m_start = std::chrono::steady_clock::now();
-	const auto threads =
-	    std::clamp<uint32_t>(m_options.threads, 1u, static_cast<uint32_t>(std::min<size_t>(m_jobs.size(), 64u)));
+	m_start            = std::chrono::steady_clock::now();
+	const auto threads = std::clamp<uint32_t>(
+	    m_options.threads, 1u, static_cast<uint32_t>(std::min<size_t>(m_jobs.size(), 64u)));
 	m_progress.threads = threads;
 	m_progress.started = true;
 	m_worker_handles.assign(threads, nullptr);
 	m_live = threads;
-	for (uint32_t i = 0; i < threads; i++) m_workers.emplace_back([this, i] { Worker(i); });
+	for (uint32_t i = 0; i < threads; i++)
+		m_workers.emplace_back([this, i] { Worker(i); });
 }
 
 void Precompiler::Stop() {
@@ -1552,9 +1670,10 @@ bool Precompiler::Finished() {
 	return m_live == 0;
 }
 
-// The running keys as of the caller's last change (NoteInflightLocked) or later, written before it returns; without
-// m_mutex, which the GPU thread takes for every pipeline (BeforeCreate): with the file's open under it, Marvel's
-// Wolverine's boot spent ~5 ms a pipeline waiting for it, ~1 s for 155. A change another writer wrote returns at once.
+// The running keys as of the caller's last change (NoteInflightLocked) or later, written before it
+// returns; without m_mutex, which the GPU thread takes for every pipeline (BeforeCreate): with the
+// file's open under it, Marvel's Wolverine's boot spent ~5 ms a pipeline waiting for it, ~1 s for
+// 155. A change another writer wrote returns at once.
 void Precompiler::WriteInflight() {
 	if (m_options.inflight.empty()) return;
 	std::lock_guard file_lock(m_inflight_mutex);
@@ -1563,7 +1682,8 @@ void Precompiler::WriteInflight() {
 		std::lock_guard lock(m_mutex);
 		if (m_inflight_written == m_inflight_version) return;
 		m_inflight_written = m_inflight_version;
-		for (const auto key: m_running_keys) text += fmt::format("{:016x} {:016x}\n", Origin(), key);
+		for (const auto key: m_running_keys)
+			text += fmt::format("{:016x} {:016x}\n", Origin(), key);
 	}
 	std::lock_guard exit_lock(g_inflight_exit_mutex);
 	if (g_inflight_cleared) return;
@@ -1607,8 +1727,9 @@ StageModule* Precompiler::AcquireStage(uint64_t key) {
 	}
 	if (ok && stage.record->origin == Origin() && module->spirv_hash != stage.record->spirv_hash) {
 		m_progress.mismatches++;
-		Log::WriteToConsoleAndLog(fmt::format("SHADER_PRECOMPILE_MISMATCH stage {:016x} shader {:016x}\n", key,
-		                                      stage.record->shader_hash));
+		Log::WriteToConsoleAndLog(
+		    fmt::format("SHADER_PRECOMPILE_MISMATCH stage {:016x} shader {:016x}\n", key,
+		                stage.record->shader_hash));
 	}
 	if (!stage.keep_code) DropCode(*stage.record); // translated once: never again
 	lock.lock();
@@ -1629,16 +1750,19 @@ StageModule* Precompiler::AcquireStage(uint64_t key) {
 	return result;
 }
 
-// A table job's stage at the push cursor the draw gives it: its record when the draw's key is the record's, else a
-// copy at that cursor (NoStart when the stage's push data does not fit there, as Record keys it; the push data size
-// is the same at every cursor). draw_key: the key the draw records. A copy is one more translation, held in extra.
-StageModule* Precompiler::AcquireAt(uint64_t key, uint32_t cursor, uint64_t& draw_key, std::vector<uint64_t>& extra) {
+// A table job's stage at the push cursor the draw gives it: its record when the draw's key is the
+// record's, else a copy at that cursor (NoStart when the stage's push data does not fit there, as
+// Record keys it; the push data size is the same at every cursor). draw_key: the key the draw
+// records. A copy is one more translation, held in extra.
+StageModule* Precompiler::AcquireAt(uint64_t key, uint32_t cursor, uint64_t& draw_key,
+                                    std::vector<uint64_t>& extra) {
 	auto* const module = AcquireStage(key);
 	if (module == nullptr) return nullptr;
 	using ShaderRecompiler::IR::PushData;
-	const auto  want = PushData::StartFor(cursor, module->info.bindings.ShaderDataDwords()) == PushData::NoStart
-	                       ? PushData::NoStart
-	                       : cursor;
+	const auto want =
+	    PushData::StartFor(cursor, module->info.bindings.ShaderDataDwords()) == PushData::NoStart
+	        ? PushData::NoStart
+	        : cursor;
 	StageRecord copy;
 	{
 		std::lock_guard lock(m_mutex);
@@ -1657,9 +1781,10 @@ StageModule* Precompiler::AcquireAt(uint64_t key, uint32_t cursor, uint64_t& dra
 	{
 		std::lock_guard lock(m_mutex);
 		auto&           stage = m_stages[draw_key];
-		// New, or a stage whose code and module are gone (no job left used it): translated again from the copy.
-		if (stage.record == nullptr ||
-		    (!stage.busy && !stage.failed && stage.module == nullptr && stage.record->code.empty())) {
+		// New, or a stage whose code and module are gone (no job left used it): translated again
+		// from the copy.
+		if (stage.record == nullptr || (!stage.busy && !stage.failed && stage.module == nullptr &&
+		                                stage.record->code.empty())) {
 			m_predicted_stages.push_back(std::move(copy));
 			stage.record = &m_predicted_stages.back();
 			stage.ready  = false;
@@ -1687,27 +1812,30 @@ void Precompiler::Run(Job& job, uint32_t /*index*/) {
 			Common::ScopedExitThrows throws;
 			ok = m_compiler.CreateCompute(job.key, *stage);
 		} catch (const Common::ExitException& error) {
-			LOGF("SHADER_PRECOMPILE gave up compute %016" PRIx64 ": %s\n", job.key, error.message.c_str());
+			LOGF("SHADER_PRECOMPILE gave up compute %016" PRIx64 ": %s\n", job.key,
+			     error.message.c_str());
 		}
 		if (!ok) {
 			m_progress.failed++;
 			return;
 		}
-		if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(10)) m_progress.compiled++;
+		if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(10))
+			m_progress.compiled++;
 		if (on_created) on_created(job.key, false);
 		std::lock_guard lock(m_mutex);
 		job.created = true;
 		return;
 	}
 	std::array<StageModule*, 3> vertex {};
-	StageModule*                pixel = nullptr;
+	StageModule*                pixel        = nullptr;
 	uint32_t                    vertex_count = 0;
 	bool                        ok           = true;
-	PipelineRecord              pipeline     = *job.pipeline; // its stage keys as the draw records them
-	std::vector<uint64_t>       extra;                         // copies AcquireAt made for this job
-	const auto release_extra = [&] {
+	PipelineRecord              pipeline = *job.pipeline; // its stage keys as the draw records them
+	std::vector<uint64_t>       extra;                    // copies AcquireAt made for this job
+	const auto                  release_extra = [&] {
 		std::lock_guard lock(m_mutex);
-		for (const auto key: extra) ReleaseStageLocked(key);
+		for (const auto key: extra)
+			ReleaseStageLocked(key);
 	};
 	if (!job.table) {
 		for (uint32_t i = 0; i < 3 && ok; i++) {
@@ -1720,23 +1848,32 @@ void Precompiler::Run(Job& job, uint32_t /*index*/) {
 			ok    = pixel != nullptr;
 		}
 	} else {
-		// The buffer table grows a stage's push data (2 dwords a buffer, or past the 32), and MigrateBufferTable cannot
-		// move the next stages' cursors: the size needs the translation. Here each stage goes where GetGraphicsPrograms
-		// puts it, the pixel stage first, so its key and SPIR-V are the draw's own.
+		// The buffer table grows a stage's push data (2 dwords a buffer, or past the 32), and
+		// MigrateBufferTable cannot move the next stages' cursors: the size needs the translation.
+		// Here each stage goes where GetGraphicsPrograms puts it, the pixel stage first, so its key
+		// and SPIR-V are the draw's own.
 		using ShaderRecompiler::IR::PushData;
-		uint32_t cursor = 0; // where the vertex stages' push data starts without the pixel stage's (PrepareVertexStages)
+		uint32_t cursor = 0; // where the vertex stages' push data starts without the pixel stage's
+		                     // (PrepareVertexStages)
 		{
 			std::lock_guard lock(m_mutex);
-			const auto*     first = std::get_if<ShaderVertexInputInfo>(&m_stages.at(job.stages[0]).record->input);
-			const auto      last  = job.stages[2] != 0 ? job.stages[2] : job.stages[1] != 0 ? job.stages[1] : job.stages[0];
-			const auto*     tail  = std::get_if<ShaderVertexInputInfo>(&m_stages.at(last).record->input);
-			const auto*     pixel_input =
-			    job.stages[3] != 0 ? std::get_if<ShaderPixelInputInfo>(&m_stages.at(job.stages[3]).record->input) : nullptr;
-			ok = first != nullptr && tail != nullptr && (job.stages[3] == 0 || pixel_input != nullptr);
+			const auto*     first =
+			    std::get_if<ShaderVertexInputInfo>(&m_stages.at(job.stages[0]).record->input);
+			const auto  last = job.stages[2] != 0   ? job.stages[2]
+			                   : job.stages[1] != 0 ? job.stages[1]
+			                                        : job.stages[0];
+			const auto* tail = std::get_if<ShaderVertexInputInfo>(&m_stages.at(last).record->input);
+			const auto* pixel_input =
+			    job.stages[3] != 0
+			        ? std::get_if<ShaderPixelInputInfo>(&m_stages.at(job.stages[3]).record->input)
+			        : nullptr;
+			ok = first != nullptr && tail != nullptr &&
+			     (job.stages[3] == 0 || pixel_input != nullptr);
 			if (ok) {
 				cursor = PushData::GraphicsDrawDwords(first->logical_stage == ShaderType::Mesh,
-				                                     pixel_input != nullptr && pixel_input->object_primitive_id,
-				                                     tail->user_clip_planes);
+				                                      pixel_input != nullptr &&
+				                                          pixel_input->object_primitive_id,
+				                                      tail->user_clip_planes);
 			}
 		}
 		if (ok && job.stages[3] != 0) {
@@ -1773,7 +1910,8 @@ void Precompiler::Run(Job& job, uint32_t /*index*/) {
 	bool       created = false;
 	try {
 		Common::ScopedExitThrows throws;
-		created = m_compiler.CreateGraphics(pipeline, std::span(vertex.data(), vertex_count), pixel, !job.paired);
+		created = m_compiler.CreateGraphics(pipeline, std::span(vertex.data(), vertex_count), pixel,
+		                                    !job.paired);
 	} catch (const Common::ExitException& error) {
 		LOGF("SHADER_PRECOMPILE gave up pipeline %016" PRIx64 ": %s\n", key, error.message.c_str());
 	}
@@ -1782,7 +1920,8 @@ void Precompiler::Run(Job& job, uint32_t /*index*/) {
 		m_progress.failed++;
 		return;
 	}
-	if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(10)) m_progress.compiled++;
+	if (std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(10))
+		m_progress.compiled++;
 	if (on_created) on_created(key, true);
 	std::lock_guard lock(m_mutex);
 	job.created = true;
@@ -1792,8 +1931,8 @@ void Precompiler::Hurry() {
 	if (m_hurry.exchange(true)) return;
 	std::lock_guard lock(m_mutex);
 	if (m_next >= m_jobs.size()) return;
-	LOGF("SHADER_PRECOMPILE hurried: %zu of %zu jobs left, the GPU thread compiles itself\n", m_jobs.size() - m_next,
-	     m_jobs.size());
+	LOGF("SHADER_PRECOMPILE hurried: %zu of %zu jobs left, the GPU thread compiles itself\n",
+	     m_jobs.size() - m_next, m_jobs.size());
 	for (auto* handle: m_worker_handles) {
 		if (handle != nullptr) SetThreadPriorityNormal(handle, true);
 	}
@@ -1809,7 +1948,8 @@ void Precompiler::Worker(uint32_t index) {
 		Job* job = nullptr;
 		{
 			std::unique_lock lock(m_mutex);
-			while (m_next < m_jobs.size() && m_jobs[m_next].state != State::Queued) m_next++;
+			while (m_next < m_jobs.size() && m_jobs[m_next].state != State::Queued)
+				m_next++;
 			if (m_stop || m_next == m_jobs.size()) break;
 			job         = &m_jobs[m_next++];
 			job->state  = State::Running;
@@ -1818,7 +1958,8 @@ void Precompiler::Worker(uint32_t index) {
 			NoteInflightLocked();
 		}
 		WriteInflight();
-		// The GPU thread may have raised this worker while it waited on its last job; once hurried, all stay raised.
+		// The GPU thread may have raised this worker while it waited on its last job; once hurried,
+		// all stay raised.
 		if (!m_hurry) LowerCurrentThreadPriority();
 		Run(*job, index);
 		{
@@ -1849,13 +1990,16 @@ void Precompiler::Worker(uint32_t index) {
 			std::error_code error;
 			if (!m_options.inflight.empty()) std::filesystem::remove(m_options.inflight, error);
 		}
-		const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_start).count();
+		const auto seconds =
+		    std::chrono::duration<double>(std::chrono::steady_clock::now() - m_start).count();
 		Log::WriteToConsoleAndLog(fmt::format(
-		    "SHADER_PRECOMPILE {}: {} of {} jobs in {:.1f} s ({} compiled, {} dropped for the GPU thread, {} failed, "
+		    "SHADER_PRECOMPILE {}: {} of {} jobs in {:.1f} s ({} compiled, {} dropped for the GPU "
+		    "thread, {} failed, "
 		    "{} mismatches, {} warm, {} suspects, {} moved to the draw's push cursors)\n",
-		    complete ? "done" : "stopped", m_progress.finished.load(), m_jobs.size(), seconds, m_progress.compiled.load(),
-		    m_progress.dropped.load(), m_progress.failed.load(), m_progress.mismatches.load(), m_progress.warm.load(),
-		    m_progress.suspects.load(), m_progress.recursored.load()));
+		    complete ? "done" : "stopped", m_progress.finished.load(), m_jobs.size(), seconds,
+		    m_progress.compiled.load(), m_progress.dropped.load(), m_progress.failed.load(),
+		    m_progress.mismatches.load(), m_progress.warm.load(), m_progress.suspects.load(),
+		    m_progress.recursored.load()));
 	}
 	m_changed.notify_all();
 }
@@ -1874,7 +2018,8 @@ bool Precompiler::BeforeCreate(uint64_t key) {
 		return false;
 	}
 	if (job.state != State::Running) return job.created;
-	// Still translating its stages: the GPU thread has its own modules and creates the pipeline itself.
+	// Still translating its stages: the GPU thread has its own modules and creates the pipeline
+	// itself.
 	if (!job.creating) {
 		job.create = false;
 		return false;
@@ -1884,7 +2029,9 @@ bool Precompiler::BeforeCreate(uint64_t key) {
 	SetThreadPriorityNormal(m_worker_handles[job.worker], true);
 	m_changed.wait(lock, [&] { return job.state != State::Running; });
 	LOGF("SHADER_PRECOMPILE waited %" PRId64 " ms for %016" PRIx64 "\n",
-	     static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()),
+	     static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+	                              std::chrono::steady_clock::now() - start)
+	                              .count()),
 	     key);
 	return job.created;
 }

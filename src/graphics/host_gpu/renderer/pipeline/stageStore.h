@@ -13,30 +13,33 @@
 
 namespace Libs::Graphics::Precompile {
 
-// The stage store (_PipelineCache/<title>.stages): what the launcher's precompile translated, by stage record key, so
-// that the game's precompile on start takes each stage's plan and SPIR-V instead of translating it again (session 9's
-// M7, for the first game start after a precompile). A header, then records, each a frame and its zstd bytes; records
-// are only appended, so a store cut short keeps every whole record. A store of another build, switch set or GPU (the
-// header) is ignored, and the next precompile writes it anew.
+// The stage store (_PipelineCache/<title>.stages): what the launcher's precompile translated, by
+// stage record key, so that the game's precompile on start takes each stage's plan and SPIR-V
+// instead of translating it again (session 9's M7, for the first game start after a precompile). A
+// header, then records, each a frame and its zstd bytes; records are only appended, so a store cut
+// short keeps every whole record. A store of another build, switch set or GPU (the header) is
+// ignored, and the next precompile writes it anew.
 class StageStore {
 public:
-	StageStore() = default;
+	StageStore()                             = default;
 	StageStore(const StageStore&)            = delete;
 	StageStore& operator=(const StageStore&) = delete;
 
-	// Indexes path's records when its header is header. writing (the precompile): appends from here on, and starts
-	// the file over when its header is another. False when nothing can be read (reading) or written (writing).
+	// Indexes path's records when its header is header. writing (the precompile): appends from here
+	// on, and starts the file over when its header is another. False when nothing can be read
+	// (reading) or written (writing).
 	bool Open(const std::filesystem::path& path, std::span<const uint8_t> header, bool writing);
 	// The record of key; any thread.
 	std::optional<std::vector<uint8_t>> Find(uint64_t key);
 	// Adds key's record unless it has one; any thread, writing only.
-	void Append(uint64_t key, std::span<const uint8_t> record);
+	void                   Append(uint64_t key, std::span<const uint8_t> record);
 	[[nodiscard]] size_t   Size();
 	[[nodiscard]] uint64_t Bytes();
 	[[nodiscard]] bool     Writing() const { return m_writing; }
 
-	// Changes with every build of the emulator (its file time), as upstream's store header has it: a local build of
-	// the same revision may translate differently. 0 when the executable cannot be found.
+	// Changes with every build of the emulator (its file time), as upstream's store header has it:
+	// a local build of the same revision may translate differently. 0 when the executable cannot be
+	// found.
 	static uint64_t BuildStamp();
 
 private:

@@ -2,13 +2,13 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_H_
 
 #include "common/alignment.h"
-#include "graphics/host_gpu/renderer/image/groupNotices.h"
 #include "common/assert.h"
-#include "common/upstreamPaths.h"
 #include "common/slotVector.h"
+#include "common/upstreamPaths.h"
 #include "graphics/host_gpu/graphicContext.h"
-#include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/cmdRecorder.h"
+#include "graphics/host_gpu/renderer/image/groupNotices.h"
+#include "graphics/host_gpu/renderer/image/imageInfo.h"
 
 #include <array>
 #include <atomic>
@@ -58,20 +58,21 @@ struct HeldLevels {
 
 	// How many levels a view of `count` levels from `base` has left once it starts at `resident`;
 	// one if all of them are below it.
-	[[nodiscard]] static constexpr uint32_t ViewLevels(uint32_t base, uint32_t count, uint32_t resident) {
+	[[nodiscard]] static constexpr uint32_t ViewLevels(uint32_t base, uint32_t count,
+	                                                   uint32_t resident) {
 		return base + count > resident ? base + count - resident : 1u;
 	}
 
-	uint32_t                      resident  = 0;  // the first level with memory and texels
-	uint32_t                      tail      = 0;  // the first level of the host's mip tail, bound for life
-	uint32_t                      upload    = 0;  // levels from `resident` on still to upload; 0: all
-	uint64_t                      full_size = 0;  // the whole chain's guest bytes
-	uint64_t                      batch     = 0;  // the last sparse batch that binds this image
-	uint32_t                      pending   = NotHeld; // a deferred grow to this level, until its bind is sent
-	uint64_t                      pending_batch = 0;
-	vk::Extent3D                  block {};       // the sparse block, in texels
+	uint32_t     resident      = 0;       // the first level with memory and texels
+	uint32_t     tail          = 0;       // the first level of the host's mip tail, bound for life
+	uint32_t     upload        = 0;       // levels from `resident` on still to upload; 0: all
+	uint64_t     full_size     = 0;       // the whole chain's guest bytes
+	uint64_t     batch         = 0;       // the last sparse batch that binds this image
+	uint32_t     pending       = NotHeld; // a deferred grow to this level, until its bind is sent
+	uint64_t     pending_batch = 0;
+	vk::Extent3D block {}; // the sparse block, in texels
 	vk::MemoryRequirements        memory {};
-	std::array<VmaAllocation, 16> levels {};      // by level, below the tail
+	std::array<VmaAllocation, 16> levels {}; // by level, below the tail
 	std::vector<VmaAllocation>    tails;
 };
 
@@ -97,10 +98,11 @@ public:
 	             std::optional<ImageSubresourceRange> range, Cmd command_buffer);
 	// The stage Transit gives an access.
 	[[nodiscard]] static vk::PipelineStageFlags2 TransitStage(vk::AccessFlags2 destination_access);
-	// Every subresource Transit would cover is already in the state it asks for (layout, access and stage): Transit
-	// would then change no layout and no tracked state, and only order earlier accesses of the image before later
-	// ones, which a memory barrier with the same masks does too.
-	[[nodiscard]] bool InState(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+	// Every subresource Transit would cover is already in the state it asks for (layout, access and
+	// stage): Transit would then change no layout and no tracked state, and only order earlier
+	// accesses of the image before later ones, which a memory barrier with the same masks does too.
+	[[nodiscard]] bool InState(vk::ImageLayout                      destination_layout,
+	                           vk::AccessFlags2                     destination_access,
 	                           std::optional<ImageSubresourceRange> range) const;
 	void Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
 	            uint64_t size);
@@ -170,7 +172,7 @@ public:
 		m_buffer_modified = true;
 		HeapChanged();
 	}
-	void               ClearBufferModified() noexcept { m_buffer_modified = false; }
+	void ClearBufferModified() noexcept { m_buffer_modified = false; }
 
 	[[nodiscard]] bool Overlaps(uint64_t address, uint64_t size,
 	                            bool pages = false) const noexcept {
@@ -184,7 +186,7 @@ public:
 	[[nodiscard]] uint64_t AccountedSize() const noexcept {
 		return backing.image == nullptr ? 0 : Common::AlignUp(info.data.size, 1024);
 	}
-	[[nodiscard]] uint64_t HashGuestEdges() const;
+	[[nodiscard]] uint64_t        HashGuestEdges() const;
 	[[nodiscard]] vk::ImageLayout ReadLayout() const noexcept {
 		return info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
 		                      : vk::ImageLayout::eShaderReadOnlyOptimal;
@@ -210,45 +212,49 @@ public:
 	static inline std::atomic<uint64_t> serials {0};
 
 	// Unique per image, unlike ImageId: freed slots are reused.
-	const uint64_t   serial = serials.fetch_add(1u, std::memory_order_relaxed) + 1u;
-	ImageInfo        info;
-	VulkanImage      backing;
+	const uint64_t               serial = serials.fetch_add(1u, std::memory_order_relaxed) + 1u;
+	ImageInfo                    info;
+	VulkanImage                  backing;
 	std::vector<CachedImageView> views;
-	ImageUsage       usage;
-	ImageBinding     binding;
-	GroupNotices*    group_notices = nullptr;
-	uint32_t         group_image   = 0;
-	bool             registered     = false;
-	// New whenever an image is registered or unregistered over this one's pages, or this stencil record is linked
-	// again (TextureCache::RestampOwners): a plain lookup that found this image finds it again while it stands.
-	uint64_t         lookup_stamp   = 0;
-	uint64_t         track_addr     = 0;
-	uint64_t         track_addr_end = 0;
-	ImageId          depth_id {};
+	ImageUsage                   usage;
+	ImageBinding                 binding;
+	GroupNotices*                group_notices = nullptr;
+	uint32_t                     group_image   = 0;
+	bool                         registered    = false;
+	// New whenever an image is registered or unregistered over this one's pages, or this stencil
+	// record is linked again (TextureCache::RestampOwners): a plain lookup that found this image
+	// finds it again while it stands.
+	uint64_t lookup_stamp   = 0;
+	uint64_t track_addr     = 0;
+	uint64_t track_addr_end = 0;
+	ImageId  depth_id {};
 	// Stencil associations that refer to this depth image.
 	std::vector<ImageId> stencil_ids;
 	// The current stencil plane's mapping into the depth image, also retained by its association.
 	ImageSubresourceRange stencil_subresources;
-	uint64_t         tick_accessed_last = 0;
-	size_t           lru_id             = 0;
-	// The tick of its last touch of the LRU list, so that a repeated touch needn't read the list's entry.
-	uint64_t         lru_tick           = 0;
+	uint64_t              tick_accessed_last = 0;
+	size_t                lru_id             = 0;
+	// The tick of its last touch of the LRU list, so that a repeated touch needn't read the list's
+	// entry.
+	uint64_t lru_tick = 0;
 	// Set once the guest image heap shows the image: its layout and texel changes go to the heap.
-	ImageId          heap_id {};
+	ImageId                     heap_id {};
 	std::unique_ptr<HeldLevels> held; // null unless held by level
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
-	// Set once a kept group set holds its views (RenderExecutor::CommitBindings); its destruction then moves
-	// group_set_epoch, so no kept set is bound again with a view handle that may come back for another image.
-	bool                         in_group_set = false;
+	// Set once a kept group set holds its views (RenderExecutor::CommitBindings); its destruction
+	// then moves group_set_epoch, so no kept set is bound again with a view handle that may come
+	// back for another image.
+	bool                                in_group_set = false;
 	inline static std::atomic<uint64_t> group_set_epoch {0};
 
 private:
 	friend struct ImageTestAccess;
 
 	[[nodiscard]] static vk::ImageAspectFlags FullAspectMask(vk::Format format) noexcept;
-	void NotifyHeap();
-	[[nodiscard]] VmaAllocation AllocateHeld(uint64_t size, vk::DeviceMemory& memory, vk::DeviceSize& offset);
+	void                                      NotifyHeap();
+	[[nodiscard]] VmaAllocation               AllocateHeld(uint64_t size, vk::DeviceMemory& memory,
+	                                                       vk::DeviceSize& offset);
 	[[nodiscard]] static uint32_t             CopyRows(uint64_t row_size, uint32_t rows,
 	                                                   uint64_t capacity) noexcept;
 	[[nodiscard]] static std::pair<uint32_t, uint32_t>
@@ -269,7 +275,7 @@ void                                 Validate(const ImageInfo& info);
 [[nodiscard]] Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element);
 // The sparse block of a 2D texture of this format made as Image makes it, in texels; zero when
 // the device cannot bind such an image's levels one by one.
-[[nodiscard]] vk::Extent3D           SparseBlock(GraphicContext& graphics, Prospero::BufferFormat format);
+[[nodiscard]] vk::Extent3D SparseBlock(GraphicContext& graphics, Prospero::BufferFormat format);
 
 } // namespace ImageOps
 

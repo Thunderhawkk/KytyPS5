@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
+
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
@@ -25,15 +26,15 @@ void Replace(Inst& inst, Value value) {
 bool HasOneUse(const Inst& inst) {
 	// Replacement aliases preserve external Values but emit no additional operation.
 	return std::ranges::count_if(inst.Uses(), [](const Use& use) {
-		return use.user->GetOpcode() != ValueOpcode::Identity;
-	}) == 1;
+		       return use.user->GetOpcode() != ValueOpcode::Identity;
+	       }) == 1;
 }
 
 class FoldWorklist {
 public:
 	struct Location {
 		Block::iterator instruction;
-		bool queued = false;
+		bool            queued = false;
 	};
 
 	void Register(Block::iterator instruction) {
@@ -48,7 +49,8 @@ public:
 	}
 
 	void QueueUsers(const std::vector<Use>& users) {
-		for (const auto& use: users) affected.push_back(use.user);
+		for (const auto& use: users)
+			affected.push_back(use.user);
 	}
 
 	void FlushUsers() {
@@ -56,17 +58,18 @@ public:
 		// stay dynamic. Visit their union once per drain, including cyclic Phi edges;
 		// the drain left nothing queued, so a queued instruction was visited here.
 		for (size_t i = 0; i < affected.size(); ++i) {
-			auto* inst = affected[i];
+			auto*      inst  = affected[i];
 			const auto found = locations.find(inst);
 			if (found == locations.end() || found->second.queued) continue;
 			Queue(found->second);
-			for (const auto& use: inst->Uses()) affected.push_back(use.user);
+			for (const auto& use: inst->Uses())
+				affected.push_back(use.user);
 		}
 		affected.clear();
 	}
 
 	Block::iterator Prepend(Block& block, Block::iterator before, ValueOpcode opcode,
-	                         std::initializer_list<Value> args = {}) {
+	                        std::initializer_list<Value> args = {}) {
 		const auto result = block.PrependNewInst(before, opcode, args);
 		Register(result);
 		return result;
@@ -74,7 +77,7 @@ public:
 
 	std::unordered_map<Inst*, Location> locations;
 	std::vector<Location*>              pending; // Map nodes keep their addresses across rehashes.
-	std::unordered_set<Inst*> lowered_ancillary;
+	std::unordered_set<Inst*>           lowered_ancillary;
 
 private:
 	std::vector<Inst*> affected;
@@ -135,7 +138,8 @@ bool IsComplementPair(const Inst& inst, ValueOpcode negation) {
 	for (uint32_t arg = 0; arg < 2u; ++arg) {
 		const auto* negate = Arg(inst, arg).TryInstruction();
 		if (negate != nullptr && negate->GetOpcode() == negation &&
-		    Arg(*negate, 0) == Arg(inst, arg ^ 1u)) return true;
+		    Arg(*negate, 0) == Arg(inst, arg ^ 1u))
+			return true;
 	}
 	return false;
 }
@@ -227,35 +231,38 @@ void FoldZeroComparison(Block& block, Block::iterator instruction, FoldWorklist&
 		if (Arg(inst, arg) == Value(0u)) value = Arg(inst, arg ^ 1u);
 	const auto* source = value.TryInstruction();
 	if (source == nullptr) return;
-	const bool equal = inst.GetOpcode() == ValueOpcode::IEqual32;
+	const bool equal          = inst.GetOpcode() == ValueOpcode::IEqual32;
 	const auto boolean_select = [](const Inst* select) {
 		return select != nullptr && select->GetOpcode() == ValueOpcode::SelectU32 &&
-		       IsImmediate(Arg(*select, 1), Type::U32) &&
-		       IsImmediate(Arg(*select, 2), Type::U32);
+		       IsImmediate(Arg(*select, 1), Type::U32) && IsImmediate(Arg(*select, 2), Type::U32);
 	};
 	if (boolean_select(source)) {
-		const bool when_true = (Arg(*source, 1).U32() == 0u) == equal;
+		const bool when_true  = (Arg(*source, 1).U32() == 0u) == equal;
 		const bool when_false = (Arg(*source, 2).U32() == 0u) == equal;
-		if (when_true == when_false) Replace(inst, Value(when_true));
-		else if (when_true) Replace(inst, Arg(*source, 0));
-		else Replace(inst, Value(&*worklist.Prepend(block, instruction, ValueOpcode::LogicalNot,
-		                                          {Arg(*source, 0)})));
+		if (when_true == when_false)
+			Replace(inst, Value(when_true));
+		else if (when_true)
+			Replace(inst, Arg(*source, 0));
+		else
+			Replace(inst, Value(&*worklist.Prepend(block, instruction, ValueOpcode::LogicalNot,
+			                                       {Arg(*source, 0)})));
 	} else if (source->GetOpcode() == ValueOpcode::BitwiseOr32 &&
 	           (boolean_select(Arg(*source, 0).TryInstruction()) ||
 	            boolean_select(Arg(*source, 1).TryInstruction()))) {
 		// SCC encoded as a DWORD needs no select or bitwise operation when only
 		// its zero predicate is consumed. Keep arbitrary DWORDs as zero comparisons.
-		const auto lhs = worklist.Prepend(block, instruction, inst.GetOpcode(),
-		                                 {Arg(*source, 0), Value(0u)});
-		const auto rhs = worklist.Prepend(block, instruction, inst.GetOpcode(),
-		                                 {Arg(*source, 1), Value(0u)});
-		Replace(inst, Value(&*worklist.Prepend(block, instruction,
-		    equal ? ValueOpcode::LogicalAnd : ValueOpcode::LogicalOr, {Value(&*lhs), Value(&*rhs)})));
+		const auto lhs =
+		    worklist.Prepend(block, instruction, inst.GetOpcode(), {Arg(*source, 0), Value(0u)});
+		const auto rhs =
+		    worklist.Prepend(block, instruction, inst.GetOpcode(), {Arg(*source, 1), Value(0u)});
+		Replace(inst,
+		        Value(&*worklist.Prepend(block, instruction,
+		                                 equal ? ValueOpcode::LogicalAnd : ValueOpcode::LogicalOr,
+		                                 {Value(&*lhs), Value(&*rhs)})));
 	}
 }
 
-void FoldInstruction(Block& block, Block::iterator instruction,
-	                      FoldWorklist& worklist) {
+void FoldInstruction(Block& block, Block::iterator instruction, FoldWorklist& worklist) {
 	auto& inst = *instruction;
 	switch (inst.GetOpcode()) {
 		case ValueOpcode::StoreBufferU32: {
@@ -265,10 +272,9 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 		}
 		case ValueOpcode::Phi: FoldPhi(inst); return;
 		case ValueOpcode::SelectU1:
-			if (!FoldSelect(inst) && IsImmediate(Arg(inst, 2), Type::U1) &&
-			    !Arg(inst, 2).U1()) {
+			if (!FoldSelect(inst) && IsImmediate(Arg(inst, 2), Type::U1) && !Arg(inst, 2).U1()) {
 				auto result = worklist.Prepend(block, instruction, ValueOpcode::LogicalAnd,
-				                                   {Arg(inst, 0), Arg(inst, 1)});
+				                               {Arg(inst, 0), Arg(inst, 1)});
 				Replace(inst, Value(&*result));
 			}
 			return;
@@ -283,8 +289,8 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				case 0u: Replace(inst, Value(false)); break;
 				case 0x3ffu: Replace(inst, Value(true)); break;
 				case 3u: {
-					const auto result = worklist.Prepend(
-					    block, instruction, ValueOpcode::FPIsNan32, {Arg(inst, 0)});
+					const auto result = worklist.Prepend(block, instruction, ValueOpcode::FPIsNan32,
+					                                     {Arg(inst, 0)});
 					Replace(inst, Value(&*result));
 					break;
 				}
@@ -311,16 +317,18 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				        Value((base.U32() & ~mask) | ((insert.U32() << offset.U32()) & mask)));
 				return;
 			}
-			// Inserting zero clears the field: an AND, the form descriptor and material-key matchers
-			// recognize (s_pack_ll_b32_b16 x, 0 became BitFieldInsert in upstream 10a852c2).
-			if (IsImmediate(insert, Type::U32) && insert.U32() == 0u && IsImmediate(offset, Type::U32) &&
-			    IsImmediate(count, Type::U32) && count.U32() != 0u && offset.U32() < 32u &&
-			    count.U32() <= 32u - offset.U32()) {
+			// Inserting zero clears the field: an AND, the form descriptor and material-key
+			// matchers recognize (s_pack_ll_b32_b16 x, 0 became BitFieldInsert in upstream
+			// 10a852c2).
+			if (IsImmediate(insert, Type::U32) && insert.U32() == 0u &&
+			    IsImmediate(offset, Type::U32) && IsImmediate(count, Type::U32) &&
+			    count.U32() != 0u && offset.U32() < 32u && count.U32() <= 32u - offset.U32()) {
 				const auto mask = count.U32() == 32u
 				                      ? UINT32_MAX
 				                      : ((uint32_t {1} << count.U32()) - 1u) << offset.U32();
-				Replace(inst, Value(&*worklist.Prepend(block, instruction, ValueOpcode::BitwiseAnd32,
-				                                       {base, Value(~mask)})));
+				Replace(inst,
+				        Value(&*worklist.Prepend(block, instruction, ValueOpcode::BitwiseAnd32,
+				                                 {base, Value(~mask)})));
 			}
 			return;
 		}
@@ -329,7 +337,7 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			const auto value  = Arg(inst, 0);
 			const auto offset = Arg(inst, 1);
 			const auto count  = Arg(inst, 2);
-			auto* source = value.TryInstruction();
+			auto*      source = value.TryInstruction();
 			if (source != nullptr && source->GetOpcode() == ValueOpcode::ShiftLeftLogical32 &&
 			    IsImmediate(offset, Type::U32) && IsImmediate(count, Type::U32)) {
 				const auto shift = Arg(*source, 1);
@@ -341,19 +349,22 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			}
 			if (source != nullptr && source->GetOpcode() == ValueOpcode::GetBuiltin &&
 			    source->Arg(0) == Value(static_cast<uint32_t>(StageInputKind::PackedAncillary)) &&
-			    IsImmediate(offset, Type::U32) && IsImmediate(count, Type::U32) && count.U32() != 0u) {
+			    IsImmediate(offset, Type::U32) && IsImmediate(count, Type::U32) &&
+			    count.U32() != 0u) {
 				constexpr struct {
 					uint32_t       start;
 					uint32_t       end;
 					StageInputKind kind;
-				} fields[] = {{8u, 12u, StageInputKind::SampleId}, {16u, 27u, StageInputKind::Layer}};
+				} fields[] = {{8u, 12u, StageInputKind::SampleId},
+				              {16u, 27u, StageInputKind::Layer}};
 				for (const auto& field: fields) {
 					if (offset.U32() >= field.start && offset.U32() < field.end &&
 					    count.U32() <= field.end - offset.U32()) {
-						// Preserve extraction and sign extension while exposing only the used field.
-						const auto input = worklist.Prepend(
-						    block, instruction, ValueOpcode::GetBuiltin,
-						    {Value(static_cast<uint32_t>(field.kind)), Value(0u)});
+						// Preserve extraction and sign extension while exposing only the used
+						// field.
+						const auto input =
+						    worklist.Prepend(block, instruction, ValueOpcode::GetBuiltin,
+						                     {Value(static_cast<uint32_t>(field.kind)), Value(0u)});
 						inst.SetArg(0, Value(&*input));
 						inst.SetArg(1, Value(offset.U32() - field.start));
 						worklist.lowered_ancillary.insert(source);
@@ -577,7 +588,8 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			return;
 		case ValueOpcode::BitwiseAnd32:
 			if (FoldBinary(inst, [](uint32_t a, uint32_t b) { return a & b; }) ||
-			    ReplaceBinaryIdentity(inst, Type::U32, UINT32_MAX)) return;
+			    ReplaceBinaryIdentity(inst, Type::U32, UINT32_MAX))
+				return;
 			for (uint32_t arm = 0; arm < 2u; ++arm) {
 				const auto mask = Arg(inst, arm);
 				if (!IsImmediate(mask, Type::U32)) continue;
@@ -586,7 +598,8 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 					return;
 				}
 				const auto* shifted = Arg(inst, arm ^ 1u).TryInstruction();
-				if (shifted == nullptr || shifted->GetOpcode() != ValueOpcode::ShiftLeftLogical32) continue;
+				if (shifted == nullptr || shifted->GetOpcode() != ValueOpcode::ShiftLeftLogical32)
+					continue;
 				const auto shift = Arg(*shifted, 1);
 				if (!IsImmediate(shift, Type::U32)) continue;
 				const auto shifted_mask = mask.U32() >> (shift.U32() & 31u);
@@ -596,9 +609,10 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				}
 				if (!HasOneUse(*shifted) || shift.U32() >= 32u) continue;
 				const auto masked = worklist.Prepend(block, instruction, ValueOpcode::BitwiseAnd32,
-				    {Arg(*shifted, 0), Value(shifted_mask)});
-				Replace(inst, Value(&*worklist.Prepend(block, instruction, ValueOpcode::ShiftLeftLogical32,
-				    {Value(&*masked), shift})));
+				                                     {Arg(*shifted, 0), Value(shifted_mask)});
+				Replace(inst, Value(&*worklist.Prepend(block, instruction,
+				                                       ValueOpcode::ShiftLeftLogical32,
+				                                       {Value(&*masked), shift})));
 				return;
 			}
 			return;
@@ -609,9 +623,11 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			return;
 		case ValueOpcode::BitwiseOr32:
 		case ValueOpcode::BitwiseXor32:
-			if (!FoldBinary(inst, [opcode = inst.GetOpcode()](uint32_t a, uint32_t b) {
-				    return opcode == ValueOpcode::BitwiseOr32 ? a | b : a ^ b;
-			    }) && !ReplaceBinaryIdentity(inst, Type::U32, 0u) &&
+			if (!FoldBinary(inst,
+			                [opcode = inst.GetOpcode()](uint32_t a, uint32_t b) {
+				                return opcode == ValueOpcode::BitwiseOr32 ? a | b : a ^ b;
+			                }) &&
+			    !ReplaceBinaryIdentity(inst, Type::U32, 0u) &&
 			    IsComplementPair(inst, ValueOpcode::BitwiseNot32)) {
 				Replace(inst, Value(UINT32_MAX));
 			}
@@ -643,17 +659,17 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			if (IsImmediate(value, Type::U32)) {
 				const auto bits = value.U32();
 				Replace(inst, Value(static_cast<uint32_t>(
-				    inst.GetOpcode() == ValueOpcode::BitCount32 ? std::popcount(bits)
-				    : bits == 0u                                ? -1
-				                                                : std::countr_zero(bits))));
+				                  inst.GetOpcode() == ValueOpcode::BitCount32 ? std::popcount(bits)
+				                  : bits == 0u                                ? -1
+				                               : std::countr_zero(bits))));
 			}
 			return;
 		}
 		case ValueOpcode::SMin32:
 		case ValueOpcode::SMax32:
 			FoldBinary(inst, [opcode = inst.GetOpcode()](uint32_t a, uint32_t b) {
-				const auto lhs = std::bit_cast<int32_t>(a);
-				const auto rhs = std::bit_cast<int32_t>(b);
+				const auto lhs    = std::bit_cast<int32_t>(a);
+				const auto rhs    = std::bit_cast<int32_t>(b);
 				const bool take_a = opcode == ValueOpcode::SMin32 ? lhs < rhs : lhs > rhs;
 				return take_a ? a : b;
 			});
@@ -731,8 +747,8 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 			return;
 		case ValueOpcode::LogicalAnd:
 			if (!FoldBinary(inst, [](bool a, bool b) { return a && b; })) {
-				const auto lhs = Arg(inst, 0);
-				const auto rhs = Arg(inst, 1);
+				const auto lhs      = Arg(inst, 0);
+				const auto rhs      = Arg(inst, 1);
 				const auto simplify = [&](Value assumption, Value expression) {
 					const auto* test = expression.TryInstruction();
 					if (test == nullptr) return false;
@@ -741,7 +757,8 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 						return true;
 					};
 					const auto negate = [&](Value value) {
-						return Value(&*worklist.Prepend(block, instruction, ValueOpcode::LogicalNot, {value}));
+						return Value(&*worklist.Prepend(block, instruction, ValueOpcode::LogicalNot,
+						                                {value}));
 					};
 					const bool inverse = test->GetOpcode() == ValueOpcode::LogicalNot;
 					if (inverse) {
@@ -757,10 +774,10 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 						for (uint32_t arg = 0; arg < 2u; ++arg) {
 							if (Arg(*test, arg) != Value(0u)) continue;
 							const auto original = Arg(*test, arg ^ 1u);
-							const auto active = ResolveActiveU32(original, assumption);
+							const auto active   = ResolveActiveU32(original, assumption);
 							if (!active.IsEmpty() && active != original) {
-								const auto comparison = Value(&*worklist.Prepend(block, instruction,
-								    test->GetOpcode(), {active, Value(0u)}));
+								const auto comparison = Value(&*worklist.Prepend(
+								    block, instruction, test->GetOpcode(), {active, Value(0u)}));
 								return replace(inverse ? negate(comparison) : comparison);
 							}
 						}
@@ -768,8 +785,10 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 					if (inverse || test->GetOpcode() != ValueOpcode::LogicalOr) return false;
 					for (uint32_t arg = 0; arg < 2u; ++arg) {
 						const auto* negation = Arg(*test, arg).TryInstruction();
-						if (negation != nullptr && negation->GetOpcode() == ValueOpcode::LogicalNot &&
-						    Arg(*negation, 0) == assumption) return replace(Arg(*test, arg ^ 1u));
+						if (negation != nullptr &&
+						    negation->GetOpcode() == ValueOpcode::LogicalNot &&
+						    Arg(*negation, 0) == assumption)
+							return replace(Arg(*test, arg ^ 1u));
 					}
 					return false;
 				};
@@ -792,21 +811,24 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 				} else if (IsComplementPair(inst, ValueOpcode::LogicalNot)) {
 					Replace(inst, Value(true));
 				} else {
-					const auto* left = lhs.TryInstruction();
+					const auto* left  = lhs.TryInstruction();
 					const auto* right = rhs.TryInstruction();
 					if (left == nullptr || right == nullptr ||
 					    left->GetOpcode() != ValueOpcode::LogicalAnd ||
 					    right->GetOpcode() != ValueOpcode::LogicalAnd ||
-					    (!HasOneUse(*left) && !HasOneUse(*right))) return;
+					    (!HasOneUse(*left) && !HasOneUse(*right)))
+						return;
 					// Factor a shared execution predicate without retaining more operations.
 					for (uint32_t a = 0; a < 2u; ++a) {
 						for (uint32_t b = 0; b < 2u; ++b) {
 							const auto common = Arg(*left, a);
 							if (common != Arg(*right, b)) continue;
-							const auto either = Value(&*worklist.Prepend(block, instruction,
-							    ValueOpcode::LogicalOr, {Arg(*left, a ^ 1u), Arg(*right, b ^ 1u)}));
+							const auto either = Value(
+							    &*worklist.Prepend(block, instruction, ValueOpcode::LogicalOr,
+							                       {Arg(*left, a ^ 1u), Arg(*right, b ^ 1u)}));
 							Replace(inst, Value(&*worklist.Prepend(block, instruction,
-							    ValueOpcode::LogicalAnd, {common, either})));
+							                                       ValueOpcode::LogicalAnd,
+							                                       {common, either})));
 							return;
 						}
 					}
@@ -853,12 +875,14 @@ public:
 		if (inst.GetOpcode() != ValueOpcode::INotEqual32 || !Immediate(Arg(inst, 1), 0u)) return;
 		const auto* bit = Arg(inst, 0).TryInstruction();
 		if (bit == nullptr || bit->GetOpcode() != ValueOpcode::BitwiseAnd32 ||
-		    !Immediate(Arg(*bit, 1), 1u)) return;
+		    !Immediate(Arg(*bit, 1), 1u))
+			return;
 		const auto* shift = Arg(*bit, 0).TryInstruction();
 		if (shift == nullptr || shift->GetOpcode() != ValueOpcode::ShiftRightLogical32) return;
 		const auto* index = Arg(*shift, 1).TryInstruction();
 		if (index == nullptr || index->GetOpcode() != ValueOpcode::BitwiseAnd32 ||
-		    !Immediate(Arg(*index, 1), 31u)) return;
+		    !Immediate(Arg(*index, 1), 31u))
+			return;
 		const auto* lane = Arg(*index, 0).TryInstruction();
 		if (lane == nullptr || lane->GetOpcode() != ValueOpcode::LaneId) return;
 		const auto mask = Arg(*shift, 0);
@@ -878,8 +902,8 @@ private:
 	}
 
 	static Value BallotPredicate(const Inst& inst) {
-		if (inst.GetOpcode() != ValueOpcode::CompositeExtractU32x4 ||
-		    !Immediate(Arg(inst, 1), 0u)) return {};
+		if (inst.GetOpcode() != ValueOpcode::CompositeExtractU32x4 || !Immediate(Arg(inst, 1), 0u))
+			return {};
 		const auto* source = Arg(inst, 0).TryInstruction();
 		if (source == nullptr) return {};
 		// Helper lanes keep the per-lane EXEC, so the live mask projects to true.
@@ -902,7 +926,8 @@ private:
 		if (!m_visited.insert(inst).second) return true;
 		const auto op = inst->GetOpcode();
 		if (op != ValueOpcode::BitwiseAnd32 && op != ValueOpcode::BitwiseOr32 &&
-		    op != ValueOpcode::BitwiseNot32 && op != ValueOpcode::SelectU32 && op != ValueOpcode::Phi)
+		    op != ValueOpcode::BitwiseNot32 && op != ValueOpcode::SelectU32 &&
+		    op != ValueOpcode::Phi)
 			return false;
 		for (size_t arg = op == ValueOpcode::SelectU32 ? 1u : 0u; arg < inst->NumArgs(); ++arg) {
 			if (!CanProject(Arg(*inst, arg))) return false;
@@ -913,58 +938,64 @@ private:
 	Value Project(Value value) {
 		if (value.IsImmediate()) return Value(value.U32() != 0u);
 		auto* source = value.TryInstruction();
-		if (const auto found = m_values.find(source); found != m_values.end()) return found->second.Resolve();
+		if (const auto found = m_values.find(source); found != m_values.end())
+			return found->second.Resolve();
 		if (const auto predicate = BallotPredicate(*source); !predicate.IsEmpty()) return predicate;
-		auto* block = source->Parent();
+		auto*      block = source->Parent();
 		const auto where = m_worklist.locations.at(source).instruction;
-		const auto op = source->GetOpcode() == ValueOpcode::BitwiseAnd32 ? ValueOpcode::LogicalAnd
-		              : source->GetOpcode() == ValueOpcode::BitwiseOr32 ? ValueOpcode::LogicalOr
-		              : source->GetOpcode() == ValueOpcode::BitwiseNot32 ? ValueOpcode::LogicalNot
-		              : source->GetOpcode() == ValueOpcode::SelectU32 ? ValueOpcode::SelectU1
-		                                                               : ValueOpcode::Phi;
-		auto result = op == ValueOpcode::Phi ? m_worklist.Prepend(*block, where, op)
-		            : op == ValueOpcode::LogicalNot
-		                ? m_worklist.Prepend(*block, where, op, {Value(false)})
-		            : op == ValueOpcode::SelectU1
-		                ? m_worklist.Prepend(*block, where, op, {Arg(*source, 0), Value(false), Value(false)})
-		                : m_worklist.Prepend(*block, where, op, {Value(false), Value(false)});
+		const auto op = source->GetOpcode() == ValueOpcode::BitwiseAnd32   ? ValueOpcode::LogicalAnd
+		                : source->GetOpcode() == ValueOpcode::BitwiseOr32  ? ValueOpcode::LogicalOr
+		                : source->GetOpcode() == ValueOpcode::BitwiseNot32 ? ValueOpcode::LogicalNot
+		                : source->GetOpcode() == ValueOpcode::SelectU32    ? ValueOpcode::SelectU1
+		                                                                   : ValueOpcode::Phi;
+		auto result   = op == ValueOpcode::Phi ? m_worklist.Prepend(*block, where, op)
+		                : op == ValueOpcode::LogicalNot
+		                    ? m_worklist.Prepend(*block, where, op, {Value(false)})
+		                : op == ValueOpcode::SelectU1
+		                    ? m_worklist.Prepend(*block, where, op,
+		                                         {Arg(*source, 0), Value(false), Value(false)})
+		                    : m_worklist.Prepend(*block, where, op, {Value(false), Value(false)});
 		m_values.emplace(source, Value(&*result));
 		if (op == ValueOpcode::Phi) result->SetFlags(Type::U1);
 		for (size_t arg = op == ValueOpcode::SelectU1 ? 1u : 0u; arg < source->NumArgs(); ++arg) {
 			const auto projected = Project(Arg(*source, arg));
-			if (op == ValueOpcode::Phi) result->AddPhiOperand(source->PhiBlock(arg), projected);
-			else result->SetArg(arg, projected);
+			if (op == ValueOpcode::Phi)
+				result->AddPhiOperand(source->PhiBlock(arg), projected);
+			else
+				result->SetArg(arg, projected);
 		}
 		FoldInstruction(*block, result, m_worklist);
 		return Value(&*result).Resolve();
 	}
 
-	FoldWorklist& m_worklist;
-	std::unordered_set<const Inst*> m_visited;
+	FoldWorklist&                          m_worklist;
+	std::unordered_set<const Inst*>        m_visited;
 	std::unordered_map<const Inst*, Value> m_values;
-	bool m_grounded = false;
+	bool                                   m_grounded = false;
 };
 
 } // namespace
 
 void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
-	FoldWorklist worklist;
+	FoldWorklist       worklist;
 	LaneMaskProjection mask_projection(worklist);
 	for (auto* block: blocks)
-		for (auto inst = block->begin(); inst != block->end(); ++inst) worklist.Register(inst);
-	std::vector<Use> users;
+		for (auto inst = block->begin(); inst != block->end(); ++inst)
+			worklist.Register(inst);
+	std::vector<Use>   users;
 	std::vector<Value> operands;
-	const auto drain = [&] {
+	const auto         drain = [&] {
 		do {
 			for (size_t i = 0; i < worklist.pending.size(); ++i) {
 				auto& location    = *worklist.pending[i];
-				location.queued = false;
+				location.queued   = false;
 				auto*      inst   = &*location.instruction;
 				const auto opcode = inst->GetOpcode();
 				if (opcode == ValueOpcode::Identity || opcode == ValueOpcode::Void) continue;
 				users.assign(inst->Uses().begin(), inst->Uses().end());
 				operands.clear();
-				for (size_t arg = 0; arg < inst->NumArgs(); ++arg) operands.push_back(inst->Arg(arg));
+				for (size_t arg = 0; arg < inst->NumArgs(); ++arg)
+					operands.push_back(inst->Arg(arg));
 				mask_projection.Fold(*inst, wave_size);
 				FoldInstruction(*inst->Parent(), location.instruction, worklist);
 				bool changed = opcode != inst->GetOpcode() || operands.size() != inst->NumArgs();
@@ -1009,7 +1040,8 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 		bitcasts.clear();
 		for (auto& inst: *block) {
 			if (inst.GetOpcode() != ValueOpcode::BitCastF32U32 &&
-			    inst.GetOpcode() != ValueOpcode::BitCastU32F32) continue;
+			    inst.GetOpcode() != ValueOpcode::BitCastU32F32)
+				continue;
 			const auto* source = Arg(inst, 0).TryInstruction();
 			if (source == nullptr) continue;
 			const auto [entry, inserted] = bitcasts.try_emplace(source, &inst);

@@ -34,7 +34,7 @@ public:
 	void               SendCommand(Common::UniqueFunction<void>&& command);
 	void               SendCommandSync(Common::UniqueFunction<void>&& command);
 	// SendCommandSync for a read back of guest memory, which RunReadBacks may also run.
-	void               SendReadBackSync(Common::UniqueFunction<void>&& command);
+	void SendReadBackSync(Common::UniqueFunction<void>&& command);
 
 	// Submitted command memory is borrowed and must remain valid until GPU execution completes.
 	void Submit(std::span<const uint32_t> commands);
@@ -47,9 +47,9 @@ public:
 	[[nodiscard]] int GetFrameNum() const;
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
-	// The GPU thread, in a wait for a thread that may be waiting for a read back: runs the read backs queued and no
-	// other command, as the draw in progress is half prepared. An unmap queued before one hasn't run yet, so what the
-	// read back reaches is still mapped.
+	// The GPU thread, in a wait for a thread that may be waiting for a read back: runs the read
+	// backs queued and no other command, as the draw in progress is half prepared. An unmap queued
+	// before one hasn't run yet, so what the read back reaches is still mapped.
 	static void RunReadBacks();
 
 private:
@@ -73,7 +73,7 @@ private:
 		uint64_t                  flip_request_id = 0;
 		// The game's heap entries it changed before it submitted this (GuestImageHeap::Diff).
 		std::vector<ImageHeapChange> heap_changes;
-		uint64_t                  seq             = 0; // order of Enqueue, for compute ahead
+		uint64_t                     seq = 0; // order of Enqueue, for compute ahead
 	};
 
 	void              Enqueue(Submission submission);

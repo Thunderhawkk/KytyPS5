@@ -2,31 +2,30 @@
 
 #include "common/abi.h"
 #include "common/assert.h"
-
-#include <cstdio>
-#include <cstdlib>
-#include <mutex>
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
-
-#include <fmt/format.h>
-#include <xbyak/xbyak.h>
-#include <xbyak/xbyak_util.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fmt/format.h>
 #include <map>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <xbyak/xbyak.h>
+#include <xbyak/xbyak_util.h>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
-// Lean's first walker read a pointer below 64 KB (and its levels below) as zero tables (c527c28ba); a load
-// there through such a pointer stays a zero read. Any other fault fails the walk: the readers fail there.
+// Lean's first walker read a pointer below 64 KB (and its levels below) as zero tables (c527c28ba);
+// a load there through such a pointer stays a zero read. Any other fault fails the walk: the
+// readers fail there.
 constexpr uint64_t NullPointerLoads = 0x20000;
 
 namespace {
@@ -35,8 +34,9 @@ std::atomic<SrtCleanReader> g_clean_reader = nullptr;
 // An interpreter load the exception handler completed as 0 (SrtPointerFaultedLoad): its read fails.
 thread_local bool t_pointer_faulted = false;
 
-// The interpreter's guest loads, as the x86 walker's: mov eax, [r10] (41 8b 02), which the exception handler completes
-// from the clean reader when it faults (SrtPointerLoadLength). No check costs anything on a page no shader wrote.
+// The interpreter's guest loads, as the x86 walker's: mov eax, [r10] (41 8b 02), which the
+// exception handler completes from the clean reader when it faults (SrtPointerLoadLength). No check
+// costs anything on a page no shader wrote.
 class PointerLoad: public Xbyak::CodeGenerator {
 public:
 	using Function = uint32_t(KYTY_SYSV_ABI*)(uint64_t address);
@@ -57,9 +57,10 @@ const PointerLoad& PointerLoader() {
 	return loader;
 }
 
-// A walk's read by pointer (no reader). Up to 16 words, or any read below NullPointerLoads, load one by one through
-// PointerLoad, whose faults on unmapped memory read zero (false past NullPointerLoads, as the x86 walker's); a longer
-// read (a whole descriptor table) is copied, and a fault there reads its page back, as before.
+// A walk's read by pointer (no reader). Up to 16 words, or any read below NullPointerLoads, load
+// one by one through PointerLoad, whose faults on unmapped memory read zero (false past
+// NullPointerLoads, as the x86 walker's); a longer read (a whole descriptor table) is copied, and a
+// fault there reads its page back, as before.
 [[nodiscard]] bool ReadByPointer(uint64_t address, std::span<uint32_t> values) {
 	if (values.size() > 16u && address >= NullPointerLoads) {
 		std::memcpy(values.data(), reinterpret_cast<const void*>(address), values.size_bytes());
@@ -67,7 +68,8 @@ const PointerLoad& PointerLoader() {
 	}
 	const auto load   = PointerLoader().function;
 	t_pointer_faulted = false;
-	for (size_t i = 0; i < values.size(); i++) values[i] = load(address + 4u * i);
+	for (size_t i = 0; i < values.size(); i++)
+		values[i] = load(address + 4u * i);
 	return !t_pointer_faulted;
 }
 
@@ -93,10 +95,10 @@ uint32_t SrtPointerLoadLength(uint64_t rip) {
 }
 
 SrtRuntime SrtReadCapture::ObservedRuntime() {
-	auto runtime = m_source;
+	auto runtime     = m_source;
 	runtime.userdata = this;
-	runtime.read_specialization_memory = m_source.read_specialization_memory != nullptr
-	                                         ? ReadStrict : nullptr;
+	runtime.read_specialization_memory =
+	    m_source.read_specialization_memory != nullptr ? ReadStrict : nullptr;
 	runtime.read_memory = ReadOrdinary;
 	return runtime;
 }
@@ -123,21 +125,23 @@ bool SrtReadCapture::ReadOrdinary(void* userdata, uint64_t address, std::span<ui
 
 SrtRuntime SrtReadLog::Recording(const SrtRuntime& source, size_t max_words) {
 	m_max_words = max_words;
-	m_source = source;
+	m_source    = source;
 	m_user_data.assign(source.user_data.begin(), source.user_data.end());
 	m_workgroup_counts.assign(source.workgroup_counts.begin(), source.workgroup_counts.end());
 	m_workgroup_size.assign(source.workgroup_size.begin(), source.workgroup_size.end());
 	m_reads.clear();
 	m_words.clear();
-	m_valid = true;
-	auto runtime = source;
+	m_valid          = true;
+	auto runtime     = source;
 	runtime.userdata = this;
-	runtime.read_specialization_memory = source.read_specialization_memory != nullptr ? ReadStrict : nullptr;
+	runtime.read_specialization_memory =
+	    source.read_specialization_memory != nullptr ? ReadStrict : nullptr;
 	runtime.read_memory = ReadOrdinary;
 	return runtime;
 }
 
-bool SrtReadLog::Read(const SrtRuntime& via, bool strict, uint64_t address, std::span<uint32_t> values) {
+bool SrtReadLog::Read(const SrtRuntime& via, bool strict, uint64_t address,
+                      std::span<uint32_t> values) {
 	if (strict) return via.read_specialization_memory(via.userdata, address, values);
 	if (via.read_memory != nullptr) return via.read_memory(via.userdata, address, values);
 	return ReadByPointer(address, values);
@@ -147,10 +151,11 @@ bool SrtReadLog::Record(bool strict, uint64_t address, std::span<uint32_t> value
 	const bool ok = Read(m_source, strict, address, values);
 	if (m_valid && m_words.size() + values.size() > m_max_words) m_valid = false;
 	if (!m_valid) return ok;
-	// A successful read that goes on where the last one ended, of the same kind and on the same 4 KiB page (the page
-	// cache's, GuestPageReadCache), extends it: read again whole it gives the same outcome and words as in parts. At
-	// Marvel's Wolverine's Trask outpost a take's log was about 76 reads of one word each, three in four of them going
-	// on from the last, and the GPU thread proved them one by one (3.8 ms a frame).
+	// A successful read that goes on where the last one ended, of the same kind and on the same 4
+	// KiB page (the page cache's, GuestPageReadCache), extends it: read again whole it gives the
+	// same outcome and words as in parts. At Marvel's Wolverine's Trask outpost a take's log was
+	// about 76 reads of one word each, three in four of them going on from the last, and the GPU
+	// thread proved them one by one (3.8 ms a frame).
 	if (ok && !values.empty() && !m_reads.empty()) {
 		auto&          last = m_reads.back();
 		constexpr auto page = [](uint64_t at) { return at >> 12u; };
@@ -163,8 +168,8 @@ bool SrtReadLog::Record(bool strict, uint64_t address, std::span<uint32_t> value
 		}
 	}
 	// A failed read decides the result as much as a successful one.
-	m_reads.push_back({address, static_cast<uint32_t>(m_words.size()), static_cast<uint32_t>(values.size()),
-	                   strict, ok});
+	m_reads.push_back({address, static_cast<uint32_t>(m_words.size()),
+	                   static_cast<uint32_t>(values.size()), strict, ok});
 	if (ok) m_words.insert(m_words.end(), values.begin(), values.end());
 	return ok;
 }
@@ -184,9 +189,11 @@ void SrtReadLog::RecordWalk(const ResourcePlan& plan, std::span<const uint32_t> 
 	const auto  reach   = (plan.control_flow.size() + 7u) / 8u;
 	m_walk.assign(scratch, scratch + plan.srt_outputs / 8u);
 	m_walk.resize(m_walk.size() + reach, 0u);
-	std::memcpy(m_walk.data() + plan.srt_outputs / 8u, reinterpret_cast<const uint8_t*>(scratch) + plan.srt_reach,
+	std::memcpy(m_walk.data() + plan.srt_outputs / 8u,
+	            reinterpret_cast<const uint8_t*>(scratch) + plan.srt_reach,
 	            plan.control_flow.size());
-	m_walk.insert(m_walk.end(), scratch + plan.srt_captures / 8u, scratch + plan.srt_captures / 8u + plan.srt_loads);
+	m_walk.insert(m_walk.end(), scratch + plan.srt_captures / 8u,
+	              scratch + plan.srt_captures / 8u + plan.srt_loads);
 	// MaterializeResources appends indirect mappings after the walk's words.
 	m_walk_flat.assign(flat.begin(), flat.begin() + std::min(flat.size(), plan.srt_reads.size()));
 	m_walk_fills = plan.srt_fills;
@@ -194,10 +201,10 @@ void SrtReadLog::RecordWalk(const ResourcePlan& plan, std::span<const uint32_t> 
 
 namespace {
 
-// A log's reads are a few words each, thousands of times a frame: no allocation per call. Not cleared: a read that
-// succeeds fills what it's given, and one that fails isn't compared. Callers keep one per thread: a read over 64 words
-// (Marvel's Wolverine's smoke trail at place 103) otherwise allocated and freed a vector on every check, 3.7 % of the
-// GPU thread there.
+// A log's reads are a few words each, thousands of times a frame: no allocation per call. Not
+// cleared: a read that succeeds fills what it's given, and one that fails isn't compared. Callers
+// keep one per thread: a read over 64 words (Marvel's Wolverine's smoke trail at place 103)
+// otherwise allocated and freed a vector on every check, 3.7 % of the GPU thread there.
 class ReadWords {
 public:
 	[[nodiscard]] std::span<uint32_t> Get(uint32_t count) {
@@ -218,26 +225,31 @@ bool SrtReadLog::Repeats(const SrtRuntime& runtime, const ResourcePlan& plan,
 	if (walked != nullptr) *walked = nullptr;
 	if (!m_valid || runtime.shader_base != m_source.shader_base ||
 	    runtime.indirect_args_address != m_source.indirect_args_address ||
-	    runtime.image_heap != m_source.image_heap || runtime.guest_image_heap != m_source.guest_image_heap ||
+	    runtime.image_heap != m_source.image_heap ||
+	    runtime.guest_image_heap != m_source.guest_image_heap ||
 	    runtime.read_memory != m_source.read_memory ||
 	    runtime.read_specialization_memory != m_source.read_specialization_memory ||
-	    runtime.userdata != m_source.userdata || !std::ranges::equal(runtime.user_data, m_user_data) ||
+	    runtime.userdata != m_source.userdata ||
+	    !std::ranges::equal(runtime.user_data, m_user_data) ||
 	    !std::ranges::equal(runtime.workgroup_counts, m_workgroup_counts) ||
 	    !std::ranges::equal(runtime.workgroup_size, m_workgroup_size))
 		return false;
 	if (m_walked) {
-		// The walk reads first, as in MaterializeResources; what it gave decides the reads after it.
+		// The walk reads first, as in MaterializeResources; what it gave decides the reads after
+		// it.
 		if (!runtime.direct_reads || !WalkSrt(plan, runtime, m_check_flat, nullptr)) return false;
 		if (walked != nullptr) *walked = &m_check_flat;
-		// A word left to the GPU reads 0: the same flat buffer repeats only with the same words left to the GPU.
+		// A word left to the GPU reads 0: the same flat buffer repeats only with the same words
+		// left to the GPU.
 		if (m_check_flat != m_walk_flat || plan.srt_fills != m_walk_fills) return false;
 		const auto* scratch  = plan.srt_scratch.data();
 		const auto  outputs  = plan.srt_outputs / 8u;
 		const auto  reach    = (plan.control_flow.size() + 7u) / 8u;
 		const auto* captures = scratch + plan.srt_captures / 8u;
-		if (m_walk.size() != outputs + reach + plan.srt_loads || !std::equal(scratch, scratch + outputs, m_walk.data()) ||
-		    std::memcmp(reinterpret_cast<const uint8_t*>(scratch) + plan.srt_reach, m_walk.data() + outputs,
-		                plan.control_flow.size()) != 0 ||
+		if (m_walk.size() != outputs + reach + plan.srt_loads ||
+		    !std::equal(scratch, scratch + outputs, m_walk.data()) ||
+		    std::memcmp(reinterpret_cast<const uint8_t*>(scratch) + plan.srt_reach,
+		                m_walk.data() + outputs, plan.control_flow.size()) != 0 ||
 		    !std::equal(captures, captures + plan.srt_loads, m_walk.data() + outputs + reach))
 			return false;
 	}
@@ -259,9 +271,12 @@ bool SrtReadLog::StillReads(SrtMemoryReader read, void* userdata, SrtMemoryPeek 
 			if (!entry.ok) return false;
 			uint64_t address = entry.address;
 			for (size_t done = 0; done < entry.count;) {
-				const size_t n = std::min<size_t>(entry.count - done, std::max<uint64_t>((4096u - (address & 4095u)) / 4u, 1u));
+				const size_t n = std::min<size_t>(
+				    entry.count - done, std::max<uint64_t>((4096u - (address & 4095u)) / 4u, 1u));
 				const uint32_t* words = peek(userdata, address, n);
-				if (words == nullptr || std::memcmp(words, m_words.data() + entry.first + done, n * 4u) != 0) return false;
+				if (words == nullptr ||
+				    std::memcmp(words, m_words.data() + entry.first + done, n * 4u) != 0)
+					return false;
 				done += n;
 				address += uint64_t {n} * 4u;
 			}
@@ -361,15 +376,16 @@ bool IsRuntimeSelect(ValueOpcode op) {
 // Replay traces: what an op of a trace computes (ResourcePlan::TraceOp::kind), and how the
 // interpreter told the recorder an instruction's result follows from its operands.
 enum TraceKind : uint8_t {
-	TracePure,       // ApplyPureOp over its args
-	TracePass,       // its arg
-	TraceFixed,      // the recorded result: the checks before it fix it
-	TraceUserData,   // user data word imm
+	TracePure,     // ApplyPureOp over its args
+	TracePass,     // its arg
+	TraceFixed,    // the recorded result: the checks before it fix it
+	TraceUserData, // user data word imm
 	TraceShaderBase,
 	TraceRawRead,    // ReadRawSlot; flags bit 0: through the clean runtime
 	TraceCheckZero,  // abandon unless (arg == 0) == flags
 	TraceCheckEqual, // abandon unless (arg 0 == arg 1) == flags
-	TraceCondition,  // a block condition: abandon unless it succeeds (ok) and is nonzero (flags) as recorded
+	TraceCondition,  // a block condition: abandon unless it succeeds (ok) and is nonzero (flags) as
+	                 // recorded
 	TraceFlat,       // flat[imm] = arg
 };
 enum TraceForm : uint8_t {
@@ -454,12 +470,18 @@ bool ApplyPureOp(ValueOpcode op, bool flush, const uint64_t* args, uint64_t& res
 		case ValueOpcode::ISub64: result = a - b; return true;
 		case ValueOpcode::IMul32: result = static_cast<uint32_t>(a * b); return true;
 		case ValueOpcode::UMulHi:
-			result = (static_cast<uint64_t>(static_cast<uint32_t>(a)) * static_cast<uint32_t>(b)) >> 32u;
+			result =
+			    (static_cast<uint64_t>(static_cast<uint32_t>(a)) * static_cast<uint32_t>(b)) >> 32u;
 			return true;
-		case ValueOpcode::UMin32: result = std::min(static_cast<uint32_t>(a), static_cast<uint32_t>(b)); return true;
-		case ValueOpcode::UMax32: result = std::max(static_cast<uint32_t>(a), static_cast<uint32_t>(b)); return true;
+		case ValueOpcode::UMin32:
+			result = std::min(static_cast<uint32_t>(a), static_cast<uint32_t>(b));
+			return true;
+		case ValueOpcode::UMax32:
+			result = std::max(static_cast<uint32_t>(a), static_cast<uint32_t>(b));
+			return true;
 		case ValueOpcode::SMax32:
-			result = static_cast<uint32_t>(std::max(static_cast<int32_t>(a), static_cast<int32_t>(b)));
+			result =
+			    static_cast<uint32_t>(std::max(static_cast<int32_t>(a), static_cast<int32_t>(b)));
 			return true;
 		case ValueOpcode::ConvertF32U32:
 			result = std::bit_cast<uint32_t>(static_cast<float>(static_cast<uint32_t>(a)));
@@ -468,22 +490,23 @@ bool ApplyPureOp(ValueOpcode op, bool flush, const uint64_t* args, uint64_t& res
 			// The conversion saturates and maps NaN to zero.
 			const auto value = F32(a);
 			result           = std::isnan(value) || value <= 0.0f ? 0u
-			                   : value >= 4294967296.0f ? UINT32_MAX
-			                                            : static_cast<uint32_t>(value);
+			                   : value >= 4294967296.0f           ? UINT32_MAX
+			                                                      : static_cast<uint32_t>(value);
 			return true;
 		}
 		case ValueOpcode::ConvertS32F32: {
 			// The conversion saturates and maps NaN to zero.
 			const auto value = F32(a);
-			result           = std::isnan(value) ? 0u
-			                   : value >= 2147483648.0f ? static_cast<uint32_t>(INT32_MAX)
-			                   : value <= -2147483648.0f
-			                       ? static_cast<uint32_t>(INT32_MIN)
-			                       : static_cast<uint32_t>(static_cast<int32_t>(value));
+			result = std::isnan(value)         ? 0u
+			         : value >= 2147483648.0f  ? static_cast<uint32_t>(INT32_MAX)
+			         : value <= -2147483648.0f ? static_cast<uint32_t>(INT32_MIN)
+			                                   : static_cast<uint32_t>(static_cast<int32_t>(value));
 			return true;
 		}
 		case ValueOpcode::FPMul32: result = std::bit_cast<uint32_t>(F32(a) * F32(b)); return true;
-		case ValueOpcode::FPTrunc32: result = std::bit_cast<uint32_t>(std::trunc(F32(a))); return true;
+		case ValueOpcode::FPTrunc32:
+			result = std::bit_cast<uint32_t>(std::trunc(F32(a)));
+			return true;
 		case ValueOpcode::FPRecipIFlag32: {
 			const auto exponent = (a >> 23u) & 0xffu;
 			// Normal positive powers of two have exact normal reciprocals in every FP mode.
@@ -500,7 +523,8 @@ bool ApplyPureOp(ValueOpcode op, bool flush, const uint64_t* args, uint64_t& res
 				}
 				return F32(bits);
 			};
-			result = op == ValueOpcode::FPOrdLessThanEqual32 ? operand(a) <= operand(b) : operand(a) >= operand(b);
+			result = op == ValueOpcode::FPOrdLessThanEqual32 ? operand(a) <= operand(b)
+			                                                 : operand(a) >= operand(b);
 			return true;
 		}
 		case ValueOpcode::BitwiseAnd32: result = static_cast<uint32_t>(a & b); return true;
@@ -508,12 +532,17 @@ bool ApplyPureOp(ValueOpcode op, bool flush, const uint64_t* args, uint64_t& res
 		case ValueOpcode::BitwiseOr32: result = static_cast<uint32_t>(a | b); return true;
 		case ValueOpcode::BitwiseXor32: result = static_cast<uint32_t>(a ^ b); return true;
 		case ValueOpcode::BitwiseNot32: result = ~static_cast<uint32_t>(a); return true;
-		case ValueOpcode::ShiftLeftLogical32: result = static_cast<uint32_t>(a) << (b & 31u); return true;
+		case ValueOpcode::ShiftLeftLogical32:
+			result = static_cast<uint32_t>(a) << (b & 31u);
+			return true;
 		case ValueOpcode::ShiftLeftLogical64: result = a << (b & 63u); return true;
-		case ValueOpcode::ShiftRightLogical32: result = static_cast<uint32_t>(a) >> (b & 31u); return true;
+		case ValueOpcode::ShiftRightLogical32:
+			result = static_cast<uint32_t>(a) >> (b & 31u);
+			return true;
 		case ValueOpcode::ShiftRightLogical64: result = a >> (b & 63u); return true;
 		case ValueOpcode::ShiftRightArithmetic32:
-			result = static_cast<uint32_t>(std::bit_cast<int32_t>(static_cast<uint32_t>(a)) >> (b & 31u));
+			result = static_cast<uint32_t>(std::bit_cast<int32_t>(static_cast<uint32_t>(a)) >>
+			                               (b & 31u));
 			return true;
 		case ValueOpcode::ShiftRightArithmetic64:
 			result = static_cast<uint64_t>(std::bit_cast<int64_t>(a) >> (b & 63u));
@@ -527,7 +556,7 @@ bool ApplyPureOp(ValueOpcode op, bool flush, const uint64_t* args, uint64_t& res
 			const auto mask = width == 32u  ? UINT32_MAX
 			                  : width == 0u ? 0u
 			                                : (uint32_t {1} << width) - 1u;
-			result = width == 0u ? 0u : (static_cast<uint32_t>(a) >> offset) & mask;
+			result          = width == 0u ? 0u : (static_cast<uint32_t>(a) >> offset) & mask;
 			return true;
 		}
 		case ValueOpcode::BitFieldSExtract: {
@@ -559,33 +588,48 @@ bool ApplyPureOp(ValueOpcode op, bool flush, const uint64_t* args, uint64_t& res
 				return true;
 			}
 			const auto mask = width == 32u ? UINT32_MAX : ((uint32_t {1} << width) - 1u) << offset;
-			result = (static_cast<uint32_t>(a) & ~mask) | ((static_cast<uint32_t>(b) << offset) & mask);
+			result =
+			    (static_cast<uint32_t>(a) & ~mask) | ((static_cast<uint32_t>(b) << offset) & mask);
 			return true;
 		}
-		case ValueOpcode::IEqual32: result = static_cast<uint32_t>(a) == static_cast<uint32_t>(b); return true;
-		case ValueOpcode::INotEqual32: result = static_cast<uint32_t>(a) != static_cast<uint32_t>(b); return true;
+		case ValueOpcode::IEqual32:
+			result = static_cast<uint32_t>(a) == static_cast<uint32_t>(b);
+			return true;
+		case ValueOpcode::INotEqual32:
+			result = static_cast<uint32_t>(a) != static_cast<uint32_t>(b);
+			return true;
 		case ValueOpcode::IEqual64: result = a == b; return true;
 		case ValueOpcode::INotEqual64: result = a != b; return true;
-		case ValueOpcode::ULessThan32: result = static_cast<uint32_t>(a) < static_cast<uint32_t>(b); return true;
-		case ValueOpcode::ULessThanEqual32: result = static_cast<uint32_t>(a) <= static_cast<uint32_t>(b); return true;
-		case ValueOpcode::UGreaterThan32: result = static_cast<uint32_t>(a) > static_cast<uint32_t>(b); return true;
+		case ValueOpcode::ULessThan32:
+			result = static_cast<uint32_t>(a) < static_cast<uint32_t>(b);
+			return true;
+		case ValueOpcode::ULessThanEqual32:
+			result = static_cast<uint32_t>(a) <= static_cast<uint32_t>(b);
+			return true;
+		case ValueOpcode::UGreaterThan32:
+			result = static_cast<uint32_t>(a) > static_cast<uint32_t>(b);
+			return true;
 		case ValueOpcode::SGreaterThanEqual32:
-			result = std::bit_cast<int32_t>(static_cast<uint32_t>(a)) >= std::bit_cast<int32_t>(static_cast<uint32_t>(b));
+			result = std::bit_cast<int32_t>(static_cast<uint32_t>(a)) >=
+			         std::bit_cast<int32_t>(static_cast<uint32_t>(b));
 			return true;
 		case ValueOpcode::LogicalXor: result = (a != 0u) != (b != 0u); return true;
 		case ValueOpcode::LogicalNot: result = a == 0u; return true;
 		case ValueOpcode::CompositeConstructU64:
-			result = static_cast<uint32_t>(a) | (static_cast<uint64_t>(static_cast<uint32_t>(b)) << 32u);
+			result =
+			    static_cast<uint32_t>(a) | (static_cast<uint64_t>(static_cast<uint32_t>(b)) << 32u);
 			return true;
-		case ValueOpcode::CompositeExtractU64: result = static_cast<uint32_t>(a >> (b * 32u)); return true;
+		case ValueOpcode::CompositeExtractU64:
+			result = static_cast<uint32_t>(a >> (b * 32u));
+			return true;
 		default: return false;
 	}
 }
 
 // A raw read once its handle's words (low, high, and for buffers records and word3) and offset are
 // known: the address, the bounds a buffer read keeps to, and the read itself.
-bool ReadRawSlot(const MemoryInfo& mem, ValueOpcode op, const uint64_t* args, const SrtRuntime& runtime,
-                 uint64_t& result) {
+bool ReadRawSlot(const MemoryInfo& mem, ValueOpcode op, const uint64_t* args,
+                 const SrtRuntime& runtime, uint64_t& result) {
 	const bool vector    = op == ValueOpcode::LoadBufferU32;
 	const auto low       = args[0];
 	const auto high      = args[1];
@@ -599,9 +643,9 @@ bool ReadRawSlot(const MemoryInfo& mem, ValueOpcode op, const uint64_t* args, co
 		if (immediate < 0) {
 			return false;
 		}
-		const auto byte_offset =
-		    (static_cast<uint64_t>(immediate) & ~uint64_t {3}) + (static_cast<uint32_t>(offset) & ~3u);
-		const auto stride  = (static_cast<uint32_t>(high) >> 16u) & 0x3fffu;
+		const auto byte_offset = (static_cast<uint64_t>(immediate) & ~uint64_t {3}) +
+		                         (static_cast<uint32_t>(offset) & ~3u);
+		const auto stride      = (static_cast<uint32_t>(high) >> 16u) & 0x3fffu;
 		if (vector) {
 			// Only the uniform, unswizzled structured DWORD address is evaluated on the host.
 			if ((high & (1u << 31u)) != 0u || (word3 & ((1u << 23u) | 0xf0000000u)) != 0u)
@@ -620,13 +664,13 @@ bool ReadRawSlot(const MemoryInfo& mem, ValueOpcode op, const uint64_t* args, co
 		}
 		address = (base & ~uint64_t {3}) + byte_offset;
 	} else {
-		const auto relative = (immediate & ~int64_t {3}) +
-		                      static_cast<int64_t>(static_cast<uint32_t>(offset) & ~3u);
+		const auto relative =
+		    (immediate & ~int64_t {3}) + static_cast<int64_t>(static_cast<uint32_t>(offset) & ~3u);
 		if (!AddSignedAddress(base & ~uint64_t {3}, relative, address)) {
 			return false;
 		}
 	}
-	uint32_t word = 0;
+	uint32_t   word   = 0;
 	const auto reader = vector ? runtime.read_specialization_memory : runtime.read_memory;
 	if (reader != nullptr) {
 		if (!reader(runtime.userdata, address, {&word, 1})) {
@@ -803,7 +847,8 @@ private:
 		if (m_wave_uniform && op == ValueOpcode::GetBuiltin) {
 			const auto axis = inst->NumArgs() == 2u ? inst->Arg(1).Resolve() : Value {};
 			return finish(m_program.stage == ShaderType::Compute && inst->NumArgs() == 2u &&
-			              inst->Arg(0) == Value(static_cast<uint32_t>(StageInputKind::WorkgroupId)) &&
+			              inst->Arg(0) ==
+			                  Value(static_cast<uint32_t>(StageInputKind::WorkgroupId)) &&
 			              axis.IsImmediate() && axis.GetType() == Type::U32 && axis.U32() < 3u);
 		}
 		if (op == ValueOpcode::Phi) {
@@ -848,8 +893,9 @@ private:
 			}
 			if (op == ValueOpcode::LoadBufferU32) {
 				const auto guard = inst->Arg(4).Resolve();
-				return finish(Validate(inst->Arg(0)) &&
-				              ((!m_active_mask.IsEmpty() && guard == m_active_mask) || Validate(guard)));
+				return finish(
+				    Validate(inst->Arg(0)) &&
+				    ((!m_active_mask.IsEmpty() && guard == m_active_mask) || Validate(guard)));
 			}
 		} else if (op == ValueOpcode::CompositeExtractU64) {
 			const auto index = inst->NumArgs() == 2 ? inst->Arg(1).Resolve() : Value {};
@@ -895,14 +941,15 @@ private:
 class ReadShim {
 public:
 	explicit ReadShim(const SrtRuntime& source): m_source(source), m_runtime(source) {
-		m_runtime.userdata                   = this;
-		m_runtime.read_memory                = source.read_memory != nullptr ? Ordinary : nullptr;
-		m_runtime.read_specialization_memory = source.read_specialization_memory != nullptr ? Strict : nullptr;
+		m_runtime.userdata    = this;
+		m_runtime.read_memory = source.read_memory != nullptr ? Ordinary : nullptr;
+		m_runtime.read_specialization_memory =
+		    source.read_specialization_memory != nullptr ? Strict : nullptr;
 		Reads().clear();
 		Words().clear();
 	}
 	[[nodiscard]] const SrtRuntime& Runtime() const { return m_runtime; }
-	void Serve() { m_serving = true; }
+	void                            Serve() { m_serving = true; }
 
 private:
 	struct Read {
@@ -932,11 +979,11 @@ private:
 			}
 			m_next = reads.size();
 		}
-		const bool ok = (strict ? m_source.read_specialization_memory : m_source.read_memory)(
-		    m_source.userdata, address, values);
+		const bool ok = (strict ? m_source.read_specialization_memory
+		                        : m_source.read_memory)(m_source.userdata, address, values);
 		if (!m_serving) {
-			reads.push_back({address, static_cast<uint32_t>(words.size()), static_cast<uint32_t>(values.size()),
-			                 strict, ok});
+			reads.push_back({address, static_cast<uint32_t>(words.size()),
+			                 static_cast<uint32_t>(values.size()), strict, ok});
 			if (ok) words.insert(words.end(), values.begin(), values.end());
 		}
 		return ok;
@@ -959,18 +1006,20 @@ private:
 // Replay traces. RefreshFlatBuffer, interpreted, evaluates a few hundred instructions through
 // memoized recursive walkers, with nested EXEC walkers and a fixed-point pass over the blocks; that
 // was a sixth of the GPU thread on Marvel's Wolverine's title scenes. The recorder writes one
-// interpreted refresh down as the evaluations it made, in order: each instruction a walker evaluated
-// is an op over the refs of the operands it asked for. The next refresh of the plan replays the
-// list in a loop and checks, at the point the interpreter made it, every choice that depended on a
-// value: the arm a Select took, where a LogicalAnd or LogicalOr stopped, the early exits of
-// ULessThan(Equal)32, a Phi's agreeing operands, a buffer read's lane guard, each block condition's
-// outcome. Every op must also succeed or fail as recorded. Then the replay evaluated what the
-// interpreter would have, in the same order, and reads only what it would have read; at the first
-// check that fails it gives up and the interpreter takes over (ReadShim). After a replay the walkers'
-// memos hold what the interpreted refresh left in them (Trace::seeds), for the evaluations after it.
+// interpreted refresh down as the evaluations it made, in order: each instruction a walker
+// evaluated is an op over the refs of the operands it asked for. The next refresh of the plan
+// replays the list in a loop and checks, at the point the interpreter made it, every choice that
+// depended on a value: the arm a Select took, where a LogicalAnd or LogicalOr stopped, the early
+// exits of ULessThan(Equal)32, a Phi's agreeing operands, a buffer read's lane guard, each block
+// condition's outcome. Every op must also succeed or fail as recorded. Then the replay evaluated
+// what the interpreter would have, in the same order, and reads only what it would have read; at
+// the first check that fails it gives up and the interpreter takes over (ReadShim). After a replay
+// the walkers' memos hold what the interpreted refresh left in them (Trace::seeds), for the
+// evaluations after it.
 class SrtTraceRecorder {
 public:
-	SrtTraceRecorder(ResourcePlan::Trace& trace, const SrtRuntime& ordinary): m_trace(trace), m_ordinary(ordinary) {
+	SrtTraceRecorder(ResourcePlan::Trace& trace, const SrtRuntime& ordinary)
+	    : m_trace(trace), m_ordinary(ordinary) {
 		m_trace.ops.clear();
 		m_trace.immediates.clear();
 		m_trace.seeds.clear();
@@ -999,11 +1048,14 @@ public:
 	}
 	// flags bit 0: the operand was zero, bit 1: its low 32 bits were compared.
 	void Check(bool zero, bool low32) {
-		Add({.kind = TraceCheckZero, .flags = static_cast<uint8_t>((zero ? 1u : 0u) | (low32 ? 2u : 0u)),
-		     .args = {m_children.back()}});
+		Add({.kind  = TraceCheckZero,
+		     .flags = static_cast<uint8_t>((zero ? 1u : 0u) | (low32 ? 2u : 0u)),
+		     .args  = {m_children.back()}});
 	}
 	void CheckEqual(bool equal) {
-		Add({.kind = TraceCheckEqual, .flags = equal, .args = {m_children[m_frames.back().begin], m_children.back()}});
+		Add({.kind  = TraceCheckEqual,
+		     .flags = equal,
+		     .args  = {m_children[m_frames.back().begin], m_children.back()}});
 	}
 	void Condition(bool ok, bool nonzero) {
 		Add({.kind = TraceCondition, .flags = nonzero, .ok = ok, .args = {TakeRequest()}});
@@ -1034,7 +1086,7 @@ private:
 	}
 
 	ResourcePlan::Trace& m_trace;
-	SrtRuntime           m_ordinary; // the refreshing walker's: a read through another is a clean read
+	SrtRuntime m_ordinary; // the refreshing walker's: a read through another is a clean read
 	std::vector<int32_t> m_children;
 	std::vector<Frame>   m_frames;
 	// Per walker memo: the op that last gave each evaluation index its value.
@@ -1042,11 +1094,14 @@ private:
 	bool m_aborted = false;
 };
 
-void SrtTraceRecorder::End(const SrtWalker& walker, const Inst& inst, uint32_t index, bool ok, uint64_t value) {
+void SrtTraceRecorder::End(const SrtWalker& walker, const Inst& inst, uint32_t index, bool ok,
+                           uint64_t value) {
 	const auto frame = m_frames.back();
 	m_frames.pop_back();
-	const std::span<const int32_t> operands(m_children.data() + frame.begin, m_children.size() - frame.begin);
-	ResourcePlan::TraceOp op {.ok = ok, .opcode = inst.GetOpcode(), .imm = frame.imm, .value = value};
+	const std::span<const int32_t> operands(m_children.data() + frame.begin,
+	                                        m_children.size() - frame.begin);
+	ResourcePlan::TraceOp          op {
+	    .ok = ok, .opcode = inst.GetOpcode(), .imm = frame.imm, .value = value};
 	const auto take = [&](size_t first, size_t count, size_t limit) {
 		if (operands.size() < first || count > limit) {
 			m_aborted = true;
@@ -1056,9 +1111,10 @@ void SrtTraceRecorder::End(const SrtWalker& walker, const Inst& inst, uint32_t i
 		op.count = static_cast<uint8_t>(count);
 	};
 	const auto pure = [&](uint32_t arity) {
-		op.kind = TracePure;
-		op.imm  = arity;
-		op.flags = (op.opcode == ValueOpcode::FPOrdLessThanEqual32 || op.opcode == ValueOpcode::FPOrdGreaterThanEqual32) &&
+		op.kind  = TracePure;
+		op.imm   = arity;
+		op.flags = (op.opcode == ValueOpcode::FPOrdLessThanEqual32 ||
+		            op.opcode == ValueOpcode::FPOrdGreaterThanEqual32) &&
 		           inst.Flags<FPCompareFlags>().flush_input_denorms;
 		take(0, operands.size(), arity);
 	};
@@ -1092,10 +1148,11 @@ void SrtTraceRecorder::End(const SrtWalker& walker, const Inst& inst, uint32_t i
 		case FormShaderBase: op.kind = TraceShaderBase; break;
 		case FormRawRead: {
 			const auto guarded = (frame.imm & RawReadGuarded) != 0u ? 1u : 0u;
-			op.kind  = TraceRawRead;
-			op.imm   = frame.imm & ~RawReadGuarded;
-			op.flags = walker.m_runtime.read_memory != m_ordinary.read_memory ||
-			           walker.m_runtime.read_specialization_memory != m_ordinary.read_specialization_memory;
+			op.kind            = TraceRawRead;
+			op.imm             = frame.imm & ~RawReadGuarded;
+			op.flags           = walker.m_runtime.read_memory != m_ordinary.read_memory ||
+			                     walker.m_runtime.read_specialization_memory !=
+			                         m_ordinary.read_specialization_memory;
 			take(guarded, operands.size() - std::min<size_t>(operands.size(), guarded), 5);
 			break;
 		}
@@ -1112,9 +1169,10 @@ void SrtTraceRecorder::End(const SrtWalker& walker, const Inst& inst, uint32_t i
 		default: m_aborted = true; break;
 	}
 	m_children.resize(frame.begin);
-	const auto ref = Add(op);
+	const auto ref  = Add(op);
 	auto*      refs = Find(walker.m_context);
-	if (refs == nullptr) refs = &m_memo.emplace_back(&walker.m_context, std::vector<int32_t> {}).second;
+	if (refs == nullptr)
+		refs = &m_memo.emplace_back(&walker.m_context, std::vector<int32_t> {}).second;
 	if (refs->size() <= index) refs->resize(index + 1u, TraceFailed);
 	(*refs)[index] = ref;
 	m_children.push_back(ref);
@@ -1122,17 +1180,18 @@ void SrtTraceRecorder::End(const SrtWalker& walker, const Inst& inst, uint32_t i
 
 void SrtTraceRecorder::Finish(const SrtWalker& walker, uint8_t key) {
 	if (m_aborted) return;
-	const auto& program = walker.m_program;
-	m_trace.key     = key;
-	m_trace.visited = program.visited_blocks;
-	m_trace.active  = program.active_sources;
+	const auto& program   = walker.m_program;
+	m_trace.key           = key;
+	m_trace.visited       = program.visited_blocks;
+	m_trace.active        = program.active_sources;
 	m_trace.active_images = program.active_images;
 	for (uint8_t root = 0; root < 2u; ++root) {
 		const auto* owner = root == 0u ? &walker : walker.m_clean_evaluator;
 		if (owner == nullptr) continue;
 		const auto& context = owner->m_context;
 		const auto* refs    = Find(context);
-		for (uint32_t index = 0; refs != nullptr && index < refs->size() && index < context.values.size(); ++index) {
+		for (uint32_t index = 0;
+		     refs != nullptr && index < refs->size() && index < context.values.size(); ++index) {
 			const auto ref        = (*refs)[index];
 			const auto generation = context.values[index].generation;
 			if (ref == TraceFailed) continue;
@@ -1143,9 +1202,10 @@ void SrtTraceRecorder::Finish(const SrtWalker& walker, uint8_t key) {
 	m_trace.valid = true;
 }
 
-// The x86 SRT walker of upstream KytyPS5 (d7856753e, faulting loads bdf48dcf3) by nmzik, for the GPU thread:
-// MaterializeResources runs it where the runtime has direct reads and takes its outputs; values it does not
-// know are evaluated by the interpreter below (SrtWalker), as are all walks of the ahead workers.
+// The x86 SRT walker of upstream KytyPS5 (d7856753e, faulting loads bdf48dcf3) by nmzik, for the
+// GPU thread: MaterializeResources runs it where the runtime has direct reads and takes its
+// outputs; values it does not know are evaluated by the interpreter below (SrtWalker), as are all
+// walks of the ahead workers.
 namespace {
 
 bool ImmediateBits(Value value, uint64_t& bits) {
@@ -1184,16 +1244,18 @@ const uint8_t* Scratch(const ResourcePlan& plan) {
 }
 
 thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
-// The running walk's shader-only loads the exception handler completed as 0 (null: it completes none).
-thread_local std::vector<uint64_t>*        t_fill_loads = nullptr;
-std::atomic<SrtFillGate>                   g_fill_gate  = nullptr;
-thread_local bool                         t_walker_faulted = false;
+// The running walk's shader-only loads the exception handler completed as 0 (null: it completes
+// none).
+thread_local std::vector<uint64_t>* t_fill_loads     = nullptr;
+std::atomic<SrtFillGate>            g_fill_gate      = nullptr;
+thread_local bool                   t_walker_faulted = false;
 
 // Every guest load is mov eax, [r10] (41 8b 02), so a fault completes it as a zero read.
 void LoadGuest(Xbyak::CodeGenerator& code, const Xbyak::RegExp& address, bool shader_only = false) {
 	code.lea(code.r10, code.ptr[address]);
 	if (shader_only) {
-		// mov eax, [r10+0] (41 8b 42 00): the same load, which the exception handler tells apart (SrtWalkerShaderOnlyLoad).
+		// mov eax, [r10+0] (41 8b 42 00): the same load, which the exception handler tells apart
+		// (SrtWalkerShaderOnlyLoad).
 		code.db(0x41);
 		code.db(0x8b);
 		code.db(0x42);
@@ -1202,7 +1264,6 @@ void LoadGuest(Xbyak::CodeGenerator& code, const Xbyak::RegExp& address, bool sh
 	}
 	code.mov(code.eax, code.dword[code.r10]);
 }
-
 
 // Emits one x86 function per plan. Each value, per EXEC-mask context, is a memoized thunk with a
 // state byte (0 unevaluated, 1 unknown or in progress, 2 known, 3 a control Phi holding its first
@@ -1234,9 +1295,9 @@ private:
 		Operand              result;
 		std::vector<Operand> args;
 		uint32_t             slot = 0, state = 0;
-		uint32_t             address = UINT32_MAX; // a shader-only read's: scratch offset of its loaded address
-		Xbyak::Label         label;
-		bool                 pending = true, referenced = false, masked = false;
+		uint32_t address = UINT32_MAX; // a shader-only read's: scratch offset of its loaded address
+		Xbyak::Label label;
+		bool         pending = true, referenced = false, masked = false;
 	};
 
 	static constexpr auto Near = Xbyak::CodeGenerator::T_NEAR;
@@ -1250,41 +1311,41 @@ private:
 	}
 
 	uint32_t Context(Value mask) {
-		mask = mask.Resolve();
+		mask             = mask.Resolve();
 		const auto found = std::ranges::find(m_masks, mask);
 		if (found != m_masks.end()) return static_cast<uint32_t>(found - m_masks.begin());
 		m_masks.push_back(mask);
 		return static_cast<uint32_t>(m_masks.size() - 1u);
 	}
 
-	void AddOutput(Value value, uint32_t gate);
-	void Consume(std::vector<std::vector<uint32_t>>& gates);
-	Ref Evaluate(Value value, uint32_t context);
+	void    AddOutput(Value value, uint32_t gate);
+	void    Consume(std::vector<std::vector<uint32_t>>& gates);
+	Ref     Evaluate(Value value, uint32_t context);
 	Operand Analyze(uint32_t index);
 	Operand AnalyzeRead(Node& node, const auto& arg, Operand self);
-	void Layout();
-	void Gate(std::vector<uint32_t>& gates, const Xbyak::Label& skip);
-	void Zero(uint32_t offset, uint32_t size);
-	void Branch(const Operand& operand, const Xbyak::Label& unknown);
-	void Load(const Xbyak::Reg64& reg, const Operand& operand);
-	void Fetch(const Operand& operand, const Xbyak::Label& unknown);
-	void Set(void (Xbyak::CodeGenerator::*condition)(const Xbyak::Operand&));
-	void Store(const Node& node);
-	void EmitNode(uint32_t index);
-	void EmitRead(const Node& node);
-	void EmitStrict(const Node& node);
+	void    Layout();
+	void    Gate(std::vector<uint32_t>& gates, const Xbyak::Label& skip);
+	void    Zero(uint32_t offset, uint32_t size);
+	void    Branch(const Operand& operand, const Xbyak::Label& unknown);
+	void    Load(const Xbyak::Reg64& reg, const Operand& operand);
+	void    Fetch(const Operand& operand, const Xbyak::Label& unknown);
+	void    Set(void (Xbyak::CodeGenerator::*condition)(const Xbyak::Operand&));
+	void    Store(const Node& node);
+	void    EmitNode(uint32_t index);
+	void    EmitRead(const Node& node);
+	void    EmitStrict(const Node& node);
 
-	ResourcePlan&                                     m_plan;
-	Xbyak::CodeGenerator&                             m_code;
-	std::vector<Value>                                m_masks {Value {}};
-	std::deque<Node>                                  m_nodes;
+	ResourcePlan&                                        m_plan;
+	Xbyak::CodeGenerator&                                m_code;
+	std::vector<Value>                                   m_masks {Value {}};
+	std::deque<Node>                                     m_nodes;
 	std::map<std::pair<const Inst*, uint32_t>, uint32_t> m_memo;
-	std::vector<Value>                                m_outputs;
-	std::vector<std::vector<uint32_t>>                m_output_gates;
-	std::unordered_set<const Inst*>                   m_shader_only; // a compute plan's reads only the shader uses
-	Xbyak::Label                                      m_ret;
-	uint32_t m_shader_base = 0, m_reach = 0, m_states = 0, m_states_end = 0;
-	uint32_t m_user_data = 0, m_captures = 0;
+	std::vector<Value>                                   m_outputs;
+	std::vector<std::vector<uint32_t>>                   m_output_gates;
+	std::unordered_set<const Inst*> m_shader_only; // a compute plan's reads only the shader uses
+	Xbyak::Label                    m_ret;
+	uint32_t                        m_shader_base = 0, m_reach = 0, m_states = 0, m_states_end = 0;
+	uint32_t                        m_user_data = 0, m_captures = 0;
 };
 
 void WalkerCompiler::AddOutput(Value value, uint32_t gate) {
@@ -1321,16 +1382,21 @@ void WalkerCompiler::Consume(std::vector<std::vector<uint32_t>>& gates) {
 				if (indirect->selector->rows) add(indirect->selector->rows->source);
 			}
 		}
-		for (const auto source: indirect->sources) add(source);
+		for (const auto source: indirect->sources)
+			add(source);
 		AddOutput(indirect->key_count, root);
 		AddOutput(indirect->selector_first, root);
 		AddOutput(indirect->selector_mask, root);
 	};
-	for (const auto& buffer: m_plan.info.buffers) consume(buffer.source);
-	for (const auto& image: m_plan.info.images) consume(image.source);
+	for (const auto& buffer: m_plan.info.buffers)
+		consume(buffer.source);
+	for (const auto& image: m_plan.info.images)
+		consume(image.source);
 	for (const auto& sampler: m_plan.info.samplers) {
-		const auto* indirect = sampler.source < sources.size() && sources[sampler.source].indirect_descriptor
-		    ? &*sources[sampler.source].indirect_descriptor : nullptr;
+		const auto* indirect =
+		    sampler.source < sources.size() && sources[sampler.source].indirect_descriptor
+		        ? &*sources[sampler.source].indirect_descriptor
+		        : nullptr;
 		if (indirect == nullptr || indirect->sources.empty()) {
 			consume(sampler.source);
 		} else if (indirect->sources[0] < sources.size()) {
@@ -1341,7 +1407,8 @@ void WalkerCompiler::Consume(std::vector<std::vector<uint32_t>>& gates) {
 	if (fill.fill.words != 0) {
 		AddOutput(fill.pattern_size, UINT32_MAX);
 		AddOutput(fill.element_count, UINT32_MAX);
-		for (const auto value: fill.values) AddOutput(value, UINT32_MAX);
+		for (const auto value: fill.values)
+			AddOutput(value, UINT32_MAX);
 	}
 }
 
@@ -1357,7 +1424,8 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
 	const auto* inst = value.TryInstruction();
 	if (inst == nullptr) return {};
 	const auto op = inst->GetOpcode();
-	if (context != 0 && IsRuntimeSelect(op) && inst->NumArgs() == 3 && inst->Arg(0).Resolve() == mask) {
+	if (context != 0 && IsRuntimeSelect(op) && inst->NumArgs() == 3 &&
+	    inst->Arg(0).Resolve() == mask) {
 		return {Evaluate(inst->Arg(1), context).operand, true};
 	}
 	switch (op) {
@@ -1368,7 +1436,8 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
 			const auto* source = inst->Arg(0).ResolveInstruction();
 			const auto  index  = inst->Arg(1).Resolve();
 			if (source == nullptr || source->GetOpcode() != ValueOpcode::CompositeConstructU32x2 ||
-			    !index.IsImmediate() || index.GetType() != Type::U32 || index.U32() >= 2u) return {};
+			    !index.IsImmediate() || index.GetType() != Type::U32 || index.U32() >= 2u)
+				return {};
 			return Evaluate(source->Arg(index.U32()), context);
 		}
 		case ValueOpcode::ReadFirstLane:
@@ -1376,7 +1445,9 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
 			return {Evaluate(inst->Arg(0), Context(inst->Arg(1))).operand};
 		case ValueOpcode::GetUserData: {
 			const auto reg = RegIndex(inst->Arg(0).ScalarRegister());
-			if (reg < m_plan.user_data_base || reg - m_plan.user_data_base >= m_plan.user_data_count) return {};
+			if (reg < m_plan.user_data_base ||
+			    reg - m_plan.user_data_base >= m_plan.user_data_count)
+				return {};
 			return {{Kind::UserData, reg - m_plan.user_data_base}};
 		}
 		case ValueOpcode::GetShaderBase: return {{Kind::ShaderBase}};
@@ -1388,7 +1459,8 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
 			break;
 		default: break;
 	}
-	const auto [found, inserted] = m_memo.try_emplace({inst, context}, static_cast<uint32_t>(m_nodes.size()));
+	const auto [found, inserted] =
+	    m_memo.try_emplace({inst, context}, static_cast<uint32_t>(m_nodes.size()));
 	const auto index = found->second;
 	if (!inserted) {
 		auto& node = m_nodes[index];
@@ -1436,20 +1508,25 @@ WalkerCompiler::Operand WalkerCompiler::Analyze(uint32_t index) {
 		case ValueOpcode::SelectF32: {
 			const auto predicate = arg(inst.Arg(0));
 			if (predicate.kind == Kind::Unknown) return {};
-			if (predicate.kind == Kind::Constant) return arg(inst.Arg(predicate.value != 0u ? 1 : 2));
+			if (predicate.kind == Kind::Constant)
+				return arg(inst.Arg(predicate.value != 0u ? 1 : 2));
 			node.args = {predicate, arg(inst.Arg(1)), arg(inst.Arg(2))};
-			return node.args[1].kind == Kind::Unknown && node.args[2].kind == Kind::Unknown ? Operand {} : self;
+			return node.args[1].kind == Kind::Unknown && node.args[2].kind == Kind::Unknown
+			           ? Operand {}
+			           : self;
 		}
 		case ValueOpcode::ULessThan32:
 		case ValueOpcode::ULessThanEqual32: {
-			// No U32 is below zero and every U32 is at least zero, including an unknown loop-carried
-			// or varying lane value. args[0] is that zero-tested bound.
+			// No U32 is below zero and every U32 is at least zero, including an unknown
+			// loop-carried or varying lane value. args[0] is that zero-tested bound.
 			const bool less  = inst.GetOpcode() == ValueOpcode::ULessThan32;
 			const auto bound = arg(inst.Arg(less ? 1 : 0));
 			if (bound.kind == Kind::Unknown) return {};
-			if (bound.kind == Kind::Constant && static_cast<uint32_t>(bound.value) == 0u) return constant(!less);
+			if (bound.kind == Kind::Constant && static_cast<uint32_t>(bound.value) == 0u)
+				return constant(!less);
 			node.args = {bound, arg(inst.Arg(less ? 0 : 1))};
-			return node.args[1].kind == Kind::Unknown && bound.kind == Kind::Constant ? Operand {} : self;
+			return node.args[1].kind == Kind::Unknown && bound.kind == Kind::Constant ? Operand {}
+			                                                                          : self;
 		}
 		case ValueOpcode::LogicalOr:
 		case ValueOpcode::LogicalAnd: {
@@ -1469,22 +1546,28 @@ WalkerCompiler::Operand WalkerCompiler::Analyze(uint32_t index) {
 			Operand refined;
 			if (conjunction && MayBeUnknown(a)) {
 				refined = Evaluate(inst.Arg(1), Context(inst.Arg(0))).operand;
-				if (refined == b || (refined.kind == Kind::Constant && refined.value != 0u)) refined = {};
+				if (refined == b || (refined.kind == Kind::Constant && refined.value != 0u))
+					refined = {};
 				if (a.kind == Kind::Unknown && refined.kind == Kind::Constant) return constant(0u);
 			}
 			if (a.kind == Kind::Unknown && refined.kind == Kind::Unknown &&
-			    (b.kind == Kind::Unknown || b.kind == Kind::Constant)) return {};
+			    (b.kind == Kind::Unknown || b.kind == Kind::Constant))
+				return {};
 			node.args = {a, b, refined};
 			return self;
 		}
 		case ValueOpcode::CompositeExtractU64: {
 			const auto component = inst.Arg(1).Resolve();
-			if (!component.IsImmediate() || component.GetType() != Type::U32 || component.U32() >= 2u) return {};
+			if (!component.IsImmediate() || component.GetType() != Type::U32 ||
+			    component.U32() >= 2u)
+				return {};
 			[[fallthrough]];
 		}
 		default:
-			// The other runtime-uniform ops are strict; a U32x2 pair is only read through its extracts.
-			if (!IsRuntimeUniformOp(inst.GetOpcode()) || inst.GetOpcode() == ValueOpcode::CompositeConstructU32x2 ||
+			// The other runtime-uniform ops are strict; a U32x2 pair is only read through its
+			// extracts.
+			if (!IsRuntimeUniformOp(inst.GetOpcode()) ||
+			    inst.GetOpcode() == ValueOpcode::CompositeConstructU32x2 ||
 			    (inst.GetOpcode() == ValueOpcode::FPTrunc32 && !HasSse41()))
 				return {};
 			for (size_t i = 0; i < inst.NumArgs(); ++i) {
@@ -1496,7 +1579,7 @@ WalkerCompiler::Operand WalkerCompiler::Analyze(uint32_t index) {
 }
 
 WalkerCompiler::Operand WalkerCompiler::AnalyzeRead(Node& node, const auto& arg, Operand self) {
-	const auto& inst = *node.inst;
+	const auto& inst   = *node.inst;
 	const auto* handle = inst.Arg(0).ResolveInstruction();
 	if (!IsRawRead(m_plan, inst) || handle == nullptr) return {};
 	const bool vector = inst.GetOpcode() == ValueOpcode::LoadBufferU32;
@@ -1507,7 +1590,8 @@ WalkerCompiler::Operand WalkerCompiler::AnalyzeRead(Node& node, const auto& arg,
 		node.args.push_back(guard);
 	}
 	const bool buffer = inst.GetOpcode() != ValueOpcode::LoadAddressU32;
-	const auto offset = static_cast<int32_t>(m_plan.memory_info[inst.Flags<MemoryFlags>().index].offset);
+	const auto offset =
+	    static_cast<int32_t>(m_plan.memory_info[inst.Flags<MemoryFlags>().index].offset);
 	bool failed = buffer && (handle->NumArgs() != 4u || offset < 0);
 	for (const auto& word: {handle->Arg(0), handle->Arg(1), inst.Arg(1)}) {
 		node.args.push_back(arg(word));
@@ -1526,19 +1610,20 @@ WalkerCompiler::Operand WalkerCompiler::AnalyzeRead(Node& node, const auto& arg,
 
 void WalkerCompiler::Layout() {
 	uint32_t offset = OutputOffset(m_plan) + static_cast<uint32_t>(m_outputs.size()) * 8u;
-	m_shader_base = offset;
+	m_shader_base   = offset;
 	offset += 8u;
 	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
 		if (!Thunk(index)) continue;
 		m_nodes[index].slot = offset;
 		offset += 8u;
-		// Only the root context's node: a read in another EXEC context feeds a value the host evaluates.
+		// Only the root context's node: a read in another EXEC context feeds a value the host
+		// evaluates.
 		if (m_nodes[index].context == 0 && m_shader_only.contains(m_nodes[index].inst)) {
 			m_nodes[index].address = offset;
 			offset += 8u;
 		}
 	}
-	m_reach = offset;
+	m_reach            = offset;
 	m_plan.srt_outputs = m_shader_base;
 	m_plan.srt_reach   = m_reach;
 	offset += static_cast<uint32_t>(m_plan.control_flow.size());
@@ -1643,8 +1728,8 @@ void WalkerCompiler::EmitNode(uint32_t index) {
 	}
 	switch (node.inst->GetOpcode()) {
 		case ValueOpcode::Phi: {
-			// Only predecessors reached by this walk contribute, and they must agree. The state is 3
-			// once one of them has stored the value; callers read it like 1, as unknown.
+			// Only predecessors reached by this walk contribute, and they must agree. The state is
+			// 3 once one of them has stored the value; callers read it like 1, as unknown.
 			const auto& blocks = m_plan.control_phi_predecessors.at(node.inst);
 			const auto  state  = c.byte[c.rdx + node.state];
 			for (size_t i = 0; i < args.size(); ++i) {
@@ -1687,7 +1772,7 @@ void WalkerCompiler::EmitNode(uint32_t index) {
 		}
 		case ValueOpcode::ULessThan32:
 		case ValueOpcode::ULessThanEqual32: {
-			const bool less = node.inst->GetOpcode() == ValueOpcode::ULessThan32;
+			const bool   less = node.inst->GetOpcode() == ValueOpcode::ULessThan32;
 			Xbyak::Label bound_zero;
 			Fetch(args[0], m_ret);
 			c.test(c.eax, c.eax);
@@ -1706,9 +1791,9 @@ void WalkerCompiler::EmitNode(uint32_t index) {
 		}
 		case ValueOpcode::LogicalOr:
 		case ValueOpcode::LogicalAnd: {
-			const bool conjunction = node.inst->GetOpcode() == ValueOpcode::LogicalAnd;
+			const bool   conjunction = node.inst->GetOpcode() == ValueOpcode::LogicalAnd;
 			Xbyak::Label unknown_left, refine, decided;
-			const auto decide = [&] {
+			const auto   decide = [&] {
 				if (conjunction) {
 					c.jz(decided, Near);
 				} else {
@@ -1750,11 +1835,11 @@ void WalkerCompiler::EmitNode(uint32_t index) {
 
 // Raw scalar and uniform DWORD buffer loads; out-of-bounds reads are zero.
 void WalkerCompiler::EmitRead(const Node& node) {
-	auto&      c    = m_code;
-	const auto& inst = *node.inst;
-	const auto op = inst.GetOpcode();
-	const bool vector = op == ValueOpcode::LoadBufferU32;
-	auto args = std::span(node.args);
+	auto&        c      = m_code;
+	const auto&  inst   = *node.inst;
+	const auto   op     = inst.GetOpcode();
+	const bool   vector = op == ValueOpcode::LoadBufferU32;
+	auto         args   = std::span(node.args);
 	Xbyak::Label zero;
 	if (vector) {
 		Fetch(args[0], m_ret);
@@ -1764,10 +1849,11 @@ void WalkerCompiler::EmitRead(const Node& node) {
 		if (args.empty()) c.jmp(m_ret, Near);
 	}
 	if (!args.empty()) {
-		for (const auto& arg: args) Branch(arg, m_ret);
-		const auto immediate =
-		    static_cast<int64_t>(static_cast<int32_t>(m_plan.memory_info[inst.Flags<MemoryFlags>().index].offset)) &
-		    ~int64_t {3};
+		for (const auto& arg: args)
+			Branch(arg, m_ret);
+		const auto immediate = static_cast<int64_t>(static_cast<int32_t>(
+		                           m_plan.memory_info[inst.Flags<MemoryFlags>().index].offset)) &
+		                       ~int64_t {3};
 		// rax = the 48-bit base (high << 32 | low) with its low two bits clear.
 		Load(c.rax, args[1]);
 		c.shl(c.rax, 48);
@@ -1828,9 +1914,11 @@ void WalkerCompiler::EmitRead(const Node& node) {
 void WalkerCompiler::EmitStrict(const Node& node) {
 	auto&       c    = m_code;
 	const auto& inst = *node.inst;
-	for (const auto& arg: node.args) Branch(arg, m_ret);
+	for (const auto& arg: node.args)
+		Branch(arg, m_ret);
 	const std::array regs {c.rax, c.rcx, c.r9, c.r11};
-	for (size_t i = 0; i < node.args.size() && i < regs.size(); ++i) Load(regs[i], node.args[i]);
+	for (size_t i = 0; i < node.args.size() && i < regs.size(); ++i)
+		Load(regs[i], node.args[i]);
 	// Field ops require offset + width <= 32. Leaves (1 << width) - 1 in r11, the offset in
 	// cl and the former rcx (the offset or the inserted value) in r10.
 	const auto field = [&](const Xbyak::Reg32& offset, const Xbyak::Reg32& width) {
@@ -2046,31 +2134,37 @@ void WalkerCompiler::EmitStrict(const Node& node) {
 }
 
 void WalkerCompiler::Compile(std::span<const Value> values) {
-	auto&       c         = m_code;
-	const auto& sources   = m_plan.descriptor_sources;
-	const auto& blocks    = m_plan.control_flow;
-	const bool  resources = values.empty();
+	auto&                              c         = m_code;
+	const auto&                        sources   = m_plan.descriptor_sources;
+	const auto&                        blocks    = m_plan.control_flow;
+	const bool                         resources = values.empty();
 	std::vector<std::vector<uint32_t>> gates(sources.size());
 	if (resources) Consume(gates);
-	for (const auto value: values) AddOutput(value, UINT32_MAX);
+	for (const auto value: values)
+		AddOutput(value, UINT32_MAX);
 	// Analyze every root first, so thunk bodies only reuse finished operands.
 	std::vector<Operand>              conditions, reads, outputs;
 	std::vector<std::vector<Operand>> descriptors(sources.size());
 	if (resources && m_plan.stage == ShaderType::Compute) {
-		for (size_t slot = 0; slot < m_plan.srt_reads.size() && slot < m_plan.srt_read_host.size(); ++slot) {
-			if (m_plan.srt_read_host[slot] == 0u) m_shader_only.insert(m_plan.srt_reads[slot].value.ResolveInstruction());
+		for (size_t slot = 0; slot < m_plan.srt_reads.size() && slot < m_plan.srt_read_host.size();
+		     ++slot) {
+			if (m_plan.srt_read_host[slot] == 0u)
+				m_shader_only.insert(m_plan.srt_reads[slot].value.ResolveInstruction());
 		}
 	}
 	if (resources) {
-		for (const auto& block: blocks) conditions.push_back(Evaluate(block.condition, 0).operand);
-		for (const auto& read: m_plan.srt_reads) reads.push_back(Evaluate(read.value, 0).operand);
+		for (const auto& block: blocks)
+			conditions.push_back(Evaluate(block.condition, 0).operand);
+		for (const auto& read: m_plan.srt_reads)
+			reads.push_back(Evaluate(read.value, 0).operand);
 		for (uint32_t source = 0; source < sources.size(); ++source) {
 			if (gates[source].empty()) continue;
 			for (uint32_t word = 0; word < sources[source].dword_count; ++word)
 				descriptors[source].push_back(Evaluate(sources[source].dwords[word], 0).operand);
 		}
 	}
-	for (const auto value: m_outputs) outputs.push_back(Evaluate(value, 0).operand);
+	for (const auto value: m_outputs)
+		outputs.push_back(Evaluate(value, 0).operand);
 	Layout();
 	m_plan.srt_fill_address.assign(reads.size(), UINT32_MAX);
 	for (size_t slot = 0; slot < reads.size(); ++slot) {
@@ -2084,22 +2178,26 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	Zero(m_reach, m_states_end - m_reach);
 	c.lea(c.r8, c.ptr[c.rdx + m_plan.srt_captures]);
 	if (!resources) {
-		for (uint32_t block = 0; block < blocks.size(); ++block) c.mov(c.byte[c.rdx + m_reach + block], 1);
+		for (uint32_t block = 0; block < blocks.size(); ++block)
+			c.mov(c.byte[c.rdx + m_reach + block], 1);
 	} else if (!blocks.empty()) {
 		// Reachability grows monotonically. A newly reached predecessor of an evaluated
 		// control Phi restarts the walk with fresh values; a retreating edge resumes at its target.
 		std::vector<std::vector<uint32_t>> rechecks(blocks.size());
 		for (uint32_t index = 0; index < m_nodes.size(); ++index) {
 			const auto& node = m_nodes[index];
-			if (node.inst->GetOpcode() != ValueOpcode::Phi || node.result != Operand {Kind::Node, index}) continue;
-			for (const auto block: m_plan.control_phi_predecessors.at(node.inst)) rechecks[block].push_back(node.state);
+			if (node.inst->GetOpcode() != ValueOpcode::Phi ||
+			    node.result != Operand {Kind::Node, index})
+				continue;
+			for (const auto block: m_plan.control_phi_predecessors.at(node.inst))
+				rechecks[block].push_back(node.state);
 		}
 		std::vector<Xbyak::Label> starts(blocks.size());
 		c.mov(c.byte[c.rdx + m_reach], 1);
 		c.L(pass);
 		for (uint32_t block = 0; block < blocks.size(); ++block) {
 			Xbyak::Label next;
-			const auto mark = [&](uint32_t target) {
+			const auto   mark = [&](uint32_t target) {
 				Xbyak::Label reached;
 				c.cmp(c.byte[c.rdx + m_reach + target], 0);
 				c.jne(reached, Near);
@@ -2131,14 +2229,16 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 					c.jmp(next, Near);
 					c.L(both);
 				}
-				for (const auto successor: successors) mark(successor);
+				for (const auto successor: successors)
+					mark(successor);
 			}
 			c.L(next);
 		}
 	}
 	if (resources) {
 		const auto flat = [&](uint32_t slot) {
-			const auto offset = slot < reads.size() ? m_plan.srt_reads[slot].flat_offset : UINT32_MAX;
+			const auto offset =
+			    slot < reads.size() ? m_plan.srt_reads[slot].flat_offset : UINT32_MAX;
 			if (offset >= reads.size()) {
 				c.jmp(fail, Near);
 				return;
@@ -2147,21 +2247,23 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			c.mov(c.dword[c.rsi + offset * sizeof(uint32_t)], c.eax);
 		};
 		if (blocks.empty()) {
-			for (uint32_t slot = 0; slot < reads.size(); ++slot) flat(slot);
+			for (uint32_t slot = 0; slot < reads.size(); ++slot)
+				flat(slot);
 		}
 		for (uint32_t block = 0; block < blocks.size(); ++block) {
 			if (blocks[block].srt_reads.empty()) continue;
 			Xbyak::Label skip;
 			c.cmp(c.byte[c.rdx + m_reach + block], 0);
 			c.je(skip, Near);
-			for (const auto slot: blocks[block].srt_reads) flat(slot);
+			for (const auto slot: blocks[block].srt_reads)
+				flat(slot);
 			c.L(skip);
 		}
 		// A source or image no block lists is always active.
 		for (uint32_t index = 0; index < sources.size() + m_plan.info.images.size(); ++index) {
-			const bool     image = index >= sources.size();
-			const uint32_t id    = image ? index - static_cast<uint32_t>(sources.size()) : index;
-			bool listed = false;
+			const bool     image  = index >= sources.size();
+			const uint32_t id     = image ? index - static_cast<uint32_t>(sources.size()) : index;
+			bool           listed = false;
 			for (uint32_t block = 0; block < blocks.size(); ++block) {
 				const auto& list = image ? blocks[block].images : blocks[block].sources;
 				if (std::ranges::find(list, id) == list.end()) continue;
@@ -2182,7 +2284,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		for (uint32_t source = 0; source < sources.size(); ++source) {
 			if (gates[source].empty()) continue;
 			Xbyak::Label skip;
-			const auto known = c.dword[c.rdx + source * DescriptorStride + 8u * sizeof(uint32_t)];
+			const auto   known = c.dword[c.rdx + source * DescriptorStride + 8u * sizeof(uint32_t)];
 			c.mov(known, 0);
 			Gate(gates[source], skip);
 			for (uint32_t word = 0; word < descriptors[source].size(); ++word) {
@@ -2195,7 +2297,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	}
 	for (uint32_t index = 0; index < outputs.size(); ++index) {
 		Xbyak::Label skip;
-		const auto output = c.qword[c.rdx + OutputOffset(m_plan) + index * 8u];
+		const auto   output = c.qword[c.rdx + OutputOffset(m_plan) + index * 8u];
 		c.mov(output, -1);
 		Gate(m_output_gates[index], skip);
 		Fetch(outputs[index], skip);
@@ -2238,20 +2340,23 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
              std::vector<std::pair<uint64_t, uint64_t>>* reads) {
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	flat.assign(plan.srt_reads.size(), 0u);
-	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
+	using Walker =
+	    const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
 	thread_local std::vector<uint64_t> fill_loads;
 	fill_loads.clear();
 	plan.srt_fills.clear();
 	const auto gate = g_fill_gate.load(std::memory_order_relaxed);
-	t_fill_loads     = !plan.srt_fill_address.empty() && gate != nullptr && gate() ? &fill_loads : nullptr;
-	// A read the walk skips (out of bounds, or not reached) keeps no address from an earlier walk: 0 is never filled.
+	t_fill_loads =
+	    !plan.srt_fill_address.empty() && gate != nullptr && gate() ? &fill_loads : nullptr;
+	// A read the walk skips (out of bounds, or not reached) keeps no address from an earlier walk:
+	// 0 is never filled.
 	for (const auto offset: plan.srt_fill_address) {
 		if (offset != UINT32_MAX) plan.srt_scratch[offset / 8u] = 0;
 	}
 	t_running_walker = plan.srt_code.get();
 	t_walker_faulted = false;
-	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
-	                                                     plan.srt_scratch.data(), runtime.shader_base);
+	const auto* end  = plan.srt_code->getCode<Walker>()(
+	    runtime.user_data.data(), flat.data(), plan.srt_scratch.data(), runtime.shader_base);
 	t_running_walker = nullptr;
 	t_fill_loads     = nullptr;
 	if (end == nullptr || t_walker_faulted) return false;
@@ -2263,18 +2368,20 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 		if (std::ranges::find(fill_loads, address) != fill_loads.end())
 			plan.srt_fills.emplace_back(address, plan.srt_reads[slot].flat_offset);
 	}
-	plan.srt_loads = static_cast<uint32_t>(end - (plan.srt_scratch.data() + plan.srt_captures / 8u));
+	plan.srt_loads =
+	    static_cast<uint32_t>(end - (plan.srt_scratch.data() + plan.srt_captures / 8u));
 	if (reads != nullptr) WalkedLoads(plan, *reads);
 	return true;
 }
 
 void WalkedLoads(const ResourcePlan& plan, std::vector<std::pair<uint64_t, uint64_t>>& reads) {
 	const auto* loads = plan.srt_scratch.data() + plan.srt_captures / 8u;
-	for (const auto* read = loads; read != loads + plan.srt_loads; ++read) reads.emplace_back(*read, sizeof(uint32_t));
+	for (const auto* read = loads; read != loads + plan.srt_loads; ++read)
+		reads.emplace_back(*read, sizeof(uint32_t));
 }
 
 bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result) {
-	value = value.Resolve();
+	value         = value.Resolve();
 	uint64_t bits = 0;
 	if (value.IsImmediate()) {
 		if (!ImmediateBits(value, bits)) return false;
@@ -2295,7 +2402,7 @@ bool WalkedDescriptor(const ResourcePlan& plan, uint32_t source, DescriptorValue
 	std::array<uint32_t, 9> words {};
 	std::memcpy(words.data(), Scratch(plan) + source * DescriptorStride, DescriptorStride);
 	if (words[8] == 0u) return false;
-	result = {};
+	result             = {};
 	result.dword_count = plan.descriptor_sources[source].dword_count;
 	std::copy_n(words.begin(), result.dword_count, result.dwords.begin());
 	return true;
@@ -2326,7 +2433,8 @@ void SetWalkOutput(const ResourcePlan& plan, const Inst& inst, uint32_t output) 
 
 uint32_t SrtWalkerLoadLength(uint64_t rip) {
 	if (t_running_walker == nullptr ||
-	    rip - reinterpret_cast<uint64_t>(t_running_walker->getCode()) >= t_running_walker->getSize())
+	    rip - reinterpret_cast<uint64_t>(t_running_walker->getCode()) >=
+	        t_running_walker->getSize())
 		return 0;
 	const auto* code = reinterpret_cast<const uint8_t*>(rip);
 	if (code[0] != 0x41u || code[1] != 0x8bu) return 0;
@@ -2355,19 +2463,19 @@ void SrtWalkerFaultedLoad(uint64_t address) {
 
 WalkComparison CompareWalk(const ResourcePlan& plan, const SrtRuntime& runtime) {
 	WalkComparison result;
-	const auto differ = [&](uint32_t& count, std::string what) {
+	const auto     differ = [&](uint32_t& count, std::string what) {
 		if (result.first.empty()) result.first = std::move(what);
 		++count;
 	};
-	auto reference = runtime;
+	auto reference         = runtime;
 	reference.direct_reads = false;
-	SrtWalker clean(plan, CleanRuntime(reference));
-	SrtWalker walker(plan, reference, &clean);
+	SrtWalker             clean(plan, CleanRuntime(reference));
+	SrtWalker             walker(plan, reference, &clean);
 	std::vector<uint32_t> flat, walked_flat;
-	result.refreshed   = walker.RefreshFlatBuffer(flat);
-	const auto visited = plan.visited_blocks;
-	const auto active  = plan.active_sources;
-	const auto images  = plan.active_images;
+	result.refreshed                                   = walker.RefreshFlatBuffer(flat);
+	const auto                                 visited = plan.visited_blocks;
+	const auto                                 active  = plan.active_sources;
+	const auto                                 images  = plan.active_images;
 	std::vector<std::pair<uint64_t, uint64_t>> loads;
 	result.walked = plan.srt_code != nullptr && WalkSrt(plan, runtime, walked_flat, &loads);
 	if (!result.walked || !result.refreshed) {
@@ -2378,26 +2486,31 @@ WalkComparison CompareWalk(const ResourcePlan& plan, const SrtRuntime& runtime) 
 	if (walked_flat != flat) {
 		for (size_t slot = 0; slot < flat.size(); ++slot) {
 			if (slot < walked_flat.size() && walked_flat[slot] == flat[slot]) continue;
-			const auto* read = slot < plan.srt_reads.size() ? plan.srt_reads[slot].value.Resolve().TryInstruction() : nullptr;
+			const auto* read = slot < plan.srt_reads.size()
+			                       ? plan.srt_reads[slot].value.Resolve().TryInstruction()
+			                       : nullptr;
 			std::string addresses;
 			for (size_t load = 0; load < loads.size() && load < 6u; ++load)
 				addresses += fmt::format(" {:#x}", loads[load].first);
 			differ(result.mismatches,
-			       fmt::format("flat[{}] walker {:#x} interpreter {:#x} (read opcode {}, loads{})", slot,
-			                   slot < walked_flat.size() ? walked_flat[slot] : 0u, flat[slot],
-			                   read != nullptr ? static_cast<uint32_t>(read->GetOpcode()) : 0u, addresses));
+			       fmt::format("flat[{}] walker {:#x} interpreter {:#x} (read opcode {}, loads{})",
+			                   slot, slot < walked_flat.size() ? walked_flat[slot] : 0u, flat[slot],
+			                   read != nullptr ? static_cast<uint32_t>(read->GetOpcode()) : 0u,
+			                   addresses));
 			break;
 		}
 	}
 	if (!plan.control_flow.empty()) {
 		for (uint32_t block = 0; block < plan.control_flow.size(); ++block) {
-			const bool reached = WalkedReached(plan, block);
+			const bool reached     = WalkedReached(plan, block);
 			const bool interpreted = block < visited.size() && visited[block] != 0u;
 			if (reached == interpreted) continue;
 			if (!reached) {
-				differ(result.reach_smaller, fmt::format("block {} unreached by the walker only", block));
+				differ(result.reach_smaller,
+				       fmt::format("block {} unreached by the walker only", block));
 			} else {
-				differ(result.mismatches, fmt::format("block {} reached by the walker only", block));
+				differ(result.mismatches,
+				       fmt::format("block {} reached by the walker only", block));
 			}
 		}
 		for (uint32_t source = 0; source < plan.descriptor_sources.size(); ++source) {
@@ -2411,26 +2524,31 @@ WalkComparison CompareWalk(const ResourcePlan& plan, const SrtRuntime& runtime) 
 				differ(result.mismatches, fmt::format("image {} activity", image));
 		}
 	}
-	// Values both evaluate under the same reached blocks; with fewer blocks the walker's Phis may know more.
+	// Values both evaluate under the same reached blocks; with fewer blocks the walker's Phis may
+	// know more.
 	for (uint32_t source = 0; source < plan.descriptor_sources.size(); ++source) {
 		DescriptorValue walked_value, value;
-		const bool walked = WalkedDescriptor(plan, source, walked_value);
-		const bool used   = walked || plan.control_flow.empty() || source >= active.size() || active[source] != 0u;
+		const bool      walked = WalkedDescriptor(plan, source, walked_value);
+		const bool      used =
+		    walked || plan.control_flow.empty() || source >= active.size() || active[source] != 0u;
 		if (!used) continue;
-		const bool known = walker.EvaluateDescriptor(source, value) || clean.EvaluateDescriptor(source, value);
+		const bool known =
+		    walker.EvaluateDescriptor(source, value) || clean.EvaluateDescriptor(source, value);
 		if (walked && !known) {
-			differ(result.walker_only, fmt::format("descriptor {} known to the walker only", source));
+			differ(result.walker_only,
+			       fmt::format("descriptor {} known to the walker only", source));
 		} else if (!walked && known) {
 			++result.interpreter_only;
 		} else if (walked && walked_value.dwords != value.dwords) {
-			differ(result.mismatches, fmt::format("descriptor {} dword0 walker {:#x} interpreter {:#x}", source,
-			                                      walked_value.dwords[0], value.dwords[0]));
+			differ(result.mismatches,
+			       fmt::format("descriptor {} dword0 walker {:#x} interpreter {:#x}", source,
+			                   walked_value.dwords[0], value.dwords[0]));
 		}
 	}
 	const auto compare_value = [&](Value value, std::string_view name) {
 		const auto* inst = value.Resolve().TryInstruction();
 		if (inst == nullptr || WalkOutput(plan, *inst) == UINT32_MAX) return;
-		uint32_t walked_value = 0, interpreted = 0;
+		uint32_t   walked_value = 0, interpreted = 0;
 		const bool walked = WalkedValue(plan, value, walked_value);
 		const bool known  = clean.Evaluate(value, interpreted);
 		if (walked && !known) {
@@ -2438,7 +2556,8 @@ WalkComparison CompareWalk(const ResourcePlan& plan, const SrtRuntime& runtime) 
 		} else if (!walked && known) {
 			++result.interpreter_only;
 		} else if (walked && walked_value != interpreted) {
-			differ(result.mismatches, fmt::format("{} walker {:#x} interpreter {:#x}", name, walked_value, interpreted));
+			differ(result.mismatches, fmt::format("{} walker {:#x} interpreter {:#x}", name,
+			                                      walked_value, interpreted));
 		}
 	};
 	for (const auto& source: plan.descriptor_sources) {
@@ -2449,23 +2568,24 @@ WalkComparison CompareWalk(const ResourcePlan& plan, const SrtRuntime& runtime) 
 	}
 	compare_value(plan.uniform_fill.pattern_size, "fill pattern_size");
 	compare_value(plan.uniform_fill.element_count, "fill element_count");
-	for (const auto value: plan.uniform_fill.values) compare_value(value, "fill value");
+	for (const auto value: plan.uniform_fill.values)
+		compare_value(value, "fill value");
 	return result;
 }
 
 SrtWalker::SrtWalker(const ResourcePlan& program, const SrtRuntime& runtime,
                      SrtWalker* clean_evaluator)
-    : m_program(program), m_runtime(runtime), m_clean_evaluator(clean_evaluator),
-      m_session(this),
+    : m_program(program), m_runtime(runtime), m_clean_evaluator(clean_evaluator), m_session(this),
       m_read_policy(clean_evaluator != nullptr ? 2u : 0u), m_context(AcquireContext()) {}
 
-SrtWalker::SrtWalker(SrtWalker& parent, Value active_mask, bool clean,
-                     SrtWalker* clean_evaluator)
-    : m_program(parent.m_program), m_runtime(clean ? CleanRuntime(parent.m_runtime) : parent.m_runtime),
+SrtWalker::SrtWalker(SrtWalker& parent, Value active_mask, bool clean, SrtWalker* clean_evaluator)
+    : m_program(parent.m_program),
+      m_runtime(clean ? CleanRuntime(parent.m_runtime) : parent.m_runtime),
       m_clean_evaluator(clean_evaluator), m_active_mask(active_mask.Resolve()),
       m_reachable_blocks(parent.m_reachable_blocks), m_session(parent.m_session),
       m_read_policy((parent.m_read_policy & 1u) | (clean ? 1u : 0u) |
-                    (clean_evaluator != nullptr ? 2u : 0u)), m_context(AcquireContext()), m_record(parent.m_record) {}
+                    (clean_evaluator != nullptr ? 2u : 0u)),
+      m_context(AcquireContext()), m_record(parent.m_record) {}
 
 SrtWalker::~SrtWalker() {
 	if (m_session != this) return;
@@ -2488,21 +2608,23 @@ bool SrtWalker::Evaluate(Value value, uint32_t& result) {
 }
 
 ResourcePlan::EvaluationContext& SrtWalker::AcquireContext() {
-	// A root walker starts its session: none of the contexts is the session's yet (a session releases its own when
-	// it ends), so it takes the first free one without looking for a match. A plan's scratch can hold well over a
-	// hundred nested contexts, and MaterializeResources starts two sessions a call.
-	const bool root = m_session == this;
+	// A root walker starts its session: none of the contexts is the session's yet (a session
+	// releases its own when it ends), so it takes the first free one without looking for a match. A
+	// plan's scratch can hold well over a hundred nested contexts, and MaterializeResources starts
+	// two sessions a call.
+	const bool                       root   = m_session == this;
 	ResourcePlan::EvaluationContext* unused = nullptr;
 	for (auto& context: m_program.evaluation_contexts) {
 		if (!root && context.session == m_session && context.active_mask == m_active_mask &&
-		    context.read_policy == m_read_policy) return context;
+		    context.read_policy == m_read_policy)
+			return context;
 		if (context.session == nullptr && unused == nullptr) {
 			unused = &context;
 			if (root) break;
 		}
 	}
 	++m_session->m_session_contexts;
-	auto& context = unused != nullptr ? *unused : m_program.evaluation_contexts.emplace_back();
+	auto& context   = unused != nullptr ? *unused : m_program.evaluation_contexts.emplace_back();
 	context.session = m_session;
 	context.active_mask = m_active_mask;
 	context.read_policy = m_read_policy;
@@ -2549,8 +2671,8 @@ bool SrtWalker::EvaluateWide(Value value, uint64_t& result) {
 		if (m_record != nullptr) m_record->Leaf(TraceFailed);
 		return false;
 	}
-	if (!m_active_mask.IsEmpty() && IsRuntimeSelect(inst->GetOpcode()) &&
-	    inst->NumArgs() == 3 && inst->Arg(0).Resolve() == m_active_mask) {
+	if (!m_active_mask.IsEmpty() && IsRuntimeSelect(inst->GetOpcode()) && inst->NumArgs() == 3 &&
+	    inst->Arg(0).Resolve() == m_active_mask) {
 		return EvaluateWide(inst->Arg(1), result);
 	}
 	const auto index = inst->EvaluationIndex(m_program.evaluation_value_count);
@@ -2570,7 +2692,7 @@ bool SrtWalker::EvaluateWide(Value value, uint64_t& result) {
 		return false;
 	}
 	m_context.values[index].generation = m_context.generation | 1u;
-	uint64_t out = 0;
+	uint64_t out                       = 0;
 	if (m_record != nullptr) m_record->Begin();
 	const bool evaluated = EvaluateInst(*inst, out);
 	if (m_record != nullptr) m_record->End(*this, *inst, index, evaluated, out);
@@ -2582,7 +2704,7 @@ bool SrtWalker::EvaluateWide(Value value, uint64_t& result) {
 	}
 	memo.value      = out;
 	memo.generation = m_context.generation;
-	result = out;
+	result          = out;
 	return true;
 }
 
@@ -2608,14 +2730,14 @@ bool SrtWalker::EvaluatePhi(const Inst& inst, uint64_t& result) {
 		bool found = false;
 		Form(FormFixed);
 		for (size_t index = 0; index < inst.NumArgs(); ++index) {
-			if (m_reachable_blocks != nullptr &&
-			    !m_reachable_blocks->at(control->second[index])) continue;
+			if (m_reachable_blocks != nullptr && !m_reachable_blocks->at(control->second[index]))
+				continue;
 			uint64_t incoming = 0;
 			if (!Arg(inst, index, incoming)) return false;
 			if (found) CheckEqual(incoming == result);
 			if (found && incoming != result) return false;
 			result = incoming;
-			found = true;
+			found  = true;
 		}
 		if (found) Form(FormPassFirst);
 		return found;
@@ -2659,8 +2781,8 @@ bool SrtWalker::EvaluateRawRead(const Inst& inst, uint64_t& result) {
 	if (flags.index >= m_program.memory_info.size()) {
 		return false;
 	}
-	const bool vector = inst.GetOpcode() == ValueOpcode::LoadBufferU32;
-	const auto guard = vector ? inst.Arg(4).Resolve() : Value {};
+	const bool vector  = inst.GetOpcode() == ValueOpcode::LoadBufferU32;
+	const auto guard   = vector ? inst.Arg(4).Resolve() : Value {};
 	uint32_t   guarded = 0;
 	Form(FormFixed);
 	if (vector && (guard.IsImmediate() || guard != m_active_mask)) {
@@ -2686,7 +2808,8 @@ bool SrtWalker::EvaluateRawRead(const Inst& inst, uint64_t& result) {
 	    (handle->NumArgs() != 4u || !Arg(*handle, 2, words[3]) || !Arg(*handle, 3, words[4]))) {
 		return false;
 	}
-	return ReadRawSlot(m_program.memory_info[flags.index], inst.GetOpcode(), words.data(), m_runtime, result);
+	return ReadRawSlot(m_program.memory_info[flags.index], inst.GetOpcode(), words.data(),
+	                   m_runtime, result);
 }
 
 bool SrtWalker::EvaluateInst(const Inst& inst, uint64_t& result) {
@@ -2731,7 +2854,8 @@ bool SrtWalker::EvaluateInst(const Inst& inst, uint64_t& result) {
 			if (IsRawRead(m_program, inst)) {
 				if (m_clean_evaluator != nullptr &&
 				    (inst.Flags<SrtReadFlags>().clean != 0u ||
-				     (op == ValueOpcode::LoadBufferU32 && m_clean_evaluator->m_active_mask == m_active_mask))) {
+				     (op == ValueOpcode::LoadBufferU32 &&
+				      m_clean_evaluator->m_active_mask == m_active_mask))) {
 					Form(FormPassLast);
 					return m_clean_evaluator->EvaluateWide(Value(const_cast<Inst*>(&inst)), result);
 				}
@@ -2797,8 +2921,8 @@ bool SrtWalker::EvaluateInst(const Inst& inst, uint64_t& result) {
 			if (!left) {
 				// Only lanes satisfying the left EXEC factor can make the conjunction
 				// true. Use a separate memo so this assumption cannot escape its RHS.
-				SrtWalker active(m_clean_evaluator != nullptr ? *m_clean_evaluator : *this,
-				                 inst.Arg(0));
+				SrtWalker  active(m_clean_evaluator != nullptr ? *m_clean_evaluator : *this,
+				                  inst.Arg(0));
 				const bool masked = active.EvaluateWide(inst.Arg(1), b);
 				if (masked) Check(b == 0u);
 				if (masked && b == 0u) {
@@ -2831,7 +2955,8 @@ bool SrtWalker::EvaluateInst(const Inst& inst, uint64_t& result) {
 			for (uint32_t index = 0; index < arity; ++index) {
 				if (!Arg(inst, index, args[index])) return false;
 			}
-			const bool flush = (op == ValueOpcode::FPOrdLessThanEqual32 || op == ValueOpcode::FPOrdGreaterThanEqual32) &&
+			const bool flush = (op == ValueOpcode::FPOrdLessThanEqual32 ||
+			                    op == ValueOpcode::FPOrdGreaterThanEqual32) &&
 			                   inst.Flags<FPCompareFlags>().flush_input_denorms;
 			return ApplyPureOp(op, flush, args.data(), result);
 		}
@@ -2844,10 +2969,11 @@ bool SrtWalker::EvaluateDescriptor(uint32_t source, DescriptorValue& result) {
 	}
 	if (m_walked && WalkedDescriptor(m_program, source, result)) return true;
 	const auto& descriptor = m_program.descriptor_sources[source];
-	result = {};
-	result.dword_count = descriptor.dword_count;
-	const auto* fetch = m_flat != nullptr && source < m_program.descriptor_fetch.size()
-	                        ? m_program.descriptor_fetch[source].data() : nullptr;
+	result                 = {};
+	result.dword_count     = descriptor.dword_count;
+	const auto* fetch      = m_flat != nullptr && source < m_program.descriptor_fetch.size()
+	                             ? m_program.descriptor_fetch[source].data()
+	                             : nullptr;
 	for (uint32_t index = 0; index < descriptor.dword_count; ++index) {
 		if (fetch != nullptr && Fetch(fetch[index], result.dwords[index])) continue;
 		if (!Evaluate(descriptor.dwords[index], result.dwords[index])) {
@@ -2857,16 +2983,17 @@ bool SrtWalker::EvaluateDescriptor(uint32_t source, DescriptorValue& result) {
 	return true;
 }
 
-// What Evaluate gives for the dword after this session's refresh, without evaluating it: a read the refresh made
-// stands in the flattened SRT as the walker's memo holds it (the interpreter, the replay's seeds and the JIT walker all
-// leave it there), a user-data word and an immediate are what EvaluateInst returns. False: evaluate it.
+// What Evaluate gives for the dword after this session's refresh, without evaluating it: a read the
+// refresh made stands in the flattened SRT as the walker's memo holds it (the interpreter, the
+// replay's seeds and the JIT walker all leave it there), a user-data word and an immediate are what
+// EvaluateInst returns. False: evaluate it.
 bool SrtWalker::Fetch(const ResourcePlan::DescriptorFetch& fetch, uint32_t& result) const {
 	switch (fetch.kind) {
 		case ResourcePlan::DescriptorFetch::Flat: {
 			if (m_flat_clean_only && fetch.read->Flags<SrtReadFlags>().clean == 0u) return false;
 			// With control flow only the visited blocks' reads were refreshed.
-			if (fetch.block != UINT32_MAX &&
-			    (fetch.block >= m_program.visited_blocks.size() || !m_program.visited_blocks[fetch.block]))
+			if (fetch.block != UINT32_MAX && (fetch.block >= m_program.visited_blocks.size() ||
+			                                  !m_program.visited_blocks[fetch.block]))
 				return false;
 			if (fetch.index >= m_flat->size()) return false;
 			result = (*m_flat)[fetch.index];
@@ -2902,28 +3029,35 @@ void SrtWalker::AdoptWalk(const std::vector<uint32_t>& flat) {
 		active.clear();
 		images.clear();
 	} else {
-		// As Interpret leaves them: every source and image a reached block lists, or no block lists, is active.
+		// As Interpret leaves them: every source and image a reached block lists, or no block
+		// lists, is active.
 		visited.resize(m_program.control_flow.size());
-		for (uint32_t block = 0; block < visited.size(); ++block) visited[block] = WalkedReached(m_program, block);
+		for (uint32_t block = 0; block < visited.size(); ++block)
+			visited[block] = WalkedReached(m_program, block);
 		active.resize(m_program.descriptor_sources.size());
-		for (uint32_t source = 0; source < active.size(); ++source) active[source] = WalkedActive(m_program, source);
+		for (uint32_t source = 0; source < active.size(); ++source)
+			active[source] = WalkedActive(m_program, source);
 		images.resize(m_program.info.images.size());
-		for (uint32_t image = 0; image < images.size(); ++image) images[image] = WalkedImageActive(m_program, image);
+		for (uint32_t image = 0; image < images.size(); ++image)
+			images[image] = WalkedImageActive(m_program, image);
 	}
 	for (auto* walker: {this, m_clean_evaluator}) {
 		if (walker == nullptr) continue;
-		walker->m_walked           = true;
-		walker->m_flat             = &flat;
-		walker->m_flat_clean_only  = false; // direct reads: the flat words are what the strict reader gives
+		walker->m_walked = true;
+		walker->m_flat   = &flat;
+		walker->m_flat_clean_only =
+		    false; // direct reads: the flat words are what the strict reader gives
 		walker->m_reachable_blocks = m_program.control_flow.empty() ? nullptr : &visited;
 	}
 }
 
 bool SrtWalker::Refresh(std::vector<uint32_t>& flat) {
 	if (!m_program.srt_plan_complete) return false;
-	// A replay gives what the interpreter gives from fresh memos, as MaterializeResources' walkers start.
+	// A replay gives what the interpreter gives from fresh memos, as MaterializeResources' walkers
+	// start.
 	if (!m_program.srt_trace || m_record != nullptr || m_used ||
-	    (m_clean_evaluator != nullptr && m_clean_evaluator->m_used)) return Interpret(flat);
+	    (m_clean_evaluator != nullptr && m_clean_evaluator->m_used))
+		return Interpret(flat);
 	if (m_program.trace_skip != 0u) {
 		--m_program.trace_skip;
 		return Interpret(flat);
@@ -2931,17 +3065,20 @@ bool SrtWalker::Refresh(std::vector<uint32_t>& flat) {
 	// A replay reads clean values through CleanRuntime of this walker's runtime, as
 	// MaterializeResources sets its clean evaluator up; another setup is only interpreted.
 	const auto same_readers = [](const SrtRuntime& a, const SrtRuntime& b) {
-		return a.read_memory == b.read_memory && a.read_specialization_memory == b.read_specialization_memory &&
+		return a.read_memory == b.read_memory &&
+		       a.read_specialization_memory == b.read_specialization_memory &&
 		       a.userdata == b.userdata && a.user_data.data() == b.user_data.data() &&
 		       a.user_data.size() == b.user_data.size() && a.shader_base == b.shader_base;
 	};
-	if (m_clean_evaluator != nullptr && !same_readers(m_clean_evaluator->m_runtime, CleanRuntime(m_runtime)))
+	if (m_clean_evaluator != nullptr &&
+	    !same_readers(m_clean_evaluator->m_runtime, CleanRuntime(m_runtime)))
 		return Interpret(flat);
-	auto&         trace = m_program.trace;
-	const uint8_t key   = (m_clean_evaluator != nullptr ? 1u : 0u) |
-	                      (m_runtime.read_specialization_memory != nullptr ? 2u : 0u);
-	const auto source       = m_runtime;
-	const auto clean_source = m_clean_evaluator != nullptr ? m_clean_evaluator->m_runtime : SrtRuntime {};
+	auto&         trace  = m_program.trace;
+	const uint8_t key    = (m_clean_evaluator != nullptr ? 1u : 0u) |
+	                       (m_runtime.read_specialization_memory != nullptr ? 2u : 0u);
+	const auto    source = m_runtime;
+	const auto    clean_source =
+	    m_clean_evaluator != nullptr ? m_clean_evaluator->m_runtime : SrtRuntime {};
 	ReadShim   shim(source);
 	const bool replayed = trace.valid && trace.key == key;
 	if (replayed) {
@@ -2959,7 +3096,7 @@ bool SrtWalker::Refresh(std::vector<uint32_t>& flat) {
 	m_record = &recorder;
 	if (m_clean_evaluator != nullptr) m_clean_evaluator->m_record = &recorder;
 	const bool ok = Interpret(flat);
-	m_record = nullptr;
+	m_record      = nullptr;
 	if (m_clean_evaluator != nullptr) m_clean_evaluator->m_record = nullptr;
 	if (replayed) {
 		m_runtime = source;
@@ -2978,17 +3115,20 @@ bool SrtWalker::Refresh(std::vector<uint32_t>& flat) {
 bool SrtWalker::Interpret(std::vector<uint32_t>& flat) {
 	const auto refresh = [&](uint32_t slot) {
 		if (slot >= m_program.srt_reads.size()) return false;
-		const auto& read = m_program.srt_reads[slot];
-		const auto* inst = read.value.ResolveInstruction();
-		const bool clean = inst != nullptr && inst->Flags<SrtReadFlags>().clean != 0u;
-		if (clean && (m_clean_evaluator == nullptr || m_runtime.read_specialization_memory == nullptr))
+		const auto& read  = m_program.srt_reads[slot];
+		const auto* inst  = read.value.ResolveInstruction();
+		const bool  clean = inst != nullptr && inst->Flags<SrtReadFlags>().clean != 0u;
+		if (clean &&
+		    (m_clean_evaluator == nullptr || m_runtime.read_specialization_memory == nullptr))
 			return false;
 		auto& evaluator = clean ? *m_clean_evaluator : *this;
-		if (read.flat_offset >= flat.size() || !evaluator.Evaluate(read.value, flat[read.flat_offset])) return false;
+		if (read.flat_offset >= flat.size() ||
+		    !evaluator.Evaluate(read.value, flat[read.flat_offset]))
+			return false;
 		if (m_record != nullptr) m_record->Flat(read.flat_offset);
 		return true;
 	};
-	auto& active = m_program.active_sources;
+	auto& active        = m_program.active_sources;
 	auto& active_images = m_program.active_images;
 	if (m_program.control_flow.empty()) {
 		active.clear();
@@ -2999,9 +3139,9 @@ bool SrtWalker::Interpret(std::vector<uint32_t>& flat) {
 		}
 		return true;
 	}
-	auto& visited = m_program.visited_blocks;
+	auto& visited   = m_program.visited_blocks;
 	auto& reachable = m_program.reachable_blocks;
-	auto& pending = m_program.pending_blocks;
+	auto& pending   = m_program.pending_blocks;
 	visited.assign(m_program.control_flow.size(), 1u);
 	ResetUnknowns();
 	m_reachable_blocks = &visited;
@@ -3017,13 +3157,13 @@ bool SrtWalker::Interpret(std::vector<uint32_t>& flat) {
 			const auto index = pending.back();
 			pending.pop_back();
 			if (reachable.at(index)) continue;
-			reachable[index] = 1u;
-			const auto& block = m_program.control_flow[index];
-			uint32_t condition = 0;
-			bool     known     = false;
-			auto& predicate = m_clean_evaluator != nullptr ? *m_clean_evaluator : *this;
-			if (!block.condition.IsEmpty() &&
-			    (m_runtime.read_specialization_memory != nullptr || !m_program.capture_specialization_reads)) {
+			reachable[index]      = 1u;
+			const auto& block     = m_program.control_flow[index];
+			uint32_t    condition = 0;
+			bool        known     = false;
+			auto&       predicate = m_clean_evaluator != nullptr ? *m_clean_evaluator : *this;
+			if (!block.condition.IsEmpty() && (m_runtime.read_specialization_memory != nullptr ||
+			                                   !m_program.capture_specialization_reads)) {
 				known = predicate.Evaluate(block.condition, condition);
 				if (m_record != nullptr) m_record->Condition(known, condition != 0u);
 			}
@@ -3045,14 +3185,18 @@ bool SrtWalker::Interpret(std::vector<uint32_t>& flat) {
 	active.assign(m_program.descriptor_sources.size(), 1u);
 	active_images.assign(m_program.info.images.size(), 1u);
 	for (const auto& block: m_program.control_flow) {
-		for (const auto source: block.sources) active.at(source) = 0u;
-		for (const auto image: block.images) active_images.at(image) = 0u;
+		for (const auto source: block.sources)
+			active.at(source) = 0u;
+		for (const auto image: block.images)
+			active_images.at(image) = 0u;
 	}
 	for (uint32_t index = 0; index < visited.size(); ++index) {
 		if (!visited[index]) continue;
 		const auto& block = m_program.control_flow[index];
-		for (const auto source: block.sources) active[source] = 1u;
-		for (const auto image: block.images) active_images[image] = 1u;
+		for (const auto source: block.sources)
+			active[source] = 1u;
+		for (const auto image: block.images)
+			active_images[image] = 1u;
 		for (const auto slot: block.srt_reads)
 			if (!refresh(slot)) return false;
 	}
@@ -3078,7 +3222,7 @@ bool SrtWalker::Replay(std::vector<uint32_t>& flat, const SrtRuntime& runtime) {
 		return true;
 	};
 	std::array<uint64_t, 5> args {};
-	const auto operands = [&](const ResourcePlan::TraceOp& op) {
+	const auto              operands = [&](const ResourcePlan::TraceOp& op) {
 		for (uint32_t index = 0; index < op.count; ++index) {
 			if (!get(op.args[index], args[index])) return false;
 		}
@@ -3115,9 +3259,10 @@ bool SrtWalker::Replay(std::vector<uint32_t>& flat, const SrtRuntime& runtime) {
 				break;
 			case TraceRawRead: {
 				const uint32_t needed = op.opcode == ValueOpcode::LoadAddressU32 ? 3u : 5u;
-				ok = operands(op);
+				ok                    = operands(op);
 				if (ok && op.count < needed && op.count != 3u) return false;
-				// Three words of a buffer: its handle has no record count (a failure the interpreter knew).
+				// Three words of a buffer: its handle has no record count (a failure the
+				// interpreter knew).
 				ok = ok && op.count >= needed &&
 				     ReadRawSlot(m_program.memory_info[op.imm], op.opcode, args.data(),
 				                 (op.flags & 1u) != 0u ? clean : runtime, value);
@@ -3126,21 +3271,24 @@ bool SrtWalker::Replay(std::vector<uint32_t>& flat, const SrtRuntime& runtime) {
 			case TraceCheckZero: {
 				uint64_t operand = 0;
 				if (!get(op.args[0], operand)) return false;
-				const bool zero = (op.flags & 2u) != 0u ? static_cast<uint32_t>(operand) == 0u : operand == 0u;
+				const bool zero =
+				    (op.flags & 2u) != 0u ? static_cast<uint32_t>(operand) == 0u : operand == 0u;
 				if (zero != ((op.flags & 1u) != 0u)) return false;
 				continue;
 			}
 			case TraceCheckEqual: {
 				uint64_t first = 0;
 				uint64_t last  = 0;
-				if (!get(op.args[0], first) || !get(op.args[1], last) || (first == last) != (op.flags != 0u))
+				if (!get(op.args[0], first) || !get(op.args[1], last) ||
+				    (first == last) != (op.flags != 0u))
 					return false;
 				continue;
 			}
 			case TraceCondition: {
 				uint64_t   condition = 0;
 				const bool known     = get(op.args[0], condition);
-				if (known != op.ok || (known && (static_cast<uint32_t>(condition) != 0u) != (op.flags != 0u)))
+				if (known != op.ok ||
+				    (known && (static_cast<uint32_t>(condition) != 0u) != (op.flags != 0u)))
 					return false;
 				continue;
 			}
@@ -3159,7 +3307,8 @@ bool SrtWalker::Replay(std::vector<uint32_t>& flat, const SrtRuntime& runtime) {
 	if (!m_program.control_flow.empty()) {
 		m_program.visited_blocks = trace.visited;
 		m_reachable_blocks       = &m_program.visited_blocks;
-		if (m_clean_evaluator != nullptr) m_clean_evaluator->m_reachable_blocks = &m_program.visited_blocks;
+		if (m_clean_evaluator != nullptr)
+			m_clean_evaluator->m_reachable_blocks = &m_program.visited_blocks;
 	}
 	m_program.active_sources = trace.active;
 	m_program.active_images  = trace.active_images;
@@ -3182,6 +3331,5 @@ bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValue
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
 	return RuntimeValidator(program, RuntimeValueType::Any, true).Run(value);
 }
-
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

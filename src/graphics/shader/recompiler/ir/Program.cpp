@@ -1,15 +1,15 @@
 #include "common/assert.h"
-#include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
 
-#include <fmt/format.h>
-#include <xbyak/xbyak.h>
 #include <cstdlib>
+#include <fmt/format.h>
 #include <map>
 #include <new>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <xbyak/xbyak.h>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -101,7 +101,7 @@ bool EquivalentValue(const ResourcePlan& program, Value left, Value right,
 
 } // namespace
 
-ResourcePlan::ResourcePlan() = default;
+ResourcePlan::ResourcePlan()                        = default;
 ResourcePlan::ResourcePlan(ResourcePlan&&) noexcept = default;
 
 ResourcePlan::~ResourcePlan() {
@@ -141,17 +141,18 @@ Program& Program::operator=(Program&& other) noexcept {
 
 CompiledShaderInfo Program::TakeCompiledInfo() && {
 	CompiledShaderInfo result {
-	    .stage           = stage,
-	    .shader_hash     = shader_hash,
-	    .wave_size       = wave_size,
-	    .user_data_base  = user_data_base,
+	    .stage              = stage,
+	    .shader_hash        = shader_hash,
+	    .wave_size          = wave_size,
+	    .user_data_base     = user_data_base,
 	    .has_address_writes = has_address_writes,
-	    .wave_split      = wave_split,
-	    .info            = std::move(info),
-	    .bindings        = std::move(bindings),
+	    .wave_split         = wave_split,
+	    .info               = std::move(info),
+	    .bindings           = std::move(bindings),
 	};
 	if (!program_constants.empty()) {
-		result.program_constants = std::make_shared<const std::vector<uint32_t>>(std::move(program_constants));
+		result.program_constants =
+		    std::make_shared<const std::vector<uint32_t>>(std::move(program_constants));
 	}
 	for (const auto& output: result.info.outputs) {
 		if (output.kind == StageOutputKind::Parameter && output.index < 32) {
@@ -166,7 +167,7 @@ bool EquivalentValue(const ResourcePlan& program, Value left, Value right) {
 	return EquivalentValue(program, left, right, visited);
 }
 
-bool EquivalentSelectorDomain(const ResourcePlan& program,
+bool EquivalentSelectorDomain(const ResourcePlan&                         program,
                               const DescriptorSource::IndirectDescriptor& left,
                               const DescriptorSource::IndirectDescriptor& right) {
 	return left.selector == right.selector && left.signed_count == right.signed_count &&
@@ -211,7 +212,7 @@ Value ResolveInvariantPhi(const ResourcePlan& program, Value value) {
 
 Value ResolveActiveU32(Value value, Value active) {
 	for (uint32_t depth = 0; depth <= 32; ++depth) {
-		value = value.Resolve();
+		value            = value.Resolve();
 		const auto* inst = value.TryInstruction();
 		if (inst == nullptr || inst->GetOpcode() != ValueOpcode::SelectU32 ||
 		    inst->Arg(0).Resolve() != active)
@@ -226,9 +227,10 @@ uint32_t StorageBufferElementBits(const Program& program, const MemoryInfo& memo
 	const auto format = memory.typed
 	                        ? Format::DecodeTBufferFormat(memory.data_format, memory.number_format)
 	                        : program.info.buffers[memory.resource].descriptor_format;
-	const auto info = Format::GetFormatInfo(format);
+	const auto info   = Format::GetFormatInfo(format);
 	return info.type == Format::ComponentType::Unknown || info.packed_bitfield
-	           ? 32u : info.component_bits[0];
+	           ? 32u
+	           : info.component_bits[0];
 }
 
 bool HasShaderMemoryWrites(const Program& program) {
@@ -251,9 +253,9 @@ void ValidateProgram(const Program& program) {
 	if (program.blocks.size() != program.block_storage.size()) {
 		return Fail("value IR block storage is inconsistent");
 	}
-	std::unordered_map<const Block*, size_t>   block_indices;
-	std::unordered_set<uint32_t>               block_ids;
-	std::unordered_map<const Inst*, size_t>    instruction_positions;
+	std::unordered_map<const Block*, size_t> block_indices;
+	std::unordered_set<uint32_t>             block_ids;
+	std::unordered_map<const Inst*, size_t>  instruction_positions;
 	for (size_t block_index = 0; block_index < program.blocks.size(); block_index++) {
 		const auto* block = program.blocks[block_index];
 		if (block == nullptr || program.block_storage[block_index] == nullptr ||
@@ -476,7 +478,7 @@ void ValidateProgram(const Program& program) {
 					return Fail(fmt::format("{} has an invalid memory-info index",
 					                        ValueOpcodeName(inst.GetOpcode())));
 				}
-				const auto& memory = program.memory_info[memory_index];
+				const auto& memory        = program.memory_info[memory_index];
 				const bool  vector_buffer = memory.kind == ResourceKind::Buffer ||
 				                            memory.kind == ResourceKind::IndirectBuffer;
 				if (!vector_buffer && memory.kind != ResourceKind::ScalarBuffer) {
@@ -485,13 +487,15 @@ void ValidateProgram(const Program& program) {
 				}
 				if (memory.kind == ResourceKind::IndirectBuffer &&
 				    !memory.SupportsIndirectBufferAccess(inst.GetOpcode())) {
-					return Fail("indirect buffer requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, "
-					            "or formatted X load or a raw DWORD store or atomic");
+					return Fail(
+					    "indirect buffer requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, "
+					    "or formatted X load or a raw DWORD store or atomic");
 				}
 				const auto access = BufferAccessOf(inst.GetOpcode());
 				const bool packed_formatted =
-				    (access == BufferAccess::Read || access == BufferAccess::Write) && memory.formatted &&
-				    memory.data_bits == 16u && (memory.component_count + 1u) / 2u == buffer_components;
+				    (access == BufferAccess::Read || access == BufferAccess::Write) &&
+				    memory.formatted && memory.data_bits == 16u &&
+				    (memory.component_count + 1u) / 2u == buffer_components;
 				if (buffer_components > 1u &&
 				    (!vector_buffer || (memory.data_bits != 32u && !packed_formatted) ||
 				     memory.data_dwords != buffer_components || memory.component_index != 0u)) {

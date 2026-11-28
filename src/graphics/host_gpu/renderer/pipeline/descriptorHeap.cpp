@@ -1,16 +1,16 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
-#include "common/upstreamPaths.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/upstreamPaths.h"
 #include "graphics/host_gpu/graphicContext.h"
-#include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
-#include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/shaderBindings.h"
 
@@ -39,16 +39,18 @@ void ForEachRun(size_t begin, size_t end, Pred&& pred, Fn&& fn) {
 			continue;
 		}
 		auto run = begin + 1u;
-		while (run < end && pred(run)) ++run;
+		while (run < end && pred(run))
+			++run;
 		fn(begin, run);
 		begin = run;
 	}
 }
 
 // DiffImageHeap over the entries of words [first, last): slot 0 is never an entry.
-void DiffEntries(std::span<const uint32_t> guest, std::vector<uint32_t>& mirror, size_t first, size_t last,
-                 std::vector<ImageHeapChange>& changes) {
-	for (size_t word = std::max<size_t>(8u, first & ~size_t {7}); word < last && word + 8 <= guest.size(); word += 8) {
+void DiffEntries(std::span<const uint32_t> guest, std::vector<uint32_t>& mirror, size_t first,
+                 size_t last, std::vector<ImageHeapChange>& changes) {
+	for (size_t word = std::max<size_t>(8u, first & ~size_t {7});
+	     word < last && word + 8 <= guest.size(); word += 8) {
 		if (std::memcmp(&guest[word], &mirror[word], 32) == 0) continue;
 		ImageHeapChange change {.slot = static_cast<uint32_t>(word / 8)};
 		// One read: the game may be writing the entry, and the next diff then sees the rest.
@@ -72,8 +74,9 @@ GuestImageHeap::GuestImageHeap(GraphicContext& graphics, PageManager& page_manag
 	if (!graphics.guest_image_heap_enabled) return;
 	std::vector<vk::DescriptorSetLayoutBinding> bindings;
 	std::vector<vk::DescriptorBindingFlags>     flags;
-	for (const auto numeric_class: {Prospero::TextureNumericClass::Float, Prospero::TextureNumericClass::Uint,
-	                                Prospero::TextureNumericClass::Sint}) {
+	for (const auto numeric_class:
+	     {Prospero::TextureNumericClass::Float, Prospero::TextureNumericClass::Uint,
+	      Prospero::TextureNumericClass::Sint}) {
 		for (const auto dimension: {ShaderRecompiler::Decoder::ImageDimension::Dim2D,
 		                            ShaderRecompiler::Decoder::ImageDimension::Dim2DArray,
 		                            ShaderRecompiler::Decoder::ImageDimension::Dim3D,
@@ -94,7 +97,8 @@ GuestImageHeap::GuestImageHeap(GraphicContext& graphics, PageManager& page_manag
 	bindings.push_back({IR::ImageHeapInfoBinding, vk::DescriptorType::eStorageBuffer, 1,
 	                    vk::ShaderStageFlagBits::eAll, nullptr});
 	flags.push_back({});
-	for (const auto binding: {IR::ImageHeapFloatSamplerBinding, IR::ImageHeapIntegerSamplerBinding}) {
+	for (const auto binding:
+	     {IR::ImageHeapFloatSamplerBinding, IR::ImageHeapIntegerSamplerBinding}) {
 		bindings.push_back({binding, vk::DescriptorType::eSampler, IR::ImageHeapSamplerSlots,
 		                    vk::ShaderStageFlagBits::eAll, nullptr});
 		flags.push_back(vk::DescriptorBindingFlagBits::eUpdateAfterBind |
@@ -109,9 +113,10 @@ GuestImageHeap::GuestImageHeap(GraphicContext& graphics, PageManager& page_manag
 	layout.flags        = vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool;
 	layout.bindingCount = static_cast<uint32_t>(bindings.size());
 	layout.pBindings    = bindings.data();
-	const std::array sizes {vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, image_count},
-	                        vk::DescriptorPoolSize {vk::DescriptorType::eStorageBuffer, 1},
-	                        vk::DescriptorPoolSize {vk::DescriptorType::eSampler, 2u * IR::ImageHeapSamplerSlots}};
+	const std::array sizes {
+	    vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, image_count},
+	    vk::DescriptorPoolSize {vk::DescriptorType::eStorageBuffer, 1},
+	    vk::DescriptorPoolSize {vk::DescriptorType::eSampler, 2u * IR::ImageHeapSamplerSlots}};
 	vk::DescriptorPoolCreateInfo pool {};
 	pool.flags         = vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind;
 	pool.maxSets       = 1;
@@ -122,19 +127,21 @@ GuestImageHeap::GuestImageHeap(GraphicContext& graphics, PageManager& page_manag
 	buffer.usage = vk::BufferUsageFlagBits::eStorageBuffer;
 	VmaAllocationCreateInfo allocate {};
 	allocate.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
-	allocate.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-	VmaAllocationInfo info {};
-	const auto        raw = static_cast<VkBufferCreateInfo>(buffer);
+	allocate.flags =
+	    VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+	VmaAllocationInfo             info {};
+	const auto                    raw = static_cast<VkBufferCreateInfo>(buffer);
 	vk::DescriptorSetAllocateInfo allocate_set {};
 	allocate_set.descriptorSetCount = 1;
 	allocate_set.pSetLayouts        = &graphics.guest_image_heap_layout;
-	EXIT_IF(graphics.device.createDescriptorSetLayout(&layout, nullptr, &graphics.guest_image_heap_layout) !=
-	            vk::Result::eSuccess ||
+	EXIT_IF(graphics.device.createDescriptorSetLayout(
+	            &layout, nullptr, &graphics.guest_image_heap_layout) != vk::Result::eSuccess ||
 	        graphics.device.createDescriptorPool(&pool, nullptr, &m_pool) != vk::Result::eSuccess ||
 	        (allocate_set.descriptorPool = m_pool,
-	         graphics.device.allocateDescriptorSets(&allocate_set, &m_set)) != vk::Result::eSuccess ||
-	        vmaCreateBuffer(graphics.allocator, &raw, &allocate, &m_info_buffer, &m_info_allocation, &info) !=
-	            VK_SUCCESS);
+	         graphics.device.allocateDescriptorSets(&allocate_set, &m_set)) !=
+	            vk::Result::eSuccess ||
+	        vmaCreateBuffer(graphics.allocator, &raw, &allocate, &m_info_buffer, &m_info_allocation,
+	                        &info) != VK_SUCCESS);
 	m_info = static_cast<uint32_t*>(info.pMappedData);
 	std::fill_n(m_info, IR::ImageHeapSlots, 0u);
 	m_images.resize(IR::ImageHeapSlots);
@@ -159,13 +166,16 @@ GuestImageHeap::~GuestImageHeap() {
 }
 
 void GuestImageHeap::Watch(uint64_t base, uint64_t size, const RenderContext& context) {
-	// Only pages whose write faults reach RenderContext::HandleFault are watched; else Diff compares all of the heap.
-	// shortcut: checked when the heap is found or grows, not when its memory is unmapped later (one heap that lives
-	// as long as the game, in Marvel's Wolverine); unmapping it while watched would leave a fault nobody handles.
+	// Only pages whose write faults reach RenderContext::HandleFault are watched; else Diff
+	// compares all of the heap. shortcut: checked when the heap is found or grows, not when its
+	// memory is unmapped later (one heap that lives as long as the game, in Marvel's Wolverine);
+	// unmapping it while watched would leave a fault nobody handles.
 	const auto mappable = [&] {
 		const auto origin = Common::AlignDown(base, TRACKER_PAGE_SIZE);
-		const bool mapped = context.IsMapped(origin, Common::AlignUp(base + size, TRACKER_PAGE_SIZE) - origin);
-		if (!mapped && m_mappable.load(std::memory_order_relaxed)) LOGF("Image heap: not GPU-mapped, page watch off\n");
+		const bool mapped =
+		    context.IsMapped(origin, Common::AlignUp(base + size, TRACKER_PAGE_SIZE) - origin);
+		if (!mapped && m_mappable.load(std::memory_order_relaxed))
+			LOGF("Image heap: not GPU-mapped, page watch off\n");
 		m_mappable.store(mapped, std::memory_order_release);
 	};
 	if (m_base.load(std::memory_order_relaxed) == base) {
@@ -194,7 +204,8 @@ void GuestImageHeap::Watch(uint64_t base, uint64_t size, const RenderContext& co
 std::vector<ImageHeapChange> GuestImageHeap::Diff() {
 	const auto base = m_base.load(std::memory_order_acquire);
 	if (base == 0) return {};
-	const auto      words = std::min<uint64_t>(m_size.load(std::memory_order_acquire), m_images.size() * 32u) / 4u;
+	const auto words =
+	    std::min<uint64_t>(m_size.load(std::memory_order_acquire), m_images.size() * 32u) / 4u;
 	std::lock_guard lock(m_guest_mutex);
 	if (m_guest_base != base) {
 		// shortcut: the first submission after the heap is found is one late; its draws read
@@ -210,9 +221,11 @@ std::vector<ImageHeapChange> GuestImageHeap::Diff() {
 		Unwatch();
 		return ShaderRecompiler::IR::DiffImageHeap(guest, m_guest);
 	}
-	// Watch before reading, so a write during or after the read faults its page again (ImageHeap::Refresh).
+	// Watch before reading, so a write during or after the read faults its page again
+	// (ImageHeap::Refresh).
 	const auto origin = Common::AlignDown(base, TRACKER_PAGE_SIZE);
-	const auto pages  = (Common::AlignUp(base + guest.size_bytes(), TRACKER_PAGE_SIZE) - origin) / TRACKER_PAGE_SIZE;
+	const auto pages  = (Common::AlignUp(base + guest.size_bytes(), TRACKER_PAGE_SIZE) - origin) /
+	                    TRACKER_PAGE_SIZE;
 	m_runs.clear();
 	{
 		std::lock_guard watch(m_watch_mutex);
@@ -221,12 +234,14 @@ std::vector<ImageHeapChange> GuestImageHeap::Diff() {
 			m_watch_origin = origin;
 			m_watching     = true;
 		} else if (m_watched_bytes < guest.size_bytes()) {
-			// The heap grew: its new pages start unwatched, and so does the page its old end shares with them, whose new
-			// entries no diff has read (the first verify stand counted them as 49 misses).
+			// The heap grew: its new pages start unwatched, and so does the page its old end shares
+			// with them, whose new entries no diff has read (the first verify stand counted them as
+			// 49 misses).
 			const auto edge = (base + m_watched_bytes - origin) / TRACKER_PAGE_SIZE;
 			if (edge < m_dirty_pages.size() && m_dirty_pages[edge] == 0u) {
 				m_dirty_pages[edge] = 1u;
-				m_page_manager.UpdatePageWatchers<false>(origin + edge * TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
+				m_page_manager.UpdatePageWatchers<false>(origin + edge * TRACKER_PAGE_SIZE,
+				                                         TRACKER_PAGE_SIZE);
 			}
 			m_dirty_pages.resize(pages, uint8_t {1});
 		}
@@ -238,14 +253,16 @@ std::vector<ImageHeapChange> GuestImageHeap::Diff() {
 		    0, pages, [&](size_t page) { return m_dirty_pages[page] != 0u; },
 		    [&](size_t begin, size_t end) {
 			    std::fill(m_dirty_pages.begin() + begin, m_dirty_pages.begin() + end, uint8_t {0});
-			    m_page_manager.UpdatePageWatchers<true>(origin + begin * TRACKER_PAGE_SIZE, (end - begin) * TRACKER_PAGE_SIZE);
+			    m_page_manager.UpdatePageWatchers<true>(origin + begin * TRACKER_PAGE_SIZE,
+			                                            (end - begin) * TRACKER_PAGE_SIZE);
 			    m_runs.emplace_back(begin, end);
 		    });
 	}
 	std::vector<ImageHeapChange> changes;
 	for (const auto& [begin, end]: m_runs) {
 		const auto first = (std::max(base, origin + begin * TRACKER_PAGE_SIZE) - base) / 4u;
-		const auto last  = (std::min(base + guest.size_bytes(), origin + end * TRACKER_PAGE_SIZE) - base) / 4u;
+		const auto last =
+		    (std::min(base + guest.size_bytes(), origin + end * TRACKER_PAGE_SIZE) - base) / 4u;
 		// An entry across a page edge is compared whole.
 		DiffEntries(guest, m_guest, first, Common::AlignUp(last, uint64_t {8}), changes);
 		m_stat_pages += end - begin;
@@ -255,9 +272,10 @@ std::vector<ImageHeapChange> GuestImageHeap::Diff() {
 	if (const auto now = NowMs(); m_stat_start == 0) {
 		m_stat_start = now;
 	} else if (now - m_stat_start >= 5000u) {
-		LOGF("Image heap watch (5 s): %" PRIu64 " diffs, %" PRIu64 " pages compared of %" PRIu64 ", %" PRIu64
-		     " faults\n",
-		     m_stat_diffs, m_stat_pages, m_stat_of, m_stat_faults.exchange(0, std::memory_order_relaxed));
+		LOGF("Image heap watch (5 s): %" PRIu64 " diffs, %" PRIu64 " pages compared of %" PRIu64
+		     ", %" PRIu64 " faults\n",
+		     m_stat_diffs, m_stat_pages, m_stat_of,
+		     m_stat_faults.exchange(0, std::memory_order_relaxed));
 		m_stat_start = now;
 		m_stat_diffs = m_stat_pages = m_stat_of = 0;
 	}
@@ -292,7 +310,8 @@ void GuestImageHeap::InvalidateMemory(uint64_t address, uint64_t size) {
 	if (first >= last) return;
 	m_stat_faults.fetch_add(1, std::memory_order_relaxed);
 	ForEachRun(
-	    (first - m_watch_origin) / TRACKER_PAGE_SIZE, (last - 1u - m_watch_origin) / TRACKER_PAGE_SIZE + 1u,
+	    (first - m_watch_origin) / TRACKER_PAGE_SIZE,
+	    (last - 1u - m_watch_origin) / TRACKER_PAGE_SIZE + 1u,
 	    [&](size_t page) { return m_dirty_pages[page] == 0u; },
 	    [&](size_t begin, size_t stop) {
 		    std::fill(m_dirty_pages.begin() + begin, m_dirty_pages.begin() + stop, uint8_t {1});
@@ -325,7 +344,7 @@ void GuestImageHeap::Wait(uint32_t slot, uint64_t address) {
 	Unwait(slot); // a slot waits at one address: its last
 	m_images.at(slot).waiting = true;
 	m_images.at(slot).awaited = address;
-	auto& slots = m_waiting[address];
+	auto& slots               = m_waiting[address];
 	if (std::ranges::find(slots, slot) == slots.end()) slots.push_back(slot);
 }
 
@@ -344,7 +363,8 @@ void GuestImageHeap::Arrived(uint64_t address) {
 	if (found == m_waiting.end()) return;
 	for (const auto slot: found->second) {
 		// A slot whose entry changed since is resolved by that change.
-		if (m_images[slot].waiting && m_images[slot].awaited == address && m_images[slot].misses < 4u) {
+		if (m_images[slot].waiting && m_images[slot].awaited == address &&
+		    m_images[slot].misses < 4u) {
 			++m_images[slot].misses;
 			Retry(slot);
 		}
@@ -364,9 +384,10 @@ std::vector<ImageHeapChange> GuestImageHeap::TakeWork(std::span<const Common::Sl
 	}
 	auto work = std::move(m_pending);
 	m_pending.clear();
-	last_retried = std::exchange(m_retried, 0u);
+	last_retried       = std::exchange(m_retried, 0u);
 	const auto changed = work.size();
-	for (const auto& change: work) m_images[change.slot].descriptor = change.descriptor;
+	for (const auto& change: work)
+		m_images[change.slot].descriptor = change.descriptor;
 	std::vector<Common::SlotId> stale;
 	{
 		std::lock_guard lock(m_stale_mutex);
@@ -388,7 +409,8 @@ std::vector<ImageHeapChange> GuestImageHeap::TakeWork(std::span<const Common::Sl
 	return work;
 }
 
-std::vector<std::pair<uint32_t, std::array<uint32_t, 4>>> GuestImageHeap::SamplerChanges(uint64_t base, uint64_t size) {
+std::vector<std::pair<uint32_t, std::array<uint32_t, 4>>>
+GuestImageHeap::SamplerChanges(uint64_t base, uint64_t size) {
 	namespace IR     = ShaderRecompiler::IR;
 	const auto words = std::min<uint64_t>(size, uint64_t {IR::ImageHeapSamplerSlots} * 16u) / 4u;
 	if (m_sampler_base != base || m_samplers.size() != words) {
@@ -410,15 +432,17 @@ std::vector<std::pair<uint32_t, std::array<uint32_t, 4>>> GuestImageHeap::Sample
 	return changes;
 }
 
-void GuestImageHeap::ShowSampler(uint32_t slot, vk::Sampler float_sampler, vk::Sampler integer_sampler) {
+void GuestImageHeap::ShowSampler(uint32_t slot, vk::Sampler float_sampler,
+                                 vk::Sampler integer_sampler) {
 	namespace IR = ShaderRecompiler::IR;
 	EXIT_IF(slot >= IR::ImageHeapSamplerSlots);
-	const std::array             infos {vk::DescriptorImageInfo {float_sampler, nullptr, {}},
-	                                    vk::DescriptorImageInfo {integer_sampler, nullptr, {}}};
+	const std::array infos {vk::DescriptorImageInfo {float_sampler, nullptr, {}},
+	                        vk::DescriptorImageInfo {integer_sampler, nullptr, {}}};
 	std::array<vk::WriteDescriptorSet, 2> writes {};
 	for (uint32_t integer = 0; integer < 2u; ++integer) {
-		writes[integer].dstSet          = m_set;
-		writes[integer].dstBinding      = integer != 0u ? IR::ImageHeapIntegerSamplerBinding : IR::ImageHeapFloatSamplerBinding;
+		writes[integer].dstSet = m_set;
+		writes[integer].dstBinding =
+		    integer != 0u ? IR::ImageHeapIntegerSamplerBinding : IR::ImageHeapFloatSamplerBinding;
 		writes[integer].dstArrayElement = slot;
 		writes[integer].descriptorCount = 1;
 		writes[integer].descriptorType  = vk::DescriptorType::eSampler;
@@ -436,7 +460,8 @@ void GuestImageHeap::WriteInfo(uint32_t slot, uint32_t info) {
 		uint32_t* where;
 		uint32_t  value;
 	};
-	m_scheduler->Recorder().PutBack(P {m_info + slot, info}, [](CmdBack&, const P& p) { *p.where = p.value; });
+	m_scheduler->Recorder().PutBack(P {m_info + slot, info},
+	                                [](CmdBack&, const P& p) { *p.where = p.value; });
 }
 
 void GuestImageHeap::WriteDescriptor(const vk::WriteDescriptorSet* writes, uint32_t count) {
@@ -449,8 +474,9 @@ void GuestImageHeap::WriteDescriptor(const vk::WriteDescriptorSet* writes, uint3
 
 bool GuestImageHeap::Holds(Common::SlotId image) const {
 	const auto found = m_slots.find(image.index);
-	return found != m_slots.end() &&
-	       std::ranges::any_of(found->second, [&](uint32_t slot) { return m_images[slot].image == image; });
+	return found != m_slots.end() && std::ranges::any_of(found->second, [&](uint32_t slot) {
+		       return m_images[slot].image == image;
+	       });
 }
 
 // shortcut: a slot is rewritten (view, info) when commands are recorded, so a command buffer
@@ -459,7 +485,7 @@ bool GuestImageHeap::Holds(Common::SlotId image) const {
 // after-bind descriptors. Slots change 10-50 times in 300 frames at Marvel's Wolverine's title;
 // waiting for the GPU on each would stall. Double-buffer the set if a glitch or a fault shows it.
 void GuestImageHeap::Show(uint32_t slot, uint32_t binding, Common::SlotId image, vk::ImageView view,
-                     vk::ImageLayout layout, uint32_t info) {
+                          vk::ImageLayout layout, uint32_t info) {
 	// A null view is a native null descriptor.
 	EXIT_IF(slot >= m_images.size());
 	auto& shown = m_shown[binding];
@@ -531,17 +557,20 @@ DescriptorHeap::DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master
 }
 
 void DescriptorHeap::CreateKeptPool() {
-	// Kept group sets: an effect program's stage holds up to about 25,000 candidates (Marvel's Wolverine, 2026-11-07);
-	// the sets in use, one a program and stage, and those released while the GPU may still read them.
-	constexpr uint32_t                  KeptDescriptors = 1u << 18u;
-	const std::array<vk::DescriptorPoolSize, 2> kept_sizes {vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, KeptDescriptors},
-	                                                        vk::DescriptorPoolSize {vk::DescriptorType::eStorageImage, KeptDescriptors}};
+	// Kept group sets: an effect program's stage holds up to about 25,000 candidates (Marvel's
+	// Wolverine, 2026-11-07); the sets in use, one a program and stage, and those released while
+	// the GPU may still read them.
+	constexpr uint32_t                          KeptDescriptors = 1u << 18u;
+	const std::array<vk::DescriptorPoolSize, 2> kept_sizes {
+	    vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, KeptDescriptors},
+	    vk::DescriptorPoolSize {vk::DescriptorType::eStorageImage, KeptDescriptors}};
 	vk::DescriptorPoolCreateInfo kept {};
 	kept.flags         = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet;
 	kept.maxSets       = 256;
 	kept.poolSizeCount = static_cast<uint32_t>(kept_sizes.size());
 	kept.pPoolSizes    = kept_sizes.data();
-	EXIT_IF(m_graphics.device.createDescriptorPool(&kept, nullptr, &m_kept_pool) != vk::Result::eSuccess);
+	EXIT_IF(m_graphics.device.createDescriptorPool(&kept, nullptr, &m_kept_pool) !=
+	        vk::Result::eSuccess);
 }
 
 DescriptorHeap::~DescriptorHeap() {
@@ -628,8 +657,10 @@ vk::DescriptorSet DescriptorHeap::AllocateKept(vk::DescriptorSetLayout layout) {
 	vk::DescriptorSet set       = nullptr;
 	const auto        result    = m_graphics.device.allocateDescriptorSets(&allocate, &set);
 	if (result == vk::Result::eSuccess) return set;
-	EXIT_IF(result != vk::Result::eErrorOutOfPoolMemory && result != vk::Result::eErrorFragmentedPool);
-	// Full: the pool goes with every set in it once the GPU is past the work recorded so far; its released sets go too.
+	EXIT_IF(result != vk::Result::eErrorOutOfPoolMemory &&
+	        result != vk::Result::eErrorFragmentedPool);
+	// Full: the pool goes with every set in it once the GPU is past the work recorded so far; its
+	// released sets go too.
 	m_kept_retired.emplace_back(m_kept_pool, m_master_semaphore.CurrentTick());
 	m_kept_released.clear();
 	CreateKeptPool();

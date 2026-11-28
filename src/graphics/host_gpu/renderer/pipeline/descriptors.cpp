@@ -1,10 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
-#include "graphics/host_gpu/renderer/pipeline/scalarReadCheck.h"
-#include "graphics/host_gpu/renderer/pipeline/wolverineStores.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
-#include "common/upstreamPaths.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
@@ -12,7 +9,7 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
-
+#include "common/upstreamPaths.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -25,7 +22,9 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
+#include "graphics/host_gpu/renderer/pipeline/scalarReadCheck.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/pipeline/wolverineStores.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -34,10 +33,10 @@
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
-#include <cinttypes>
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cinttypes>
 #include <fmt/format.h>
 #include <limits>
 #include <span>
@@ -120,7 +119,7 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset,
-                    std::pair<uint64_t, uint64_t> written = {0, UINT64_MAX},
+                    std::pair<uint64_t, uint64_t>                  written        = {0, UINT64_MAX},
                     std::span<const std::pair<uint64_t, uint64_t>> written_ranges = {},
                     uint64_t* track_address = nullptr, Buffer** bound_buffer = nullptr) {
 	buffer_offset = 0;
@@ -135,18 +134,19 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	if (size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
 		EXIT("storage buffer range is unsupported\n");
 	}
-	// Only the bytes the shader's stores can reach become GPU-written (ResourceSnapshot::buffer_writes).
-	// Bounds past the binding mean a 32-bit offset wrap they cannot follow: all of it counts.
+	// Only the bytes the shader's stores can reach become GPU-written
+	// (ResourceSnapshot::buffer_writes). Bounds past the binding mean a 32-bit offset wrap they
+	// cannot follow: all of it counts.
 	const bool bounded        = written.second <= size;
 	const auto written_offset = bounded ? written.first : 0u;
 	const auto written_size   = bounded ? written.second - written.first : size;
 	// Its stores have no bound but record the pages they write (BufferCache::TrackWrites).
-	const bool tracked        = resource.tracked && !bounded && track_address != nullptr;
-	auto [buffer, offset]     = context.GetBufferCache().ObtainBuffer(
+	const bool tracked    = resource.tracked && !bounded && track_address != nullptr;
+	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
 	    address, size, resource.written,
 	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id,
-	    written_offset, written_size, bounded ? written_ranges : std::span<const std::pair<uint64_t, uint64_t>> {},
-	    tracked);
+	    written_offset, written_size,
+	    bounded ? written_ranges : std::span<const std::pair<uint64_t, uint64_t>> {}, tracked);
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
 	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
@@ -156,7 +156,8 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	buffer_offset = static_cast<uint32_t>(adjustment);
 	if (tracked) {
 		// The shader's indices start at the bound range's first byte.
-		*track_address = context.GetBufferCache().TrackWrites(*buffer, address - adjustment, address, size);
+		*track_address =
+		    context.GetBufferCache().TrackWrites(*buffer, address - adjustment, address, size);
 	}
 	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, size + adjustment};
 	if (bound_buffer != nullptr) *bound_buffer = buffer;
@@ -178,10 +179,12 @@ static void DropLevels(ShaderRecompiler::IR::DescriptorValue& value, uint32_t fi
 	if (held) {
 		words[3] = (words[3] & ~(0xfu << 12u)) | (first << 12u); // base level
 	} else if (first != 0u) {
-		const auto width  = std::max(((((words[1] >> 30u) & 3u) | ((words[2] & 0xfffu) << 2u)) + 1u) >> first, 1u) - 1u;
+		const auto width =
+		    std::max(((((words[1] >> 30u) & 3u) | ((words[2] & 0xfffu) << 2u)) + 1u) >> first, 1u) -
+		    1u;
 		const auto height = std::max((((words[2] >> 14u) & 0x3fffu) + 1u) >> first, 1u) - 1u;
 		words[1]          = (words[1] & 0x3fffffffu) | ((width & 3u) << 30u);
-		words[2]          = (words[2] & ~(0xfffu | (0x3fffu << 14u))) | (width >> 2u) | (height << 14u);
+		words[2] = (words[2] & ~(0xfffu | (0x3fffu << 14u))) | (width >> 2u) | (height << 14u);
 		words[3] -= first << 16u; // last level
 		words[5] -= first << 4u;  // highest level
 		min_lod -= first << 8u;
@@ -191,11 +194,17 @@ static void DropLevels(ShaderRecompiler::IR::DescriptorValue& value, uint32_t fi
 
 // The first level of a 2D texture's mip tail, its level count when it has none.
 static uint32_t FirstTailLevel(const ShaderTextureResource& texture) {
-	const TileSurfaceDescription description {texture.Format(), texture.TileMode(), TileSurfaceDimension::Dim2D,
-	                                          texture.Width5() + 1u, texture.Height5() + 1u, 1u,
-	                                          texture.LastLevel() + 1u, 1u};
-	TileSurfaceLayout layout {};
-	return texture.TileMode() != Prospero::TileMode::kLinear && TileGetTiledTextureLayout(description, layout)
+	const TileSurfaceDescription description {texture.Format(),
+	                                          texture.TileMode(),
+	                                          TileSurfaceDimension::Dim2D,
+	                                          texture.Width5() + 1u,
+	                                          texture.Height5() + 1u,
+	                                          1u,
+	                                          texture.LastLevel() + 1u,
+	                                          1u};
+	TileSurfaceLayout            layout {};
+	return texture.TileMode() != Prospero::TileMode::kLinear &&
+	               TileGetTiledTextureLayout(description, layout)
 	           ? layout.first_tail_level
 	           : description.levels;
 }
@@ -215,12 +224,13 @@ static bool IsCanonicalTextureEncoding(const ShaderTextureResource& descriptor, 
 	                                     (uint32_t {descriptor.MipStatsCntEn()} << 25u) |
 	                                     (static_cast<uint32_t>(descriptor.MaxMip()) << 4u);
 	if ((descriptor.fields[1] & field1_reserved_mask) != 0 ||
-	    (descriptor.fields[2] & field2_reserved_mask) != 0 || descriptor.fields[3] != field3_expected) {
+	    (descriptor.fields[2] & field2_reserved_mask) != 0 ||
+	    descriptor.fields[3] != field3_expected) {
 		return false;
 	}
 	if (r128) {
-		return descriptor.fields[4] == 0 && descriptor.fields[5] == 0 && descriptor.fields[6] == 0 &&
-		       descriptor.fields[7] == 0;
+		return descriptor.fields[4] == 0 && descriptor.fields[5] == 0 &&
+		       descriptor.fields[6] == 0 && descriptor.fields[7] == 0;
 	}
 	return descriptor.fields[4] == field4_expected && descriptor.fields[5] == field5_expected;
 }
@@ -246,8 +256,7 @@ bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bo
 	const uint32_t expected_control  = htile_control | (descriptor.MsaaDepth() ? (1u << 10u) : 0u);
 	const auto     metadata_addr     = descriptor.MetaAddr() << 8u;
 	return metadata_control == expected_control && GuestRange {metadata_addr, 1}.Valid() &&
-	       (metadata_addr & 0x7fffu) == 0 &&
-	       descriptor.TileMode() == Prospero::TileMode::kDepth;
+	       (metadata_addr & 0x7fffu) == 0 && descriptor.TileMode() == Prospero::TileMode::kDepth;
 }
 
 static void ValidateSampledDepthBinding(const ShaderRecompiler::IR::ImageResource& resource,
@@ -271,8 +280,7 @@ static void ValidateSampledDepthBinding(const ShaderRecompiler::IR::ImageResourc
 	     "descriptor_type=%u base_array=%u depth=%u descriptor_pitch=%u target_pitch=%u "
 	     "addr=0x%016" PRIx64 " size=0x%016" PRIx64
 	     " dwords=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
-	     resource_ok, encoding_ok, view_ok,
-	     static_cast<uint32_t>(resource.resource_class),
+	     resource_ok, encoding_ok, view_ok, static_cast<uint32_t>(resource.resource_class),
 	     static_cast<uint32_t>(resource.numeric_class), static_cast<uint32_t>(resource.dimension),
 	     static_cast<uint32_t>(resource.mip_mode), resource.read, resource.written, resource.atomic,
 	     resource.depth_compare, static_cast<uint32_t>(descriptor.Format()),
@@ -363,10 +371,12 @@ bool ValidateStorageTexture(const ShaderRecompiler::IR::ImageResource& resource,
 	const bool resource_ok   = IsSupportedStorageImageResource(resource);
 	const bool descriptor_ok = IsSupportedStorageTextureDescriptor(resource, descriptor);
 	const bool encoding_ok   = IsCanonicalTextureEncoding(descriptor, resource.r128);
-	const bool uint_resource    = resource.numeric_class == Prospero::TextureNumericClass::Uint;
-	const bool raw_storage      = uint_resource &&
-	    (ShaderRecompiler::IR::RawSignedStorageFormat(resource, format) != Prospero::BufferFormat::kInvalid ||
-	     ShaderRecompiler::IR::PackedStorageFormat(resource, format) != Prospero::BufferFormat::kInvalid);
+	const bool uint_resource = resource.numeric_class == Prospero::TextureNumericClass::Uint;
+	const bool raw_storage =
+	    uint_resource && (ShaderRecompiler::IR::RawSignedStorageFormat(resource, format) !=
+	                          Prospero::BufferFormat::kInvalid ||
+	                      ShaderRecompiler::IR::PackedStorageFormat(resource, format) !=
+	                          Prospero::BufferFormat::kInvalid);
 	const auto numeric_class =
 	    Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
 	const bool raw_float_atomic = format == Prospero::BufferFormat::k32Float && uint_resource &&
@@ -538,7 +548,8 @@ static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, boo
 }
 
 // The image heap's null image: heap images are sampled, never written, atomic or compared.
-static TextureCache::ImageDesc NullTextureDesc(const ShaderRecompiler::IR::ImageResource& resource) {
+static TextureCache::ImageDesc
+NullTextureDesc(const ShaderRecompiler::IR::ImageResource& resource) {
 	TextureCache::ImageDesc desc {};
 	switch (resource.numeric_class) {
 		case Prospero::TextureNumericClass::Float:
@@ -580,25 +591,33 @@ static TextureCache::ImageDesc NullTextureDesc(const ShaderRecompiler::IR::Image
 	return desc;
 }
 
-RenderExecutor::TextureMemoResource::TextureMemoResource(const ShaderRecompiler::IR::ImageResource& resource)
-    : resource_class(resource.resource_class), numeric_class(resource.numeric_class), dimension(resource.dimension),
-      mip_mode(resource.mip_mode), mip_count(resource.mip_count), conversion_format(resource.conversion_format),
-      shader_swizzle(resource.shader_swizzle), indirect_root(resource.indirect_root),
+RenderExecutor::TextureMemoResource::TextureMemoResource(
+    const ShaderRecompiler::IR::ImageResource& resource)
+    : resource_class(resource.resource_class), numeric_class(resource.numeric_class),
+      dimension(resource.dimension), mip_mode(resource.mip_mode), mip_count(resource.mip_count),
+      conversion_format(resource.conversion_format), shader_swizzle(resource.shader_swizzle),
+      indirect_root(resource.indirect_root),
       indirect_mapping_offset(resource.indirect_mapping_offset),
-      indirect_search_iterations(resource.indirect_search_iterations), indirect_capacity(resource.indirect_capacity),
-      read(resource.read), written(resource.written), atomic(resource.atomic), atomic64(resource.atomic64),
+      indirect_search_iterations(resource.indirect_search_iterations),
+      indirect_capacity(resource.indirect_capacity), read(resource.read), written(resource.written),
+      atomic(resource.atomic), atomic64(resource.atomic64),
       unfiltered_access_only(resource.unfiltered_access_only), sample_only(resource.sample_only),
       one_layer_safe(resource.one_layer_safe), base_level_only(resource.base_level_only),
-      depth_compare(resource.depth_compare), cube(resource.cube),
-      r128(resource.r128), heap(resource.heap), guest_heap(resource.guest_heap) {}
+      depth_compare(resource.depth_compare), cube(resource.cube), r128(resource.r128),
+      heap(resource.heap), guest_heap(resource.guest_heap) {}
 
 uint64_t RenderExecutor::TextureMemoHash(const ShaderRecompiler::IR::ImageResource&   resource,
-                                         const ShaderRecompiler::IR::DescriptorValue& value, bool create) {
-	uint64_t hash = 0xcbf29ce484222325ull ^ (uint64_t {value.dword_count} << 1u) ^ uint64_t {create};
-	for (const auto dword: value.dwords) hash = (hash ^ dword) * 0x100000001b3ull;
-	hash ^= (static_cast<uint64_t>(resource.resource_class) << 8u) ^ (static_cast<uint64_t>(resource.dimension) << 16u) ^
-	        (static_cast<uint64_t>(resource.numeric_class) << 24u) ^ (uint64_t {resource.written} << 32u) ^
-	        (uint64_t {resource.guest_heap} << 33u) ^ (uint64_t {resource.depth_compare} << 34u);
+                                         const ShaderRecompiler::IR::DescriptorValue& value,
+                                         bool                                         create) {
+	uint64_t hash =
+	    0xcbf29ce484222325ull ^ (uint64_t {value.dword_count} << 1u) ^ uint64_t { create };
+	for (const auto dword: value.dwords)
+		hash = (hash ^ dword) * 0x100000001b3ull;
+	hash ^= (static_cast<uint64_t>(resource.resource_class) << 8u) ^
+	        (static_cast<uint64_t>(resource.dimension) << 16u) ^
+	        (static_cast<uint64_t>(resource.numeric_class) << 24u) ^
+	        (uint64_t {resource.written} << 32u) ^ (uint64_t {resource.guest_heap} << 33u) ^
+	        (uint64_t {resource.depth_compare} << 34u);
 	hash ^= hash >> 33u;
 	hash *= 0xff51afd7ed558ccdull;
 	hash ^= hash >> 33u;
@@ -607,7 +626,7 @@ uint64_t RenderExecutor::TextureMemoHash(const ShaderRecompiler::IR::ImageResour
 
 // The texture cache's image changes as Common::ResolveGroup takes them.
 struct ImageChanges {
-	TextureCache& cache;
+	TextureCache&          cache;
 	[[nodiscard]] uint64_t Clock() const { return cache.ImageChangeClock(); }
 	template <typename Visit>
 	[[nodiscard]] bool Since(uint64_t clock, Visit&& visit) const {
@@ -618,33 +637,40 @@ struct ImageChanges {
 TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
                                               const ShaderRecompiler::IR::DescriptorValue& value,
                                               bool create, Common::GroupResult* outcome) {
-	// A storage candidate binds as null over a target of the draw (HasTargetIn), and a group resolves its thousands
-	// of candidates whole after any change to the set of images (group reuse, PrepareBindings): remembering them cost
-	// more at Marvel's Wolverine's fight than it saved. They resolve every time.
-	if (resource.written && resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage) {
+	// A storage candidate binds as null over a target of the draw (HasTargetIn), and a group
+	// resolves its thousands of candidates whole after any change to the set of images (group
+	// reuse, PrepareBindings): remembering them cost more at Marvel's Wolverine's fight than it
+	// saved. They resolve every time.
+	if (resource.written &&
+	    resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage) {
 		auto binding     = ResolveTextureFully(resource, value, create, outcome, nullptr);
 		m_resolved_entry = nullptr;
 		return binding;
 	}
-	// Ryujinx's texture bindings keep the last texture per binding while it is not invalidated, and sync its memory
-	// on every use (TextureBindingsManager); here a binding is kept while its image is not (no image registered or
-	// unregistered over its pages, axylpup's PREPARED_LOCAL idea), and what the lookup did besides finding the image
-	// is done again on every use (TextureCache::RepeatLookup).
+	// Ryujinx's texture bindings keep the last texture per binding while it is not invalidated, and
+	// sync its memory on every use (TextureBindingsManager); here a binding is kept while its image
+	// is not (no image registered or unregistered over its pages, axylpup's PREPARED_LOCAL idea),
+	// and what the lookup did besides finding the image is done again on every use
+	// (TextureCache::RepeatLookup).
 	auto&                     texture_cache = m_context.GetTextureCache();
 	const TextureMemoResource key_resource(resource);
 	const auto                hash  = TextureMemoHash(resource, value, create);
 	auto*                     entry = m_texture_memo.Find(hash, [&](const auto& stored) {
-        return stored.key.create == create && stored.key.value == value && stored.key.resource == key_resource;
-    });
+		return stored.key.create == create && stored.key.value == value &&
+		       stored.key.resource == key_resource;
+	});
 	if (entry != nullptr) {
 		const auto& memo = entry->value;
 		const auto& desc = memo.binding.desc;
-		// In the order ResolveTextureFully checks them. The touch of the image after its lookup (GetImage) is the
-		// lookup's own again: LruCache::Touch keeps an item touched at the same tick where it is. The binding's desc
-		// is the lookup's but for a block image's one-level view (base_level_only), whose level count and min LOD
-		// the color-clear materialization does not read.
-		if ((memo.mapped_size == 0 || m_context.IsMapped(desc.info.data.address, memo.mapped_size)) &&
-		    (!memo.lookup || texture_cache.RepeatLookup(memo.lookup, memo.stamp, desc, memo.metadata_base_layer))) {
+		// In the order ResolveTextureFully checks them. The touch of the image after its lookup
+		// (GetImage) is the lookup's own again: LruCache::Touch keeps an item touched at the same
+		// tick where it is. The binding's desc is the lookup's but for a block image's one-level
+		// view (base_level_only), whose level count and min LOD the color-clear materialization
+		// does not read.
+		if ((memo.mapped_size == 0 ||
+		     m_context.IsMapped(desc.info.data.address, memo.mapped_size)) &&
+		    (!memo.lookup ||
+		     texture_cache.RepeatLookup(memo.lookup, memo.stamp, desc, memo.metadata_base_layer))) {
 			if (outcome != nullptr) *outcome = {memo.outcome};
 			m_resolved_entry = entry;
 			return memo.binding;
@@ -652,9 +678,10 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	}
 	TextureMemoValue made;
 	auto             binding = ResolveTextureFully(resource, value, create, outcome, &made);
-	m_resolved_entry = nullptr;
+	m_resolved_entry         = nullptr;
 	if (made.cacheable) {
-		if (entry == nullptr) entry = &m_texture_memo.Store(hash); // a stale entry of this key is filled again
+		if (entry == nullptr)
+			entry = &m_texture_memo.Store(hash); // a stale entry of this key is filled again
 		entry->key           = {key_resource, value, create};
 		entry->value         = std::move(made);
 		entry->value.binding = binding;
@@ -666,15 +693,16 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	return binding;
 }
 
-TextureBinding RenderExecutor::ResolveTextureFully(const ShaderRecompiler::IR::ImageResource&   resource,
-                                                   const ShaderRecompiler::IR::DescriptorValue& value, bool create,
-                                                   Common::GroupResult* outcome, TextureMemoValue* made) {
+TextureBinding
+RenderExecutor::ResolveTextureFully(const ShaderRecompiler::IR::ImageResource&   resource,
+                                    const ShaderRecompiler::IR::DescriptorValue& value, bool create,
+                                    Common::GroupResult* outcome, TextureMemoValue* made) {
 	if (outcome != nullptr) *outcome = {};
 	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
 		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
 	}
-	auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
-	const bool storage = resource.written;
+	auto       descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+	const bool storage    = resource.written;
 	if (storage) {
 		ValidateStorageImageResource(resource);
 	}
@@ -711,7 +739,8 @@ TextureBinding RenderExecutor::ResolveTextureFully(const ShaderRecompiler::IR::I
 	if (descriptor.IsNull()) {
 		auto       desc  = NullTextureDesc(resource);
 		uint64_t   stamp = 0;
-		const auto id    = texture_cache.FindImage(desc, false, true, made != nullptr ? &stamp : nullptr);
+		const auto id =
+		    texture_cache.FindImage(desc, false, true, made != nullptr ? &stamp : nullptr);
 		if (made != nullptr) {
 			made->lookup    = id;
 			made->stamp     = stamp;
@@ -732,11 +761,10 @@ TextureBinding RenderExecutor::ResolveTextureFully(const ShaderRecompiler::IR::I
 	// IMAGE_STORE addresses BASE_LEVEL; only IMAGE_STORE_MIP selects other view mips.
 	const bool single_storage_mip =
 	    storage && resource.mip_mode != ShaderRecompiler::IR::ImageMipMode::Dynamic;
-	auto view_levels = multisampled || single_storage_mip
-	                       ? 1u
-	                       : static_cast<uint32_t>(last_level - base_level) + 1u;
-	auto levels =
-	    multisampled ? 1u : std::max(physical_levels, base_level + view_levels);
+	auto       view_levels = multisampled || single_storage_mip
+	                             ? 1u
+	                             : static_cast<uint32_t>(last_level - base_level) + 1u;
+	auto       levels     = multisampled ? 1u : std::max(physical_levels, base_level + view_levels);
 	const auto tile       = descriptor.TileMode();
 	const bool depth_tile = tile == Prospero::TileMode::kDepth;
 	const bool msaa_tile  = depth_tile || tile == Prospero::TileMode::kRenderTarget;
@@ -758,7 +786,7 @@ TextureBinding RenderExecutor::ResolveTextureFully(const ShaderRecompiler::IR::I
 		     descriptor.fields[2], descriptor.fields[3], descriptor.fields[4], descriptor.fields[5],
 		     descriptor.fields[6], descriptor.fields[7]);
 	}
-	const auto samples = multisampled ? 1u << last_level : 1u;
+	const auto samples        = multisampled ? 1u << last_level : 1u;
 	const auto depth          = static_cast<uint32_t>(descriptor.Depth()) + 1u;
 	const auto format         = ShaderRecompiler::IR::ReadsDepthBits(resource)
 	                                ? Prospero::BufferFormat::k16UNorm
@@ -775,17 +803,17 @@ TextureBinding RenderExecutor::ResolveTextureFully(const ShaderRecompiler::IR::I
 		     static_cast<uint32_t>(resource.numeric_class), static_cast<uint32_t>(format), address);
 	}
 
-	const bool    volume       = type == Prospero::ImageType::kColor3D;
-	const bool    layered      = type == Prospero::ImageType::kColor1DArray ||
-	                             type == Prospero::ImageType::kColor2DArray ||
-	                             type == Prospero::ImageType::kColor2DMsaaArray;
-	auto          image_layers = layered ? depth : 1u;
+	const bool volume       = type == Prospero::ImageType::kColor3D;
+	const bool layered      = type == Prospero::ImageType::kColor1DArray ||
+	                          type == Prospero::ImageType::kColor2DArray ||
+	                          type == Prospero::ImageType::kColor2DMsaaArray;
+	auto       image_layers = layered ? depth : 1u;
 	// A cube holds six faces even when DEPTH, its last face slice, ends before them (Teardown's
 	// sky cube has DEPTH 0).
 	if (descriptor.Type() == Prospero::ImageType::kCube) {
 		image_layers = std::max(image_layers, 6u);
 	}
-	auto          view_base    = static_cast<uint32_t>(base_level);
+	auto view_base    = static_cast<uint32_t>(base_level);
 	auto pixel_format = surface_format.vk_format;
 	if (resource.depth_compare) {
 		if (const auto* depth_format = FindGuestDepthFormatPolicy(format)) {
@@ -796,7 +824,7 @@ TextureBinding RenderExecutor::ResolveTextureFully(const ShaderRecompiler::IR::I
 	if (raw_storage_format == Prospero::BufferFormat::kInvalid) {
 		raw_storage_format = ShaderRecompiler::IR::PackedStorageFormat(resource, format);
 	}
-	const auto storage_view_format = resource.atomic64 ? vk::Format::eR64Uint
+	const auto storage_view_format = resource.atomic64            ? vk::Format::eR64Uint
 	                                 : storage && resource.atomic ? vk::Format::eR32Uint
 	                                 : raw_storage_format != Prospero::BufferFormat::kInvalid
 	                                     ? VulkanFormat(raw_storage_format)
@@ -860,23 +888,29 @@ TextureBinding RenderExecutor::ResolveTextureFully(const ShaderRecompiler::IR::I
 		// first fight) costs more than any one store.
 		// shortcut: a store whose target nothing else has made yet loses its writes; bound the
 		// keys to the draw's own records in the materialization, then make images again.
-		const bool candidate = resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage;
-		const bool fixed     = candidate && (block_bytes != 0 ||
-		                                     !ValidateStorageTexture(resource, descriptor, desc.info.data.size, false));
-		const bool target    = candidate && !fixed && texture_cache.HasTargetIn(address, desc.info.data.size);
+		const bool candidate =
+		    resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+		const bool fixed =
+		    candidate && (block_bytes != 0 || !ValidateStorageTexture(resource, descriptor,
+		                                                              desc.info.data.size, false));
+		const bool target =
+		    candidate && !fixed && texture_cache.HasTargetIn(address, desc.info.data.size);
 		if (candidate && outcome != nullptr) {
 			outcome->address = address;
 			outcome->end     = address + desc.info.data.size;
 		}
 		if (candidate && (fixed || target || !texture_cache.HasImageFor(desc.info))) {
 			if (outcome != nullptr && !target) {
-				outcome->outcome = fixed ? Common::GroupOutcome::Fixed : Common::GroupOutcome::Absent;
+				outcome->outcome =
+				    fixed ? Common::GroupOutcome::Fixed : Common::GroupOutcome::Absent;
 			}
 			static std::atomic_flag logged;
 			if (!logged.test_and_set()) {
-				LOGF("storage image candidate bound as null: dwords=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
-				     descriptor.fields[0], descriptor.fields[1], descriptor.fields[2], descriptor.fields[3],
-				     descriptor.fields[4], descriptor.fields[5], descriptor.fields[6], descriptor.fields[7]);
+				LOGF("storage image candidate bound as null: "
+				     "dwords=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
+				     descriptor.fields[0], descriptor.fields[1], descriptor.fields[2],
+				     descriptor.fields[3], descriptor.fields[4], descriptor.fields[5],
+				     descriptor.fields[6], descriptor.fields[7]);
 			}
 			return {.layout = vk::ImageLayout::eGeneral};
 		}
@@ -898,10 +932,11 @@ TextureBinding RenderExecutor::ResolveTextureFully(const ShaderRecompiler::IR::I
 
 	const auto metadata_base_layer = desc.view_info.base_layer;
 	uint64_t   stamp               = 0;
-	auto       id = texture_cache.FindImage(desc, shader_conversion, create, made != nullptr ? &stamp : nullptr);
+	auto       id                  = texture_cache.FindImage(desc, shader_conversion, create,
+	                                                         made != nullptr ? &stamp : nullptr);
 	if (!id) {
-		// An image heap descriptor another extent at the address holds: the heap retries once an image is
-		// created (95bbc9c65).
+		// An image heap descriptor another extent at the address holds: the heap retries once an
+		// image is created (95bbc9c65).
 		if (desc.heap) return {.desc = std::move(desc), .layout = vk::ImageLayout::eGeneral};
 		return {};
 	}
@@ -927,30 +962,32 @@ TextureBinding RenderExecutor::ResolveTextureFully(const ShaderRecompiler::IR::I
 		ValidateStorageColorView(image->info.pixel_format, view_format, descriptor.DstSelXYZW());
 	} else {
 		// Set after FindImage, whose metadata clears need the attachment-capable format.
-		desc.view_info.format = SampledViewFormat(m_context.GetGraphics(), format, pixel_format,
-		                                          resource.skip_degamma);
+		desc.view_info.format =
+		    SampledViewFormat(m_context.GetGraphics(), format, pixel_format, resource.skip_degamma);
 		(void)SelectSampledColorView(image->info.pixel_format, desc.view_info.format,
 		                             descriptor.DstSelXYZW());
 	}
-	// An uncompressed view of a block-compressed image holds one level (VUID-VkImageViewCreateInfo-image-07072):
-	// its texels are the blocks of that level. A shader that reads only the view's base level, as Marvel's
-	// Wolverine's raw R32G32B32A32 loads of its BC6H probe cubes do, reads the same from a view of that level.
-	// A fetch takes the whole levels of the min LOD, so one under a level moves nothing, and in a view of one
-	// level it would point past that level (VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456).
+	// An uncompressed view of a block-compressed image holds one level
+	// (VUID-VkImageViewCreateInfo-image-07072): its texels are the blocks of that level. A shader
+	// that reads only the view's base level, as Marvel's Wolverine's raw R32G32B32A32 loads of its
+	// BC6H probe cubes do, reads the same from a view of that level. A fetch takes the whole levels
+	// of the min LOD, so one under a level moves nothing, and in a view of one level it would point
+	// past that level (VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456).
 	if (image->info.IsBlock() && !ImageViewOps::IsBlockFormat(desc.view_info.format) &&
-	    desc.view_info.level_count > 1 && resource.base_level_only && desc.view_info.min_lod < 256u) {
+	    desc.view_info.level_count > 1 && resource.base_level_only &&
+	    desc.view_info.min_lod < 256u) {
 		desc.view_info.level_count = 1;
 		desc.view_info.min_lod     = 0;
 	}
 	return {id, nullptr, std::move(desc)};
 }
 
-static vk::Sampler NativeSampler(RenderContext&                       context,
+static vk::Sampler NativeSampler(RenderContext&                                  context,
                                  const ShaderRecompiler::IR::CompiledShaderInfo& program,
-                                 uint32_t index,
-                                 const ShaderRecompiler::IR::DescriptorValue& value) {
+                                 uint32_t                                        index,
+                                 const ShaderRecompiler::IR::DescriptorValue&    value) {
 	auto        descriptor = DecodeNativeDescriptor<ShaderSamplerResource>(value);
-	const auto& sampler = program.info.samplers[index];
+	const auto& sampler    = program.info.samplers[index];
 	if (!sampler.depth_compare) {
 		descriptor.fields[0] &= ~(0x7u << 12u);
 	}
@@ -970,20 +1007,22 @@ static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
 	return {buffer.Handle(), offset, data.size_bytes()};
 }
 
-// The flat words a shader wrote and only the shader reads (ResourceSnapshot::gpu_fills): copied from the buffer cache
-// into the uploaded flat buffer on the GPU, after every earlier write and before the dispatch reads them, so that the
-// walk did not wait for the shader that wrote them (509f7a346).
+// The flat words a shader wrote and only the shader reads (ResourceSnapshot::gpu_fills): copied
+// from the buffer cache into the uploaded flat buffer on the GPU, after every earlier write and
+// before the dispatch reads them, so that the walk did not wait for the shader that wrote them
+// (509f7a346).
 static void CopyGpuFills(RenderContext& context, const vk::DescriptorBufferInfo& flat,
                          std::span<const std::pair<uint64_t, uint32_t>> fills) {
 	auto& cache     = context.GetBufferCache();
 	auto& scheduler = context.GetCommandScheduler();
 	scheduler.EndRendering();
-	const auto      command = scheduler.Current().Recorder();
+	const auto         command = scheduler.Current().Recorder();
 	vk::MemoryBarrier2 barrier {};
 	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
 	barrier.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
 	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
-	barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+	barrier.dstAccessMask =
+	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
 	vk::DependencyInfo dependency {};
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &barrier;
@@ -1007,7 +1046,8 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
 	}
 	auto& image = m_context.GetTextureCache().GetImage(id);
 	if (image.binding.is_bound) {
-		if (image.binding.shader_write != storage && !image.binding.force_general) m_force_general_images.push_back(id);
+		if (image.binding.shader_write != storage && !image.binding.force_general)
+			m_force_general_images.push_back(id);
 		image.binding.force_general |= image.binding.shader_write != storage;
 	}
 	image.binding.is_bound = true;
@@ -1033,26 +1073,29 @@ void RenderExecutor::ResetBindings() {
 
 namespace {
 
-// A program with a group and one without take turns on the same slot within a pass, and each turn threw the group's
-// results away: Marvel's Wolverine's Trask outpost resolved all 1,218 candidates on most such draws, 19 ms of its
-// 120 ms frames. What the results depend on is checked on the way back as after any other draw (Common::ResolveGroup:
-// the values, the image changes since, each Held candidate's repeat), so they can wait out other programs' draws.
-// That game's two programs hold 11 groups each, and with fewer places than that they evict each other in turn.
+// A program with a group and one without take turns on the same slot within a pass, and each turn
+// threw the group's results away: Marvel's Wolverine's Trask outpost resolved all 1,218 candidates
+// on most such draws, 19 ms of its 120 ms frames. What the results depend on is checked on the way
+// back as after any other draw (Common::ResolveGroup: the values, the image changes since, each
+// Held candidate's repeat), so they can wait out other programs' draws. That game's two programs
+// hold 11 groups each, and with fewer places than that they evict each other in turn.
 constexpr size_t MaxParkedGroups = 32;
 
-// The slot's group waits among the parked ones when its results are reusable. The slot's own results are then invalid.
+// The slot's group waits among the parked ones when its results are reusable. The slot's own
+// results are then invalid.
 void ParkGroup(PreparedBindings& prepared, size_t slot) {
 	auto& group = prepared.groups[slot];
 	if (!group.reuse.valid) return;
-	auto& parked = prepared.parked;
-	const auto free = std::ranges::find_if(parked, [](const auto& place) { return !place.group.reuse.valid; });
+	auto&      parked = prepared.parked;
+	const auto free =
+	    std::ranges::find_if(parked, [](const auto& place) { return !place.group.reuse.valid; });
 	PreparedBindings::ParkedGroup* place = nullptr;
 	if (free != parked.end()) {
 		place = &*free;
 	} else if (parked.size() < MaxParkedGroups) {
 		place = &parked.emplace_back();
 	} else {
-		place = &parked[prepared.parked_next];
+		place                = &parked[prepared.parked_next];
 		prepared.parked_next = (prepared.parked_next + 1u) % MaxParkedGroups;
 	}
 	std::swap(place->members, prepared.image_groups[slot]);
@@ -1060,10 +1103,13 @@ void ParkGroup(PreparedBindings& prepared, size_t slot) {
 	group.reuse.valid = false;
 }
 
-// The slot, whose results are invalid, takes the parked results of this key and size if there are any.
-void UnparkGroup(PreparedBindings& prepared, size_t slot, const ShaderRecompiler::IR::ImageResource& key, size_t size) {
+// The slot, whose results are invalid, takes the parked results of this key and size if there are
+// any.
+void UnparkGroup(PreparedBindings& prepared, size_t slot,
+                 const ShaderRecompiler::IR::ImageResource& key, size_t size) {
 	for (auto& place: prepared.parked) {
-		if (place.group.reuse.valid && place.members.size() == size && place.group.reuse.key == key) {
+		if (place.group.reuse.valid && place.members.size() == size &&
+		    place.group.reuse.key == key) {
 			std::swap(place.members, prepared.image_groups[slot]);
 			std::swap(place.group, prepared.groups[slot]);
 			return;
@@ -1074,26 +1120,28 @@ void UnparkGroup(PreparedBindings& prepared, size_t slot, const ShaderRecompiler
 } // namespace
 
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
-                                     PreparedBindings& prepared) {
+                                     PreparedBindings&         prepared) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(!runtime);
-	const auto& program  = *runtime.program;
-	const auto& snapshot = *runtime.resources;
-	prepared.runtime = &runtime;
-	prepared.gds = {nullptr, 0, VK_WHOLE_SIZE};
-	prepared.flattened_srt = {};
-	prepared.program_constants = {};
+	const auto& program         = *runtime.program;
+	const auto& snapshot        = *runtime.resources;
+	prepared.runtime            = &runtime;
+	prepared.gds                = {nullptr, 0, VK_WHOLE_SIZE};
+	prepared.flattened_srt      = {};
+	prepared.program_constants  = {};
 	prepared.shader_data_buffer = {};
-	prepared.shared_memory = {};
+	prepared.shared_memory      = {};
 	prepared.images.resize(program.info.images.size());
 	prepared.image_fills.resize(program.info.images.size());
-	// A group can hold thousands of candidates: its vector keeps its storage from draw to draw, and its bindings while
-	// they can be reused (GroupReuse). Every other entry is emptied.
-	if (prepared.image_groups.size() < program.info.images.size()) prepared.image_groups.resize(program.info.images.size());
+	// A group can hold thousands of candidates: its vector keeps its storage from draw to draw, and
+	// its bindings while they can be reused (GroupReuse). Every other entry is emptied.
+	if (prepared.image_groups.size() < program.info.images.size())
+		prepared.image_groups.resize(program.info.images.size());
 	prepared.groups.resize(prepared.image_groups.size());
 	for (size_t i = 0; i < prepared.image_groups.size(); ++i) {
 		if (i < program.info.images.size() && !program.info.images[i].heap &&
-		    program.info.images[i].indirect_capacity != 0u) continue;
+		    program.info.images[i].indirect_capacity != 0u)
+			continue;
 		ParkGroup(prepared, i);
 		prepared.image_groups[i].clear();
 		auto& group       = prepared.groups[i];
@@ -1103,21 +1151,24 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	}
 	prepared.samplers.clear();
 	prepared.shader_data.clear();
-	auto& texture_cache = m_context.GetTextureCache();
+	auto&    texture_cache      = m_context.GetTextureCache();
 	uint64_t target_bytes_clock = UINT64_MAX;
-	// Marvel's Wolverine's effect programs: what their store can reach, from guest memory (wolverineStores.h).
+	// Marvel's Wolverine's effect programs: what their store can reach, from guest memory
+	// (wolverineStores.h).
 	WolverineStores::Reach store_reach;
 	const bool             store_reach_known =
 	    WolverineStores::IsStoreProgram(program.shader_hash) &&
-	    WolverineStores::FindReach(program.shader_hash, std::span<const uint32_t>(snapshot.user_data), program.user_data_base,
-	                               [&](uint64_t address, void* data, uint64_t bytes) {
-		                               // Waits for the GPU, and the bytes are then what the GPU left. At the Trask stand it came
-		                               // about 280 times in a run, about 55 ms in all, the longest 5.4 ms.
-		                               auto& buffers = m_context.GetBufferCache();
-		                               if (buffers.HasGpuDirtyBytes(address, bytes)) buffers.ReadMemory(address, bytes);
-		                               return Libs::LibKernel::Memory::TryReadBufferBacking(address, data, bytes);
-	                               },
-	                               store_reach);
+	    WolverineStores::FindReach(
+	        program.shader_hash, std::span<const uint32_t>(snapshot.user_data),
+	        program.user_data_base,
+	        [&](uint64_t address, void* data, uint64_t bytes) {
+		        // Waits for the GPU, and the bytes are then what the GPU left. At the Trask stand
+		        // it came about 280 times in a run, about 55 ms in all, the longest 5.4 ms.
+		        auto& buffers = m_context.GetBufferCache();
+		        if (buffers.HasGpuDirtyBytes(address, bytes)) buffers.ReadMemory(address, bytes);
+		        return Libs::LibKernel::Memory::TryReadBufferBacking(address, data, bytes);
+	        },
+	        store_reach);
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (program.info.images[i].heap) {
 			prepared.images[i]      = {};
@@ -1125,39 +1176,50 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			continue;
 		}
 		if (program.info.images[i].indirect_capacity != 0u) {
-			// The array's elements are the group's candidates; the image has no descriptor of its own.
+			// The array's elements are the group's candidates; the image has no descriptor of its
+			// own.
 			prepared.images[i]      = {};
 			prepared.image_fills[i] = 0;
-			// Resolving a storage group's thousands of candidates made most of Marvel's Wolverine's fight frames, and
-			// the group was the same as that slot's previous one 95 % of the time. A candidate's null holds for good
-			// when its descriptor alone makes it, and while no image is made or freed over its bytes when it lacks an
-			// image (TextureCache::ImageChangesSince); a bound candidate whose plain lookup repeats and that no target
-			// of the draw overlaps keeps its binding, with the lookup's side effects done again (RepeatLookup); the
-			// others resolve again, in rank order (Common::ResolveGroup). A group that is only read resolves textures,
-			// which can make images: it is resolved whole every time.
-			const auto& resource = program.info.images[i];
+			// Resolving a storage group's thousands of candidates made most of Marvel's Wolverine's
+			// fight frames, and the group was the same as that slot's previous one 95 % of the
+			// time. A candidate's null holds for good when its descriptor alone makes it, and while
+			// no image is made or freed over its bytes when it lacks an image
+			// (TextureCache::ImageChangesSince); a bound candidate whose plain lookup repeats and
+			// that no target of the draw overlaps keeps its binding, with the lookup's side effects
+			// done again (RepeatLookup); the others resolve again, in rank order
+			// (Common::ResolveGroup). A group that is only read resolves textures, which can make
+			// images: it is resolved whole every time.
+			const auto& resource   = program.info.images[i];
 			const auto& all_values = snapshot.image_groups[i];
-			auto&       group    = prepared.groups[i];
-			auto&       members  = prepared.image_groups[i];
-			if (!group.reuse.valid || !(group.reuse.key == resource) || members.size() != all_values.size()) {
+			auto&       group      = prepared.groups[i];
+			auto&       members    = prepared.image_groups[i];
+			if (!group.reuse.valid || !(group.reuse.key == resource) ||
+			    members.size() != all_values.size()) {
 				ParkGroup(prepared, i);
 				UnparkGroup(prepared, i, resource, all_values.size());
 			}
 			group.lookups.resize(all_values.size());
-			// A candidate out of the store's reach can't be written: it resolves as a null, which holds until it is in reach.
+			// A candidate out of the store's reach can't be written: it resolves as a null, which
+			// holds until it is in reach.
 			group.narrowed_now = store_reach_known && resource.written;
-			if (group.narrowed_now) WolverineStores::Narrow(std::span(all_values), store_reach, group.narrowed, group.narrowed_kept);
+			if (group.narrowed_now)
+				WolverineStores::Narrow(std::span(all_values), store_reach, group.narrowed,
+				                        group.narrowed_kept);
 			const auto& values = group.narrowed_now ? group.narrowed : all_values;
-			// Marvel's Wolverine's Trask outpost repeats about 54,000 lookups a frame in its effect passes, about 25 draws
-			// of 11-22 groups each, nearly all of them what the group's last draw found. A repeat reads the texture cache's
-			// page table for the draw's targets and takes its lock three times. For bytes no target covers there is nothing
-			// to find; and while the state a walk repeated all its lookups under stands, they hold, and their touches have
-			// nothing left to do. A color image's clear check reads guest memory, so it stays on every draw. Whatever else
-			// a draw does with a candidate follows as before: BindImage here, RebindImages and CommitBindings after.
-			const auto state          = resource.written ? texture_cache.GetLookupState() : TextureCache::LookupState {};
-			bool       lookups_hold   = resource.written && !state.grows && group.lookups_held == state;
-			bool       lookups_failed = false;
-			// Anything that makes, frees or links an image moves the clock: a stencil plane, or a merge, can add to the bytes.
+			// Marvel's Wolverine's Trask outpost repeats about 54,000 lookups a frame in its effect
+			// passes, about 25 draws of 11-22 groups each, nearly all of them what the group's last
+			// draw found. A repeat reads the texture cache's page table for the draw's targets and
+			// takes its lock three times. For bytes no target covers there is nothing to find; and
+			// while the state a walk repeated all its lookups under stands, they hold, and their
+			// touches have nothing left to do. A color image's clear check reads guest memory, so
+			// it stays on every draw. Whatever else a draw does with a candidate follows as before:
+			// BindImage here, RebindImages and CommitBindings after.
+			const auto state =
+			    resource.written ? texture_cache.GetLookupState() : TextureCache::LookupState {};
+			bool lookups_hold   = resource.written && !state.grows && group.lookups_held == state;
+			bool lookups_failed = false;
+			// Anything that makes, frees or links an image moves the clock: a stencil plane, or a
+			// merge, can add to the bytes.
 			const auto read_targets = [&](uint64_t clock) {
 				if (clock == target_bytes_clock) return;
 				target_bytes_clock = clock;
@@ -1172,30 +1234,38 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			if (resource.written) read_targets(state.clock);
 			group.resolved.clear();
 			const bool reused = Common::ResolveGroup(
-			    std::span(values), resource, resource.written, members, group.reuse, ImageChanges {texture_cache},
+			    std::span(values), resource, resource.written, members, group.reuse,
+			    ImageChanges {texture_cache},
 			    [&](size_t rank, Common::GroupResult& result) {
 				    TextureMemoValue made;
-				    auto binding = resource.written ? ResolveTextureFully(resource, values[rank], true, &result, &made)
-				                                    : ResolveTexture(resource, values[rank], true, &result);
+				    auto             binding =
+				        resource.written
+				            ? ResolveTextureFully(resource, values[rank], true, &result, &made)
+				            : ResolveTexture(resource, values[rank], true, &result);
 				    if (binding.image_id && made.cacheable && made.mapped_size == 0u &&
-				        result.outcome == Common::GroupOutcome::Recheck && result.end > result.address) {
-					    result.outcome       = Common::GroupOutcome::Held;
-					    group.lookups[rank] = {made.lookup, made.stamp, made.metadata_base_layer, result.address,
-					                           result.end - result.address};
+				        result.outcome == Common::GroupOutcome::Recheck &&
+				        result.end > result.address) {
+					    result.outcome      = Common::GroupOutcome::Held;
+					    group.lookups[rank] = {made.lookup, made.stamp, made.metadata_base_layer,
+					                           result.address, result.end - result.address};
 				    }
-				    BindImage(binding.image_id, binding.desc.type == TextureCache::BindingType::Storage);
+				    BindImage(binding.image_id,
+				              binding.desc.type == TextureCache::BindingType::Storage);
 				    if (resource.written) after_change();
 				    group.resolved.push_back(static_cast<uint32_t>(rank));
-				    if (rank >= members.size() || members[rank].image_id != binding.image_id) group.settled_valid = false;
+				    if (rank >= members.size() || members[rank].image_id != binding.image_id)
+					    group.settled_valid = false;
 				    return binding;
 			    },
 			    [&](size_t rank, TextureBinding& binding) {
 				    // In the order the full resolve checks: the draw's targets, then the lookup.
 				    const auto& lookup = group.lookups[rank];
 				    const auto  end    = lookup.address + lookup.size;
-				    if (std::ranges::any_of(m_target_bytes, [&](const auto& bytes) {
-					        return lookup.address < bytes.second && bytes.first < end;
-				        }) &&
+				    if (std::ranges::any_of(m_target_bytes,
+				                            [&](const auto& bytes) {
+					                            return lookup.address < bytes.second &&
+					                                   bytes.first < end;
+				                            }) &&
 				        texture_cache.HasTargetIn(lookup.address, lookup.size)) {
 					    return false;
 				    }
@@ -1207,21 +1277,24 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 						    return false;
 					    }
 				    } else if (clear_check) {
-					    texture_cache.RepeatColorClear(lookup.lookup, binding.desc, lookup.metadata_base_layer);
+					    texture_cache.RepeatColorClear(lookup.lookup, binding.desc,
+					                                   lookup.metadata_base_layer);
 				    }
 				    if (clear_check) after_change();
-				    BindImage(binding.image_id, binding.desc.type == TextureCache::BindingType::Storage);
+				    BindImage(binding.image_id,
+				              binding.desc.type == TextureCache::BindingType::Storage);
 				    return true;
 			    });
-			// Every Held candidate now has its lookup done under this state: repeated or just resolved.
+			// Every Held candidate now has its lookup done under this state: repeated or just
+			// resolved.
 			group.lookups_held = {};
-			if (reused && group.reuse.valid && resource.written && !state.grows && !lookups_failed &&
-			    texture_cache.GetLookupState() == state) {
+			if (reused && group.reuse.valid && resource.written && !state.grows &&
+			    !lookups_failed && texture_cache.GetLookupState() == state) {
 				group.lookups_held = state;
 			}
 			if (!reused || !group.reuse.valid) group.settled_valid = false;
-			// The bound ranks, which RebindImages and CommitBindings visit; the others are nulls. Only visited ranks
-			// can have changed since the last commit.
+			// The bound ranks, which RebindImages and CommitBindings visit; the others are nulls.
+			// Only visited ranks can have changed since the last commit.
 			group.bound.clear();
 			if (!reused) {
 				group.infos_whole = true;
@@ -1232,23 +1305,31 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				for (const auto rank: group.reuse.touched) {
 					if (members[rank].image_id) group.bound.push_back(rank);
 				}
-				if (!group.infos_whole) group.dirty.insert(group.dirty.end(), group.reuse.touched.begin(), group.reuse.touched.end());
+				if (!group.infos_whole)
+					group.dirty.insert(group.dirty.end(), group.reuse.touched.begin(),
+					                   group.reuse.touched.end());
 			}
 			continue;
 		}
-		// A slot of a shader mostly sees the same T# draw after draw: it goes to its memo entry without hashing the key,
-		// and while the prepared binding is a copy of that entry it isn't copied again. What the memo's hit does besides
-		// finding the entry is the same (the mapping's check, the repeated lookup, the bind), and the binding's parts a
-		// draw changes are put back, so it is what ResolveTexture returns. Programs and their resources live as long as
-		// the pipeline cache, so the address names the slot.
+		// A slot of a shader mostly sees the same T# draw after draw: it goes to its memo entry
+		// without hashing the key, and while the prepared binding is a copy of that entry it isn't
+		// copied again. What the memo's hit does besides finding the entry is the same (the
+		// mapping's check, the repeated lookup, the bind), and the binding's parts a draw changes
+		// are put back, so it is what ResolveTexture returns. Programs and their resources live as
+		// long as the pipeline cache, so the address names the slot.
 		const auto& resource = program.info.images[i];
-		auto&       slot     = (*m_image_slots)[(reinterpret_cast<uintptr_t>(&resource) * 0x9E3779B97F4A7C15ull) >> 51u];
-		auto&       fill     = prepared.image_fills[i];
-		if (slot.resource == &resource && slot.value == snapshot.images[i] && slot.entry->valid && slot.entry->value.fill == slot.fill) {
+		auto&       slot =
+		    (*m_image_slots)[(reinterpret_cast<uintptr_t>(&resource) * 0x9E3779B97F4A7C15ull) >>
+		                     51u];
+		auto& fill = prepared.image_fills[i];
+		if (slot.resource == &resource && slot.value == snapshot.images[i] && slot.entry->valid &&
+		    slot.entry->value.fill == slot.fill) {
 			const auto& memo = slot.entry->value;
 			const auto& desc = memo.binding.desc;
-			if ((memo.mapped_size == 0 || m_context.IsMapped(desc.info.data.address, memo.mapped_size)) &&
-			    (!memo.lookup || texture_cache.RepeatLookup(memo.lookup, memo.stamp, desc, memo.metadata_base_layer))) {
+			if ((memo.mapped_size == 0 ||
+			     m_context.IsMapped(desc.info.data.address, memo.mapped_size)) &&
+			    (!memo.lookup || texture_cache.RepeatLookup(memo.lookup, memo.stamp, desc,
+			                                                memo.metadata_base_layer))) {
 				auto& kept = prepared.images[i];
 				if (fill != slot.fill) {
 					kept.image_id = memo.binding.image_id;
@@ -1267,19 +1348,20 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		binding.mip_views.swap(prepared.images[i].mip_views);
 		binding.mip_views.clear();
 		prepared.images[i] = std::move(binding);
-		fill = 0;
+		fill               = 0;
 		if (m_resolved_entry != nullptr) {
 			slot = {&resource, snapshot.images[i], m_resolved_entry, m_resolved_entry->value.fill};
 			fill = slot.fill;
 		}
 	}
 	prepared.heap_images.clear();
-	if (auto* heap = m_context.GetGraphics().guest_image_heap; heap != nullptr && snapshot.image_heap.base != 0u) {
+	if (auto* heap = m_context.GetGraphics().guest_image_heap;
+	    heap != nullptr && snapshot.image_heap.base != 0u) {
 		namespace IR = ShaderRecompiler::IR;
 		heap->Watch(snapshot.image_heap.base, snapshot.image_heap.size, m_context);
 		// The game's heap entries that changed, and slots whose image changed layout or texels.
-		const auto work  = heap->TakeWork(m_target_images);
-		uint32_t   empty = 0;
+		const auto                             work  = heap->TakeWork(m_target_images);
+		uint32_t                               empty = 0;
 		std::unordered_map<uint64_t, uint32_t> made; // address -> the slot that made an image there
 		for (const auto& change: work) {
 			IR::DescriptorValue descriptor {.dwords = change.descriptor, .dword_count = 8u};
@@ -1291,30 +1373,33 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			}
 			// Post-processing and the final composite read render targets through the heap. Such a
 			// slot, and one whose image went, gets a view of an image that exists, never one of its
-			// own: the render targets of every dynamic-resolution step share one memory, each with an
-			// entry (Wolverine Engine.md 5.2), and images made for them took 2-3 GB. Before any of
-			// them is drawn, the first entry's image stands for the memory: each step's own took
+			// own: the render targets of every dynamic-resolution step share one memory, each with
+			// an entry (Wolverine Engine.md 5.2), and images made for them took 2-3 GB. Before any
+			// of them is drawn, the first entry's image stands for the memory: each step's own took
 			// 3.9 GB of the balcony title's 8.6 GB of heap images.
-			const auto entry    = DecodeNativeDescriptor<ShaderTextureResource>(descriptor);
-			const auto address  = entry.Base40();
-			// The guest's mip tail stays whole: as a texture of their own, levels from inside it lie
-			// elsewhere in its tail block. The image starts at the tail's first level at the latest;
-			// the view's min LOD still keeps sampling at the loaded level.
+			const auto entry   = DecodeNativeDescriptor<ShaderTextureResource>(descriptor);
+			const auto address = entry.Base40();
+			// The guest's mip tail stays whole: as a texture of their own, levels from inside it
+			// lie elsewhere in its tail block. The image starts at the tail's first level at the
+			// latest; the view's min LOD still keeps sampling at the loaded level.
 			if (const auto loaded = (info >> IR::ImageHeapLevelShift) & 0xfu; loaded != 0u) {
 				const auto tail = FirstTailLevel(entry);
-				if (loaded > tail) info = (info & ~(0xfu << IR::ImageHeapLevelShift)) | (tail << IR::ImageHeapLevelShift);
+				if (loaded > tail)
+					info = (info & ~(0xfu << IR::ImageHeapLevelShift)) |
+					       (tail << IR::ImageHeapLevelShift);
 			}
-			const auto first    = (info >> IR::ImageHeapLevelShift) & 0xfu;
-			const bool held     = first != 0u && m_context.GetTextureCache().HoldsLevels(
-			                                     entry.Format(), entry.TileMode(), entry.Width5() + 1u,
-			                                     entry.Height5() + 1u, entry.MetaCompress(), first);
-			const auto maker    = made.find(address);
-			const bool existing = heap->Waiting(change.slot) ||
-			                      m_context.GetTextureCache().HasGpuImageAt(address) ||
-			                      (maker != made.end() && maker->second != change.slot) ||
-			                      m_context.GetTextureCache().HasHeapImageAt(address, heap->Image(change.slot));
-			bool       waits    = false;
-			bool       create   = !existing;
+			const auto first = (info >> IR::ImageHeapLevelShift) & 0xfu;
+			const bool held =
+			    first != 0u && m_context.GetTextureCache().HoldsLevels(
+			                       entry.Format(), entry.TileMode(), entry.Width5() + 1u,
+			                       entry.Height5() + 1u, entry.MetaCompress(), first);
+			const auto maker = made.find(address);
+			const bool existing =
+			    heap->Waiting(change.slot) || m_context.GetTextureCache().HasGpuImageAt(address) ||
+			    (maker != made.end() && maker->second != change.slot) ||
+			    m_context.GetTextureCache().HasHeapImageAt(address, heap->Image(change.slot));
+			bool waits  = false;
+			bool create = !existing;
 			for (const auto dimension: {ShaderRecompiler::Decoder::ImageDimension::Dim2D,
 			                            ShaderRecompiler::Decoder::ImageDimension::Dim2DArray,
 			                            ShaderRecompiler::Decoder::ImageDimension::Dim3D,
@@ -1332,21 +1417,25 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				image.resource.read      = true;
 				DropLevels(image.descriptor, first, held);
 				image.texture = ResolveTexture(image.resource, image.descriptor, create);
-				// A streamed texture (a mip chain) over memory no shader writes is made from it like any
-				// texture: another slot's version with fewer levels, or the loss of the slot's image, left
-				// it on the null image until the game wrote its entry again (Logan's forearms went black).
-				if (const auto levels = DecodeNativeDescriptor<ShaderTextureResource>(image.descriptor);
-				    !image.texture.image_id && existing && levels.LastLevel() > levels.BaseLevel() &&
+				// A streamed texture (a mip chain) over memory no shader writes is made from it
+				// like any texture: another slot's version with fewer levels, or the loss of the
+				// slot's image, left it on the null image until the game wrote its entry again
+				// (Logan's forearms went black).
+				if (const auto levels =
+				        DecodeNativeDescriptor<ShaderTextureResource>(image.descriptor);
+				    !image.texture.image_id && existing &&
+				    levels.LastLevel() > levels.BaseLevel() &&
 				    !m_context.GetTextureCache().HasGpuImageAt(address)) {
 					image.texture = ResolveTexture(image.resource, image.descriptor, true);
 				}
-				// A slot waits again when its image goes (GuestImageHeap::Forget: an unmap, the collector, a later
-				// resolve over the same memory), and was then resolved from existing images only. Where no image of
-				// any kind lies, nothing else makes one, and the slot stayed empty until the game wrote it again:
-				// Marvel's Wolverine's fire lights (8x8 textures) went black after a checkpoint reload. It is made
-				// from memory, as its first lookup was. Over memory another slot's or the GPU's image covers (the
-				// dynamic-resolution steps, render targets) it still waits.
-				// shortcut: the mapped check covers the first byte only; the game maps a texture whole.
+				// A slot waits again when its image goes (GuestImageHeap::Forget: an unmap, the
+				// collector, a later resolve over the same memory), and was then resolved from
+				// existing images only. Where no image of any kind lies, nothing else makes one,
+				// and the slot stayed empty until the game wrote it again: Marvel's Wolverine's
+				// fire lights (8x8 textures) went black after a checkpoint reload. It is made from
+				// memory, as its first lookup was. Over memory another slot's or the GPU's image
+				// covers (the dynamic-resolution steps, render targets) it still waits. shortcut:
+				// the mapped check covers the first byte only; the game maps a texture whole.
 				if (!image.texture.image_id && !create && m_context.IsMapped(address, 1u) &&
 				    !m_context.GetTextureCache().HasAnyImageAt(address)) {
 					create        = true; // the slot's other dimensions too
@@ -1356,11 +1445,12 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 					waits = true;
 					continue;
 				}
-				// A held texture's view starts at its resident levels until a grow is bound: the slot
-				// says the same level, so explicit LODs and fetches count from it.
+				// A held texture's view starts at its resident levels until a grow is bound: the
+				// slot says the same level, so explicit LODs and fetches count from it.
 				if (m_context.GetTextureCache().GetImage(image.texture.image_id).held) {
-					image.info = (image.info & ~(0xfu << IR::ImageHeapLevelShift)) |
-					             (image.texture.desc.view_info.base_level << IR::ImageHeapLevelShift);
+					image.info =
+					    (image.info & ~(0xfu << IR::ImageHeapLevelShift)) |
+					    (image.texture.desc.view_info.base_level << IR::ImageHeapLevelShift);
 				}
 				BindImage(image.texture.image_id, false);
 				prepared.heap_images.push_back(std::move(image));
@@ -1372,14 +1462,17 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				made.emplace(address, change.slot);
 			}
 		}
-		// Only when the game wrote entries or a slot retries: stale slots alone come many times a frame, on the draw path.
+		// Only when the game wrote entries or a slot retries: stale slots alone come many times a
+		// frame, on the draw path.
 		if (work.size() != heap->last_stale) {
-			LOGF("Image heap: %zu entries resolved (%u stale, %u retried), %u empty\n",
-			     work.size(), heap->last_stale, heap->last_retried, empty);
+			LOGF("Image heap: %zu entries resolved (%u stale, %u retried), %u empty\n", work.size(),
+			     heap->last_stale, heap->last_retried, empty);
 		}
 	}
-	if (auto* heap = m_context.GetGraphics().guest_image_heap; heap != nullptr && snapshot.sampler_heap.base != 0u) {
-		const auto sampler_changes = heap->SamplerChanges(snapshot.sampler_heap.base, snapshot.sampler_heap.size);
+	if (auto* heap = m_context.GetGraphics().guest_image_heap;
+	    heap != nullptr && snapshot.sampler_heap.base != 0u) {
+		const auto sampler_changes =
+		    heap->SamplerChanges(snapshot.sampler_heap.base, snapshot.sampler_heap.size);
 		for (const auto& [slot, record]: sampler_changes) {
 			ShaderRecompiler::IR::DescriptorValue value {.dword_count = 4u};
 			std::copy(record.begin(), record.end(), value.dwords.begin());
@@ -1388,7 +1481,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			descriptor.fields[0] &= ~(0x7u << 12u);
 			const auto float_sampler = m_context.GetSamplerCache().GetSampler(descriptor, false);
 			descriptor.SetPointFiltering();
-			heap->ShowSampler(slot, float_sampler, m_context.GetSamplerCache().GetSampler(descriptor, true));
+			heap->ShowSampler(slot, float_sampler,
+			                  m_context.GetSamplerCache().GetSampler(descriptor, true));
 		}
 	}
 	prepared.samplers.reserve(program.info.samplers.size());
@@ -1411,21 +1505,24 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 	auto& cache = m_context.GetBufferCache();
 	for (auto* stage: stages) {
 		auto& prepared = *stage;
-		EXIT_IF((prepared.runtime == nullptr || !*prepared.runtime) && !KYTY_UPSTREAM_PATH("e827c92a2"));
+		EXIT_IF((prepared.runtime == nullptr || !*prepared.runtime) &&
+		        !KYTY_UPSTREAM_PATH("e827c92a2"));
 		const auto& program  = *prepared.runtime->program;
 		const auto& snapshot = *prepared.runtime->resources;
-		const auto& layout = program.bindings;
-		prepared.buffer_sources.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
+		const auto& layout   = program.bindings;
+		prepared.buffer_sources.resize(
+		    layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 		if (layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)] == 0) {
 			continue;
 		}
 		for (uint32_t resource = 0; resource < program.info.buffers.size(); ++resource) {
 			const auto& metadata = program.info.buffers[resource];
 			if (metadata.descriptor_index == UINT32_MAX) continue;
-			auto& source = prepared.buffer_sources[metadata.descriptor_index];
-			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
+			auto&      source = prepared.buffer_sources[metadata.descriptor_index];
+			const auto descriptor =
+			    DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
 			const auto address = descriptor.Base48();
-			auto size = descriptor.GetSize();
+			auto       size    = descriptor.GetSize();
 			if (size != 0 && descriptor.Stride() == 0 && descriptor.OutOfBounds() == 2 &&
 			    !metadata.scalar) {
 				// OOB_SELECT=2 only tests NumRecords != 0; a zero-stride fetch
@@ -1440,7 +1537,8 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				if (program.info.buffers[resource].written) {
 					// Sentinel write ranges end before tables captured by any bound stage.
 					for (const auto* reader: stages) {
-						for (const auto [read_address, read_size]: reader->runtime->resources->specialization_reads) {
+						for (const auto [read_address, read_size]:
+						     reader->runtime->resources->specialization_reads) {
 							if (read_size == 0) continue;
 							if (read_address > address) {
 								size = std::min(size, read_address - address);
@@ -1457,47 +1555,53 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				    (graphics.StorageMinAlignment() - 1);
 				size = std::min({size, uint64_t {256} * 1024 * 1024, limit});
 			}
-			// Finite GPU descriptors can span sparse PRT holes; clamp only oversized/sentinel ranges. An oversized finite one
-			// also spans reserved space and stops only where the address space is free (Marvel's Wolverine's geometry pool with
-			// the game's lazy commit: one 2.7 GB view over 2 MiB pages mapped as blocks land; unmapped pages read as zero).
+			// Finite GPU descriptors can span sparse PRT holes; clamp only oversized/sentinel
+			// ranges. An oversized finite one also spans reserved space and stops only where the
+			// address space is free (Marvel's Wolverine's geometry pool with the game's lazy
+			// commit: one 2.7 GB view over 2 MiB pages mapped as blocks land; unmapped pages read
+			// as zero).
 			if (size >= (uint64_t {1} << 30u) || descriptor.NumRecords() == UINT32_MAX) {
-				size = Libs::LibKernel::Memory::ClampRangeSize(address, size, descriptor.NumRecords() != UINT32_MAX);
+				size = Libs::LibKernel::Memory::ClampRangeSize(
+				    address, size, descriptor.NumRecords() != UINT32_MAX);
 			}
 			source = {address, size, cache.FindBuffer(address, size)};
 		}
 	}
 }
 
-// A later record's draw index, in the stage's shader data, and uploaded if it goes that way. The rest of the shader data is
-// what the record before it had, as nothing has reached the caches. A mesh stage's user data starts at SGPR 8. False when the
-// stage doesn't read that slot.
-bool RenderExecutor::UploadDrawIndex(RenderContext& context, PreparedBindings& stage, uint32_t slot, uint32_t draw_index,
-                                     uint32_t& dword) {
+// A later record's draw index, in the stage's shader data, and uploaded if it goes that way. The
+// rest of the shader data is what the record before it had, as nothing has reached the caches. A
+// mesh stage's user data starts at SGPR 8. False when the stage doesn't read that slot.
+bool RenderExecutor::UploadDrawIndex(RenderContext& context, PreparedBindings& stage, uint32_t slot,
+                                     uint32_t draw_index, uint32_t& dword) {
 	const auto& program   = *stage.runtime->program;
 	const auto& registers = program.info.user_data_registers;
 	for (dword = 0; dword < registers.size(); ++dword) {
 		if (registers[dword] - program.user_data_base != slot + 8u) continue;
 		stage.shader_data[dword] = draw_index;
-		if (!program.bindings.UsesPushData()) stage.shader_data_buffer = NativeUpload(context, stage.shader_data);
+		if (!program.bindings.UsesPushData())
+			stage.shader_data_buffer = NativeUpload(context, stage.shader_data);
 		return true;
 	}
 	return false;
 }
 
-// By the way the full draw took it: the push data's dword, or the same descriptor writes of set 0 with the new upload.
+// By the way the full draw took it: the push data's dword, or the same descriptor writes of set 0
+// with the new upload.
 void RenderExecutor::CommitDrawIndex(CommandBuffer& buffer, uint32_t dword, uint32_t draw_index) {
 	const auto& later     = m_later_records;
 	const auto& bindings  = later.stage->runtime->program->bindings;
 	const auto  vk_buffer = buffer.Recorder();
 	if (bindings.UsesPushData()) {
-		vk_buffer.pushConstants(later.layout, m_commit_push_stages, (bindings.push_data_start_dword + dword) * sizeof(uint32_t),
+		vk_buffer.pushConstants(later.layout, m_commit_push_stages,
+		                        (bindings.push_data_start_dword + dword) * sizeof(uint32_t),
 		                        sizeof(uint32_t), &draw_index);
 		return;
 	}
 	const auto writes = std::span(m_descriptor_writes).first(m_commit_split);
 	if (later.push_descriptors) {
-		vk_buffer.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, later.layout, 0, static_cast<uint32_t>(writes.size()),
-		                               writes.data());
+		vk_buffer.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, later.layout, 0,
+		                               static_cast<uint32_t>(writes.size()), writes.data());
 		return;
 	}
 	const auto set = m_context.GetDescriptorHeap().Commit(later.set_layout);
@@ -1505,22 +1609,28 @@ void RenderExecutor::CommitDrawIndex(CommandBuffer& buffer, uint32_t dword, uint
 		write.dstSet = set;
 	}
 	// The fresh set's update goes with its bind (design rule 5), as in CommitBindings.
-	vk_buffer.UpdateDescriptorSets(m_context.GetGraphics().device, static_cast<uint32_t>(writes.size()), writes.data());
-	vk_buffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, later.layout, 0, 1, &set, 0, nullptr);
+	vk_buffer.UpdateDescriptorSets(m_context.GetGraphics().device,
+	                               static_cast<uint32_t>(writes.size()), writes.data());
+	vk_buffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, later.layout, 0, 1, &set, 0,
+	                             nullptr);
 }
 
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
-	EXIT_IF((prepared.runtime == nullptr || !*prepared.runtime) && !KYTY_UPSTREAM_PATH("e827c92a2"));
-	const auto& program   = *prepared.runtime->program;
-	const auto& snapshot  = *prepared.runtime->resources;
-	const auto& layout    = program.bindings;
-	EXIT_IF((prepared.buffer_sources.size() != layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]) && !KYTY_UPSTREAM_PATH("e827c92a2"));
+	EXIT_IF((prepared.runtime == nullptr || !*prepared.runtime) &&
+	        !KYTY_UPSTREAM_PATH("e827c92a2"));
+	const auto& program  = *prepared.runtime->program;
+	const auto& snapshot = *prepared.runtime->resources;
+	const auto& layout   = program.bindings;
+	EXIT_IF((prepared.buffer_sources.size() !=
+	         layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]) &&
+	        !KYTY_UPSTREAM_PATH("e827c92a2"));
 
 	prepared.buffers.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
-	EXIT_IF((prepared.shader_data.size() != layout.ShaderDataDwords()) && !KYTY_UPSTREAM_PATH("e827c92a2"));
-	std::fill(prepared.shader_data.begin() + layout.memory_offset_dword,
-	          prepared.shader_data.end(), 0);
+	EXIT_IF((prepared.shader_data.size() != layout.ShaderDataDwords()) &&
+	        !KYTY_UPSTREAM_PATH("e827c92a2"));
+	std::fill(prepared.shader_data.begin() + layout.memory_offset_dword, prepared.shader_data.end(),
+	          0);
 	auto pack_memory_offset = [&](uint32_t index, uint32_t offset) {
 		const auto dword = layout.memory_offset_dword + index / 4u;
 		const auto shift = (index % 4u) * 8u;
@@ -1529,50 +1639,58 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	for (const auto& resource: program.info.buffers) {
 		const auto index = resource.descriptor_index;
 		if (index == UINT32_MAX) continue;
-		uint32_t buffer_offset = 0;
-		uint64_t track         = 0;
-		Buffer*  bound         = nullptr;
-		const auto buffer = static_cast<size_t>(&resource - program.info.buffers.data());
-		prepared.buffers[index] = NativeStorageBuffer(
+		uint32_t   buffer_offset = 0;
+		uint64_t   track         = 0;
+		Buffer*    bound         = nullptr;
+		const auto buffer        = static_cast<size_t>(&resource - program.info.buffers.data());
+		prepared.buffers[index]  = NativeStorageBuffer(
 		    m_context, prepared.buffer_sources[index], resource, buffer_offset,
 		    buffer < snapshot.buffer_writes.size() ? snapshot.buffer_writes[buffer]
 		                                           : std::pair<uint64_t, uint64_t> {0, UINT64_MAX},
-		    buffer < snapshot.buffer_write_ranges.size() ? std::span(snapshot.buffer_write_ranges[buffer])
-		                                                 : std::span<const std::pair<uint64_t, uint64_t>> {},
+		    buffer < snapshot.buffer_write_ranges.size()
+		        ? std::span(snapshot.buffer_write_ranges[buffer])
+		        : std::span<const std::pair<uint64_t, uint64_t>> {},
 		    layout.write_tracking ? &track : nullptr, layout.BufferTable() ? &bound : nullptr);
 		pack_memory_offset(index, buffer_offset);
 		if (track != 0) {
-			prepared.shader_data[layout.TrackDword() + 2u * index]      = static_cast<uint32_t>(track);
-			prepared.shader_data[layout.TrackDword() + 2u * index + 1u] = static_cast<uint32_t>(track >> 32u);
+			prepared.shader_data[layout.TrackDword() + 2u * index] = static_cast<uint32_t>(track);
+			prepared.shader_data[layout.TrackDword() + 2u * index + 1u] =
+			    static_cast<uint32_t>(track >> 32u);
 		}
-		// The shader's bounds: what OpArrayLength would give (NativeStorageBuffer keeps it in 32 bits),
-		// and 0 for an empty guest buffer, bound to the shared null buffer, which nothing may write.
+		// The shader's bounds: what OpArrayLength would give (NativeStorageBuffer keeps it in 32
+		// bits), and 0 for an empty guest buffer, bound to the shared null buffer, which nothing
+		// may write.
 		const auto& source = prepared.buffer_sources[index];
 		prepared.shader_data[layout.BufferLengthDword() + index] =
-		    source.address == 0 || source.size == 0 ? 0u
-		                                            : static_cast<uint32_t>(prepared.buffers[index].range);
+		    source.address == 0 || source.size == 0
+		        ? 0u
+		        : static_cast<uint32_t>(prepared.buffers[index].range);
 		if (layout.BufferTable()) {
 			// The base address the descriptor would name; 0 for an empty buffer (length 0).
 			uint64_t base = 0;
 			if (source.address != 0 && source.size != 0) {
-				// Can't happen: a non-empty source gets a game buffer from the cache (ObtainBuffer; FindBuffer gives the null id
-				// only for address 0), and game buffers are always created with eShaderDeviceAddress. Only the null buffer has
-				// none, and null sources take base 0 above, which the shader reads as an empty buffer. Reaching this is a bug
-				// elsewhere; a silent 0 would hide it as a gap on screen.
+				// Can't happen: a non-empty source gets a game buffer from the cache (ObtainBuffer;
+				// FindBuffer gives the null id only for address 0), and game buffers are always
+				// created with eShaderDeviceAddress. Only the null buffer has none, and null
+				// sources take base 0 above, which the shader reads as an empty buffer. Reaching
+				// this is a bug elsewhere; a silent 0 would hide it as a gap on screen.
 				if (bound == nullptr) EXIT("buffer table: a binding without a device address\n");
 				base = bound->BufferDeviceAddress() + prepared.buffers[index].offset;
 			}
-			prepared.shader_data[layout.TableDword() + 2u * index]      = static_cast<uint32_t>(base);
-			prepared.shader_data[layout.TableDword() + 2u * index + 1u] = static_cast<uint32_t>(base >> 32u);
+			prepared.shader_data[layout.TableDword() + 2u * index] = static_cast<uint32_t>(base);
+			prepared.shader_data[layout.TableDword() + 2u * index + 1u] =
+			    static_cast<uint32_t>(base >> 32u);
 		}
 	}
 	if (layout.image_forms) prepared.shader_data[layout.ImageFormDword()] = snapshot.image_forms;
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0) {
 		prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt);
-		if (!snapshot.gpu_fills.empty()) CopyGpuFills(m_context, prepared.flattened_srt, snapshot.gpu_fills);
+		if (!snapshot.gpu_fills.empty())
+			CopyGpuFills(m_context, prepared.flattened_srt, snapshot.gpu_fills);
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ProgramConstants)] != 0) {
-		const auto& buffer = m_context.GetBufferCache().GetProgramConstants(program.program_constants);
+		const auto& buffer =
+		    m_context.GetBufferCache().GetProgramConstants(program.program_constants);
 		prepared.program_constants = {buffer.Handle(), 0, buffer.Size()};
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0) {
@@ -1585,20 +1703,24 @@ namespace {
 // The ranks of a group over one image.
 void AddImageRanks(PreparedBindings::Group& group, uint32_t image) {
 	const auto from = std::ranges::lower_bound(group.image_ranks, std::pair {image, uint32_t {0}});
-	for (auto at = from; at != group.image_ranks.end() && at->first == image; ++at) group.visits.push_back(at->second);
+	for (auto at = from; at != group.image_ranks.end() && at->first == image; ++at)
+		group.visits.push_back(at->second);
 }
 
-// After a walk of all a group's bound ranks: which image each is over, and the state that holds under. A transit can go
-// on leaving ranks out only while they are the same images: an id can come back as another image when the clock moves.
-void SettleGroup(PreparedBindings::Group& group, const std::vector<TextureBinding>& members, bool can_settle, bool same_clock,
-                 const TextureCache::LookupState& state) {
+// After a walk of all a group's bound ranks: which image each is over, and the state that holds
+// under. A transit can go on leaving ranks out only while they are the same images: an id can come
+// back as another image when the clock moves.
+void SettleGroup(PreparedBindings::Group& group, const std::vector<TextureBinding>& members,
+                 bool can_settle, bool same_clock, const TextureCache::LookupState& state) {
 	group.settled_valid = can_settle && !state.grows;
 	group.settled       = state;
 	if (!group.settled_valid || !same_clock) group.transit_valid = false;
 	// Nearly always the same images as last time, which takes no sort to see.
 	size_t bound = 0;
-	for (const auto rank: group.bound) bound += members[rank].image_id ? 1u : 0u;
-	if (bound == group.image_ranks.size() && std::ranges::all_of(group.image_ranks, [&](const auto& entry) {
+	for (const auto rank: group.bound)
+		bound += members[rank].image_id ? 1u : 0u;
+	if (bound == group.image_ranks.size() &&
+	    std::ranges::all_of(group.image_ranks, [&](const auto& entry) {
 		    return members[entry.second].image_id.index == entry.first;
 	    })) {
 		return;
@@ -1619,7 +1741,8 @@ void SettleGroup(PreparedBindings::Group& group, const std::vector<TextureBindin
 
 void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
-	EXIT_IF((prepared.runtime == nullptr || !*prepared.runtime) && !KYTY_UPSTREAM_PATH("e827c92a2"));
+	EXIT_IF((prepared.runtime == nullptr || !*prepared.runtime) &&
+	        !KYTY_UPSTREAM_PATH("e827c92a2"));
 	const auto& program  = *prepared.runtime->program;
 	const auto& snapshot = *prepared.runtime->resources;
 	auto&       images   = prepared.images;
@@ -1627,24 +1750,26 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	// Groups come from PrepareBindings only; the vector never shrinks.
 	if (prepared.image_groups.size() < images.size()) prepared.image_groups.resize(images.size());
 	prepared.image_fills.resize(images.size()); // likewise: bindings can come from elsewhere
-	auto& texture_cache = m_context.GetTextureCache();
-	bool in_group            = false;
-	bool group_image_changed = false;
+	auto& texture_cache       = m_context.GetTextureCache();
+	bool  in_group            = false;
+	bool  group_image_changed = false;
 	// Acquire each view before a later overlapping descriptor can replace its image.
-	const auto rebind = [&](TextureBinding& binding, const ShaderRecompiler::IR::ImageResource& resource,
-	                        const ShaderRecompiler::IR::DescriptorValue& value, uint64_t* fill = nullptr) {
+	const auto rebind = [&](TextureBinding&                              binding,
+	                        const ShaderRecompiler::IR::ImageResource&   resource,
+	                        const ShaderRecompiler::IR::DescriptorValue& value,
+	                        uint64_t*                                    fill = nullptr) {
 		if (!binding.image_id) return;
 		const auto first_image = binding.image_id;
-		const auto old_image = texture_cache.m_slot_images.try_get(binding.image_id);
-		if (old_image == nullptr || !old_image->registered ||
-		    old_image->binding.needs_rebind) {
+		const auto old_image   = texture_cache.m_slot_images.try_get(binding.image_id);
+		if (old_image == nullptr || !old_image->registered || old_image->binding.needs_rebind) {
 			if (old_image != nullptr) {
 				old_image->binding = {};
 			}
 			binding = ResolveTexture(resource, value);
 			if (fill != nullptr) *fill = 0;
 			BindImage(binding.image_id, binding.desc.type == TextureCache::BindingType::Storage);
-			if (!binding.image_id) { // a storage candidate bound as null (ResolveTextureFully), as the heap path below
+			if (!binding.image_id) { // a storage candidate bound as null (ResolveTextureFully), as
+				                     // the heap path below
 				if (in_group) group_image_changed = true;
 				binding.image_view = nullptr;
 				binding.mip_views.clear();
@@ -1684,31 +1809,38 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		}
 		auto& group = prepared.image_groups[i];
 		EXIT_IF(group.size() != snapshot.image_groups[i].size() || i >= prepared.groups.size());
-		auto& walk = prepared.groups[i];
-		const auto& values = walk.narrowed_now ? walk.narrowed : snapshot.image_groups[i];
-		in_group            = resource.written;
-		group_image_changed = false;
+		auto&       walk       = prepared.groups[i];
+		const auto& values     = walk.narrowed_now ? walk.narrowed : snapshot.image_groups[i];
+		in_group               = resource.written;
+		group_image_changed    = false;
 		const auto notices_end = texture_cache.m_group_notices.End();
-		const auto state       = resource.written ? texture_cache.GetLookupState() : TextureCache::LookupState {};
-		bool       visited     = false;
+		const auto state =
+		    resource.written ? texture_cache.GetLookupState() : TextureCache::LookupState {};
+		bool visited = false;
 		if (resource.written && walk.settled_valid && walk.settled == state && !state.grows) {
-			// Nothing was made or freed and this tick's touches are done, so only the ranks that resolved in this draw and
-			// those over an image with a change have anything for FindTexture to do.
+			// Nothing was made or freed and this tick's touches are done, so only the ranks that
+			// resolved in this draw and those over an image with a change have anything for
+			// FindTexture to do.
 			walk.visits = walk.resolved;
-			visited     = texture_cache.m_group_notices.Since(walk.rebind_notices, notices_end, [&](uint32_t image, GroupNotices::Kind kind) {
-				if (kind == GroupNotices::Kind::Contents) AddImageRanks(walk, image);
-			});
+			visited     = texture_cache.m_group_notices.Since(
+			    walk.rebind_notices, notices_end, [&](uint32_t image, GroupNotices::Kind kind) {
+				    if (kind == GroupNotices::Kind::Contents) AddImageRanks(walk, image);
+			    });
 			if (visited) {
 				std::ranges::sort(walk.visits);
 				const auto [first, last] = std::ranges::unique(walk.visits);
 				walk.visits.erase(first, last);
-				for (const auto rank: walk.visits) rebind(group[rank], resource, values[rank]);
-				if (group_image_changed || texture_cache.GetLookupState() != state) walk.settled_valid = false;
+				for (const auto rank: walk.visits)
+					rebind(group[rank], resource, values[rank]);
+				if (group_image_changed || texture_cache.GetLookupState() != state)
+					walk.settled_valid = false;
 			}
 		}
 		if (!visited) {
-			for (const auto rank: walk.bound) rebind(group[rank], resource, values[rank]);
-			SettleGroup(walk, group, resource.written && walk.reuse.valid, walk.settled.clock == state.clock, texture_cache.GetLookupState());
+			for (const auto rank: walk.bound)
+				rebind(group[rank], resource, values[rank]);
+			SettleGroup(walk, group, resource.written && walk.reuse.valid,
+			            walk.settled.clock == state.clock, texture_cache.GetLookupState());
 		}
 		walk.rebind_notices = notices_end;
 		in_group            = false;
@@ -1738,7 +1870,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 }
 
 void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> stages,
-                                             std::span<RenderColorInfo> colors) {
+                                             std::span<RenderColorInfo>         colors) {
 	bool uses_dma        = false;
 	bool uses_image_heap = false;
 	FindBuffers(stages);
@@ -1760,16 +1892,16 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		EXIT_IF(!target.image_id);
 		auto& old_image = cache.m_slot_images[target.image_id];
 		if (!old_image.registered || old_image.binding.needs_rebind) {
-			old_image.binding = {};
+			old_image.binding                = {};
 			target.desc.view_info.base_level = target.guest_mip_level;
 			target.desc.view_info.base_layer = target.guest_array_layer;
-			target.image_id = cache.FindImage(target.desc);
+			target.image_id                  = cache.FindImage(target.desc);
 			BindRenderTarget(target.image_id);
 		}
 	}
-	// Discovery can read back PS5 metadata and submit the scheduler. The caller reserves the draw's buffers after image
-	// identities are final and after its vertex, index and argument buffers; attachment layout transitions follow buffer
-	// alias copies.
+	// Discovery can read back PS5 metadata and submit the scheduler. The caller reserves the draw's
+	// buffers after image identities are final and after its vertex, index and argument buffers;
+	// attachment layout transitions follow buffer alias copies.
 }
 
 void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
@@ -1777,11 +1909,11 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     const PipelineCache::Pipeline&     pipeline,
                                     std::span<PreparedBindings* const> prepared_bindings) {
 	KYTY_PROFILER_FUNCTION();
-	auto   vk_buffer        = buffer.Recorder();
-	size_t image_descriptor_count = 0;
-	size_t write_count      = 0;
-	bool   uses_guest_heap  = false;
-	auto*  image_heap       = m_context.GetGraphics().guest_image_heap;
+	auto                           vk_buffer              = buffer.Recorder();
+	size_t                         image_descriptor_count = 0;
+	size_t                         write_count            = 0;
+	bool                           uses_guest_heap        = false;
+	auto*                          image_heap = m_context.GetGraphics().guest_image_heap;
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
 	constexpr auto                 GraphicsStages =
@@ -1792,7 +1924,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	                                       ? vk::ShaderStageFlagBits::eFragment
 	                                       : vk::ShaderStageFlags {};
 	for (const auto* prepared: prepared_bindings) {
-		EXIT_IF((prepared == nullptr || prepared->runtime == nullptr || !*prepared->runtime) && !KYTY_UPSTREAM_PATH("e827c92a2"));
+		EXIT_IF((prepared == nullptr || prepared->runtime == nullptr || !*prepared->runtime) &&
+		        !KYTY_UPSTREAM_PATH("e827c92a2"));
 		const auto& program = *prepared->runtime->program;
 		write_count += std::popcount(program.bindings.descriptor_mask);
 		for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
@@ -1813,15 +1946,16 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	if (pipeline.task_stage) {
 		push_stages |= vk::ShaderStageFlagBits::eTaskEXT;
 	}
-	// The written images' and buffers' ranges, gathered once: a draw binds hundreds of images and writes a
-	// few, and walking all of them for every scalar read cost 4-6 ms a frame on Marvel's Wolverine's title scenes.
-	// A storage-candidate group writes ~1,400 a stage there in its fight: the images' ranges are sorted by start, with
-	// the furthest end up to each, so a read finds whether any overlaps it by one search.
+	// The written images' and buffers' ranges, gathered once: a draw binds hundreds of images and
+	// writes a few, and walking all of them for every scalar read cost 4-6 ms a frame on Marvel's
+	// Wolverine's title scenes. A storage-candidate group writes ~1,400 a stage there in its fight:
+	// the images' ranges are sorted by start, with the furthest end up to each, so a read finds
+	// whether any overlaps it by one search.
 	auto&                                      written_images = m_written_images;
 	auto&                                      written_ends   = m_written_ends;
 	std::vector<std::pair<uint64_t, uint64_t>> written_buffers;
 	written_images.clear();
-	bool                                       written_images_known = false;
+	bool written_images_known = false;
 	// An assertion that changes no draw; checking runs turn it on (scalarReadCheck.h).
 	const bool check_scalar_reads = ScalarReadCheck::Enabled();
 	for (const auto* reader: prepared_bindings) {
@@ -1830,18 +1964,20 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		if (reads.empty()) continue;
 		for (const auto* writer: prepared_bindings) {
 			if (writer->runtime->program->has_address_writes) {
-				EXIT("scalar resource reads cannot be proven disjoint from shader address writes\n");
+				EXIT(
+				    "scalar resource reads cannot be proven disjoint from shader address writes\n");
 			}
 		}
 		if (!written_images_known) {
 			written_images_known = true;
 			for (const auto id: m_bound_images) {
 				const auto* image = m_context.GetTextureCache().m_slot_images.try_get(id);
-				if (image == nullptr ||
-				    (!image->binding.shader_write && !image->binding.is_target)) continue;
-				for (const auto written: {image->info.data, image->info.stencil,
-				                          image->info.metadata.range}) {
-					if (written.size != 0) written_images.emplace_back(written.address, written.size);
+				if (image == nullptr || (!image->binding.shader_write && !image->binding.is_target))
+					continue;
+				for (const auto written:
+				     {image->info.data, image->info.stencil, image->info.metadata.range}) {
+					if (written.size != 0)
+						written_images.emplace_back(written.address, written.size);
 				}
 			}
 			std::sort(written_images.begin(), written_images.end());
@@ -1849,7 +1985,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			uint64_t furthest = 0;
 			for (size_t at = 0; at < written_images.size(); ++at) {
 				const auto [written_address, written_size] = written_images[at];
-				if (written_address > UINT64_MAX - written_size) EXIT("invalid image overlap range\n");
+				if (written_address > UINT64_MAX - written_size)
+					EXIT("invalid image overlap range\n");
 				furthest         = std::max(furthest, written_address + written_size);
 				written_ends[at] = furthest;
 			}
@@ -1858,10 +1995,13 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 					if (!resource.written || resource.descriptor_index == UINT32_MAX) continue;
 					const auto& written = writer->buffer_sources[resource.descriptor_index];
 					// ADD_TID and swizzle move fixed-offset writes past write_extent.
-					const bool linear = (resource.packed_stride & ((1u << 14u) | (1u << 20u))) == 0u;
+					const bool linear =
+					    (resource.packed_stride & ((1u << 14u) | (1u << 20u))) == 0u;
 					const auto written_size =
-					    linear ? std::min<uint64_t>(written.size, resource.write_extent) : written.size;
-					if (written_size != 0) written_buffers.emplace_back(written.address, written_size);
+					    linear ? std::min<uint64_t>(written.size, resource.write_extent)
+					           : written.size;
+					if (written_size != 0)
+						written_buffers.emplace_back(written.address, written_size);
 				}
 			}
 		}
@@ -1880,7 +2020,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 					// writes 16 bytes of).
 					static std::atomic_flag warned;
 					if (!warned.test_and_set()) {
-						fprintf(stderr, "warning: scalar resource reads overlap a shader buffer write\n");
+						fprintf(stderr,
+						        "warning: scalar resource reads overlap a shader buffer write\n");
 					}
 				}
 			}
@@ -1893,16 +2034,17 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	m_descriptor_runs.clear();
 	m_descriptor_writes.clear();
 	m_descriptor_writes.reserve(write_count);
-	size_t image_cursor = 0;
+	size_t                                  image_cursor = 0;
 	std::array<vk::DescriptorBufferInfo, 2> address_buffers;
-	size_t                                  fragment_first_write = SIZE_MAX; // the pixel shader's, for its own set
+	size_t fragment_first_write = SIZE_MAX; // the pixel shader's, for its own set
 
 	for (auto* prepared: prepared_bindings) {
 		const auto& program       = *prepared->runtime->program;
 		auto&       descriptors   = *prepared;
 		const auto  shader_stage  = NativeShaderStage(program.stage);
 		const auto  shader_stages = ShaderPipelineStages(shader_stage);
-		if (shader_stage == vk::ShaderStageFlagBits::eFragment) fragment_first_write = m_descriptor_writes.size();
+		if (shader_stage == vk::ShaderStageFlagBits::eFragment)
+			fragment_first_write = m_descriptor_writes.size();
 		if (descriptors.gds.buffer != nullptr) {
 			buffer.EndRendering();
 			const auto barrier = MakeGdsDependency(descriptors.gds.buffer);
@@ -1913,14 +2055,15 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			    shader_stages, vk::DependencyFlags {}, 0, nullptr, 1, &barrier, 0, nullptr);
 		}
 
-		// Storage images already in their state (written by an earlier draw and bound again) take one memory barrier
-		// with the masks their own barriers would have had: a storage candidate group binds ~130 written images a draw
-		// in Marvel's Wolverine's fight, and a barrier call each cost more than the rest of their binding.
+		// Storage images already in their state (written by an earlier draw and bound again) take
+		// one memory barrier with the masks their own barriers would have had: a storage candidate
+		// group binds ~130 written images a draw in Marvel's Wolverine's fight, and a barrier call
+		// each cost more than the rest of their binding.
 		vk::MemoryBarrier2 repeated {};
-		const auto transit = [&](TextureBinding& binding) {
+		const auto         transit = [&](TextureBinding& binding) {
 			if (!binding.image_id) return;
-			auto& image   = m_context.GetTextureCache().GetImage(binding.image_id);
-			const auto&                 view = binding.desc.view_info;
+			auto&       image = m_context.GetTextureCache().GetImage(binding.image_id);
+			const auto& view  = binding.desc.view_info;
 			const ImageSubresourceRange range {view.base_level, view.level_count, view.base_layer,
 			                                   view.layer_count};
 			const bool storage = binding.desc.type == TextureCache::BindingType::Storage;
@@ -1948,7 +2091,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				image.Transit(vk::ImageLayout::eGeneral,
 				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, vk_buffer);
 			} else if (storage) {
-				constexpr auto access = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+				constexpr auto access =
+				    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
 				if (image.InState(vk::ImageLayout::eGeneral, access, range)) {
 					const auto stage = Image::TransitStage(access);
 					repeated.srcStageMask |= stage;
@@ -1958,10 +2102,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				} else {
 					image.Transit(vk::ImageLayout::eGeneral, access, range, vk_buffer);
 				}
-				binding.layout = vk::ImageLayout::eGeneral; // backing.state: the last transition on any subresource
+				binding.layout = vk::ImageLayout::eGeneral; // backing.state: the last transition on
+				                                            // any subresource
 				return;
 			} else {
-				image.Transit(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
+				image.Transit(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, range,
+				              vk_buffer);
 			}
 			binding.layout = image.backing.state.layout;
 		};
@@ -1974,17 +2120,23 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				const auto notices_end = notices.End();
 				bool       visited     = false;
 				if (walk.settled_valid && walk.transit_valid) {
-					// A bound candidate is a storage image left in General with the masks of the last visit until it gets a
-					// notice, and this draw's own targets and forced images take their branch of the transit whatever they were.
+					// A bound candidate is a storage image left in General with the masks of the
+					// last visit until it gets a notice, and this draw's own targets and forced
+					// images take their branch of the transit whatever they were.
 					walk.visits = walk.resolved;
 					walk.visits.insert(walk.visits.end(), walk.always.begin(), walk.always.end());
-					walk.visits.insert(walk.visits.end(), walk.held_targets.begin(), walk.held_targets.end());
-					visited = notices.Since(walk.transit_notices, notices_end, [&](uint32_t image, GroupNotices::Kind kind) {
-						if (kind == GroupNotices::Kind::State) AddImageRanks(walk, image);
-					});
+					walk.visits.insert(walk.visits.end(), walk.held_targets.begin(),
+					                   walk.held_targets.end());
+					visited = notices.Since(walk.transit_notices, notices_end,
+					                        [&](uint32_t image, GroupNotices::Kind kind) {
+						                        if (kind == GroupNotices::Kind::State)
+							                        AddImageRanks(walk, image);
+					                        });
 					if (visited) {
-						for (const auto id: m_target_images) AddImageRanks(walk, id.index);
-						for (const auto id: m_force_general_images) AddImageRanks(walk, id.index);
+						for (const auto id: m_target_images)
+							AddImageRanks(walk, id.index);
+						for (const auto id: m_force_general_images)
+							AddImageRanks(walk, id.index);
 						std::ranges::sort(walk.visits);
 						const auto [first, last] = std::ranges::unique(walk.visits);
 						walk.visits.erase(first, last);
@@ -1994,7 +2146,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 							transit(members[rank]);
 						}
 						if (bound_visits < walk.bound.size()) {
-							constexpr auto access = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+							constexpr auto access = vk::AccessFlagBits2::eShaderRead |
+							                        vk::AccessFlagBits2::eShaderWrite;
 							const auto     stage  = Image::TransitStage(access);
 							repeated.srcStageMask |= stage;
 							repeated.srcAccessMask |= access;
@@ -2004,13 +2157,16 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 					}
 				}
 				if (!visited) {
-					for (const auto rank: walk.bound) transit(members[rank]);
+					for (const auto rank: walk.bound)
+						transit(members[rank]);
 					walk.transit_valid = walk.settled_valid;
 				}
 				walk.transit_notices = notices_end;
-				// A notice isn't used up while its image is a target: the next draw that doesn't render to it moves it back.
+				// A notice isn't used up while its image is a target: the next draw that doesn't
+				// render to it moves it back.
 				walk.visits.clear();
-				for (const auto id: m_target_images) AddImageRanks(walk, id.index);
+				for (const auto id: m_target_images)
+					AddImageRanks(walk, id.index);
 				walk.held_targets.swap(walk.visits);
 			}
 		}
@@ -2034,12 +2190,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 
 		std::array<size_t, ShaderRecompiler::IR::ImageBindingCount> image_starts {};
 		for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
-			const auto index = std::countr_zero(mask);
-			const auto kind = static_cast<BindingKind>(index);
+			const auto             index = std::countr_zero(mask);
+			const auto             kind  = static_cast<BindingKind>(index);
 			vk::WriteDescriptorSet write {};
-			write.dstBinding = ShaderRecompiler::IR::NativeBinding(program.stage, kind);
-			write.descriptorType = NativeDescriptorType(kind);
-			write.descriptorCount = program.bindings.descriptor_counts[index];
+			write.dstBinding       = ShaderRecompiler::IR::NativeBinding(program.stage, kind);
+			write.descriptorType   = NativeDescriptorType(kind);
+			write.descriptorCount  = program.bindings.descriptor_counts[index];
 			const auto image_start = image_cursor;
 			if (ShaderRecompiler::IR::ImageBindingResourceClass(kind) !=
 			    ShaderRecompiler::IR::ImageResourceClass::None) {
@@ -2048,7 +2204,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			} else {
 				switch (kind) {
 					case BindingKind::Buffers:
-						EXIT_IF((descriptors.buffers.size() != write.descriptorCount) && !KYTY_UPSTREAM_PATH("e827c92a2"));
+						EXIT_IF((descriptors.buffers.size() != write.descriptorCount) &&
+						        !KYTY_UPSTREAM_PATH("e827c92a2"));
 						for (const auto& view: descriptors.buffers) {
 							EXIT_IF(view.buffer == nullptr);
 						}
@@ -2056,13 +2213,13 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 						break;
 					case BindingKind::BdaPagetable:
 					case BindingKind::FaultBuffer: {
-						auto& cache = m_context.GetBufferCache();
+						auto&       cache      = m_context.GetBufferCache();
 						const auto* bda_buffer = kind == BindingKind::BdaPagetable
 						                             ? cache.GetBdaPageTableBuffer()
 						                             : cache.GetFaultBuffer();
-						auto& view = address_buffers[kind == BindingKind::FaultBuffer];
-						view = {bda_buffer->Handle(), 0, bda_buffer->Size()};
-						write.pBufferInfo = &view;
+						auto&       view       = address_buffers[kind == BindingKind::FaultBuffer];
+						view                   = {bda_buffer->Handle(), 0, bda_buffer->Size()};
+						write.pBufferInfo      = &view;
 						break;
 					}
 					case BindingKind::FlattenedSrt:
@@ -2087,7 +2244,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 					case BindingKind::Samplers:
 						for (const auto sampler: descriptors.samplers) {
 							EXIT_IF((sampler == nullptr) && !KYTY_UPSTREAM_PATH("86139e36f"));
-							m_descriptor_images[image_cursor++] = {sampler, nullptr, vk::ImageLayout::eUndefined};
+							m_descriptor_images[image_cursor++] = {sampler, nullptr,
+							                                       vk::ImageLayout::eUndefined};
 						}
 						break;
 					case BindingKind::Count: EXIT("invalid descriptor binding kind");
@@ -2100,24 +2258,26 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 		for (uint32_t i = 0; i < program.info.images.size(); ++i) {
 			const auto& resource = program.info.images[i];
-			const auto& texture = descriptors.images[i];
+			const auto& texture  = descriptors.images[i];
 			if (resource.heap) continue;
 			EXIT_IF(texture.image_id &&
-			        resource.mip_count != (texture.mip_views.empty() ? 1u : texture.mip_views.size()) &&
+			        resource.mip_count !=
+			            (texture.mip_views.empty() ? 1u : texture.mip_views.size()) &&
 			        !KYTY_UPSTREAM_PATH("e827c92a2"));
 			const auto kind = *ShaderRecompiler::IR::DescriptorBindingForImage(resource);
 			if (resource.guest_heap) {
 				// What a heap read of an empty slot falls back to: slot 0 holds the null image.
-				image_heap->Show(0u, ShaderRecompiler::IR::ImageBindingIndex(kind), texture.image_id,
-				                 texture.image_view, texture.layout, 0u);
+				image_heap->Show(0u, ShaderRecompiler::IR::ImageBindingIndex(kind),
+				                 texture.image_id, texture.image_view, texture.layout, 0u);
 				uses_guest_heap = true;
 				continue;
 			}
 			const auto start = image_starts[ShaderRecompiler::IR::ImageBindingIndex(kind)] +
 			                   resource.descriptor_index;
 			if (resource.indirect_capacity != 0u) {
-				// A group's array: its candidates by rank, from the group's own image infos, of which only the ranks
-				// visited since the last commit can have changed; the rest of its capacity stays unwritten.
+				// A group's array: its candidates by rank, from the group's own image infos, of
+				// which only the ranks visited since the last commit can have changed; the rest of
+				// its capacity stays unwritten.
 				EXIT_IF(i >= descriptors.image_groups.size());
 				const auto& members = descriptors.image_groups[i];
 				auto&       group   = descriptors.groups[i];
@@ -2130,17 +2290,26 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				};
 				if (group.infos_whole || group.infos.size() != members.size()) {
 					group.infos.resize(members.size());
-					for (size_t rank = 0; rank < members.size(); ++rank) set(rank);
+					for (size_t rank = 0; rank < members.size(); ++rank)
+						set(rank);
 				} else {
-					for (const auto rank: group.dirty) set(rank);
+					for (const auto rank: group.dirty)
+						set(rank);
 				}
-				if (changed) group.generation = g_group_generation.fetch_add(1, std::memory_order_relaxed) + 1u;
+				if (changed)
+					group.generation =
+					    g_group_generation.fetch_add(1, std::memory_order_relaxed) + 1u;
 				group.dirty.clear();
 				group.infos_whole = false;
-				if (ShaderRecompiler::IR::GroupSetFor(program.stage) != ShaderRecompiler::IR::NoGroupSet) continue; // its own set, below
-				if (!members.empty()) m_descriptor_runs.push_back({start, start + members.size(), group.infos.data()});
+				if (ShaderRecompiler::IR::GroupSetFor(program.stage) !=
+				    ShaderRecompiler::IR::NoGroupSet)
+					continue; // its own set, below
+				if (!members.empty())
+					m_descriptor_runs.push_back(
+					    {start, start + members.size(), group.infos.data()});
 				if (members.size() < resource.indirect_capacity)
-					m_descriptor_runs.push_back({start + members.size(), start + resource.indirect_capacity, nullptr});
+					m_descriptor_runs.push_back(
+					    {start + members.size(), start + resource.indirect_capacity, nullptr});
 				continue;
 			}
 			for (uint32_t mip = 0; mip < resource.mip_count; ++mip) {
@@ -2152,7 +2321,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			if (entry.texture.image_view == nullptr) continue;
 			auto& image = m_context.GetTextureCache().GetImage(entry.texture.image_id);
 			// A later resolve of this draw can free an image an earlier entry got (two entries over
-			// one memory): its view goes with it, and GuestImageHeap::Forget has already run for it.
+			// one memory): its view goes with it, and GuestImageHeap::Forget has already run for
+			// it.
 			if (!image.registered && !image.info.data.Empty()) {
 				image_heap->Retry(entry.slot);
 				continue;
@@ -2167,7 +2337,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 
 		const auto shader_data_dwords = program.bindings.ShaderDataDwords();
-		EXIT_IF((prepared->shader_data.size() != shader_data_dwords) && !KYTY_UPSTREAM_PATH("e827c92a2"));
+		EXIT_IF((prepared->shader_data.size() != shader_data_dwords) &&
+		        !KYTY_UPSTREAM_PATH("e827c92a2"));
 		if (program.bindings.UsesPushData()) {
 			std::ranges::copy(prepared->shader_data,
 			                  push_data.dwords.begin() + program.bindings.push_data_start_dword);
@@ -2180,12 +2351,15 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		                        push_data.dwords.data());
 	}
 
-	// The pixel shader's writes go to its own set where the pipeline has one (GraphicContext::SplitsFragmentSet).
-	auto split = pipeline.fragment_set_layout != nullptr ? std::min(fragment_first_write, m_descriptor_writes.size())
-	                                                     : m_descriptor_writes.size();
+	// The pixel shader's writes go to its own set where the pipeline has one
+	// (GraphicContext::SplitsFragmentSet).
+	auto split = pipeline.fragment_set_layout != nullptr
+	                 ? std::min(fragment_first_write, m_descriptor_writes.size())
+	                 : m_descriptor_writes.size();
 	if (!m_descriptor_runs.empty()) {
-		// A write over a group becomes writes of the runs around it, of the group's array from its own image infos,
-		// and none over its tail (image arrays are partially bound; a push-descriptor set's are not).
+		// A write over a group becomes writes of the runs around it, of the group's array from its
+		// own image infos, and none over its tail (image arrays are partially bound; a
+		// push-descriptor set's are not).
 		std::sort(m_descriptor_runs.begin(), m_descriptor_runs.end());
 		std::vector<vk::WriteDescriptorSet> runs;
 		runs.reserve(m_descriptor_writes.size() + m_descriptor_runs.size() * 2u);
@@ -2199,7 +2373,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			}
 			const size_t begin = write.pImageInfo - m_descriptor_images.data();
 			const size_t end   = begin + write.descriptorCount;
-			const auto   add   = [&](size_t from, size_t to, const vk::DescriptorImageInfo* source) {
+			const auto   add = [&](size_t from, size_t to, const vk::DescriptorImageInfo* source) {
 				auto run            = write;
 				run.dstArrayElement = write.dstArrayElement + static_cast<uint32_t>(from - begin);
 				run.pImageInfo      = source;
@@ -2215,7 +2389,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				if (source != nullptr) {
 					add(from, to, source + (from - run_begin));
 				} else {
-					EXIT_IF(index < split ? pipeline.uses_push_descriptors : pipeline.fragment_uses_push_descriptors);
+					EXIT_IF(index < split ? pipeline.uses_push_descriptors
+					                      : pipeline.fragment_uses_push_descriptors);
 				}
 				next = to;
 			}
@@ -2224,8 +2399,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		split = runs_split == SIZE_MAX ? runs.size() : runs_split;
 		m_descriptor_writes.swap(runs);
 	}
-	const auto commit = [&](size_t first, size_t last, uint32_t set_index, vk::DescriptorSetLayout layout,
-	                        bool uses_push_descriptors) {
+	const auto commit = [&](size_t first, size_t last, uint32_t set_index,
+	                        vk::DescriptorSetLayout layout, bool uses_push_descriptors) {
 		if (first == last) return;
 		EXIT_IF(layout == nullptr);
 		const auto writes = std::span(m_descriptor_writes).subspan(first, last - first);
@@ -2238,46 +2413,52 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				write.dstSet = set;
 			}
 			// The fresh set's update goes with its bind (design rule 5).
-			vk_buffer.UpdateDescriptorSets(m_context.GetGraphics().device, static_cast<uint32_t>(writes.size()),
-			                               writes.data());
-			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, set_index, 1, &set, 0,
-			                             nullptr);
+			vk_buffer.UpdateDescriptorSets(m_context.GetGraphics().device,
+			                               static_cast<uint32_t>(writes.size()), writes.data());
+			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, set_index,
+			                             1, &set, 0, nullptr);
 		}
 	};
 	m_commit_split       = split;
 	m_commit_push_stages = push_stages;
 	commit(0, split, 0, pipeline.descriptor_set_layout, pipeline.uses_push_descriptors);
 	if (uses_guest_heap) {
-		// Pipeline layouts differ in set 0, so the heap is bound again for each. Before set 2: binding set 1 under
-		// a layout the last binding of set 1 is not compatible with disturbs every set above it.
+		// Pipeline layouts differ in set 0, so the heap is bound again for each. Before set 2:
+		// binding set 1 under a layout the last binding of set 1 is not compatible with disturbs
+		// every set above it.
 		const auto set = image_heap->Set();
 		vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout,
 		                             ShaderRecompiler::IR::ImageHeapSet, 1, &set, 0, nullptr);
 	}
-	commit(split, m_descriptor_writes.size(), ShaderRecompiler::IR::FragmentSet, pipeline.fragment_set_layout,
-	       pipeline.fragment_uses_push_descriptors);
-	// The image groups' own sets, last (a set bound under a layout disturbs none below it). A stage's kept set is bound
-	// again while its groups' infos are what it was written from and no image whose views a kept set holds was
-	// destroyed; otherwise a set is written whole, its nulls too, since a shader may index them.
+	commit(split, m_descriptor_writes.size(), ShaderRecompiler::IR::FragmentSet,
+	       pipeline.fragment_set_layout, pipeline.fragment_uses_push_descriptors);
+	// The image groups' own sets, last (a set bound under a layout disturbs none below it). A
+	// stage's kept set is bound again while its groups' infos are what it was written from and no
+	// image whose views a kept set holds was destroyed; otherwise a set is written whole, its nulls
+	// too, since a shader may index them.
 	for (const auto* prepared: prepared_bindings) {
 		const auto& program   = *prepared->runtime->program;
 		const auto  set_index = ShaderRecompiler::IR::GroupSetFor(program.stage);
 		if (set_index == ShaderRecompiler::IR::NoGroupSet ||
-		    std::ranges::none_of(program.bindings.group_counts, [](uint32_t count) { return count != 0u; })) {
+		    std::ranges::none_of(program.bindings.group_counts,
+		                         [](uint32_t count) { return count != 0u; })) {
 			continue;
 		}
 		const auto layout = pipeline.group_set_layouts[set_index - ShaderRecompiler::IR::GroupSet];
 		EXIT_IF(layout == nullptr);
 		m_group_generations.clear();
 		for (uint32_t i = 0; i < program.info.images.size(); ++i) {
-			if (program.info.images[i].indirect_capacity != 0u) m_group_generations.push_back(prepared->groups[i].generation);
+			if (program.info.images[i].indirect_capacity != 0u)
+				m_group_generations.push_back(prepared->groups[i].generation);
 		}
 		const auto epoch = Image::group_set_epoch.load(std::memory_order_relaxed);
 		auto&      heap  = m_context.GetDescriptorHeap();
-		// By layout, which lives as long as its pipeline; a program's address can be another program's later.
+		// By layout, which lives as long as its pipeline; a program's address can be another
+		// program's later.
 		auto&      kept  = m_kept_group_sets[layout];
 		const bool alive = kept.set != nullptr && kept.pool_generation == heap.KeptPoolGeneration();
-		if (!alive || kept.program != &program || kept.epoch != epoch || kept.generations != m_group_generations) {
+		if (!alive || kept.program != &program || kept.epoch != epoch ||
+		    kept.generations != m_group_generations) {
 			if (alive) heap.ReleaseKept(kept.set);
 			kept.set             = heap.AllocateKept(layout);
 			kept.pool_generation = heap.KeptPoolGeneration();
@@ -2301,13 +2482,15 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				write.pImageInfo      = infos.data();
 				m_group_writes.push_back(write);
 				for (const auto& member: members) {
-					if (member.image_id) m_context.GetTextureCache().GetImage(member.image_id).in_group_set = true;
+					if (member.image_id)
+						m_context.GetTextureCache().GetImage(member.image_id).in_group_set = true;
 				}
 			}
-			m_context.GetGraphics().device.updateDescriptorSets(static_cast<uint32_t>(m_group_writes.size()),
-			                                                    m_group_writes.data(), 0, nullptr);
+			m_context.GetGraphics().device.updateDescriptorSets(
+			    static_cast<uint32_t>(m_group_writes.size()), m_group_writes.data(), 0, nullptr);
 		}
-		vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, set_index, 1, &kept.set, 0, nullptr);
+		vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, set_index, 1,
+		                             &kept.set, 0, nullptr);
 	}
 }
 

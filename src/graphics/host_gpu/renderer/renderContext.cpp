@@ -14,8 +14,10 @@ namespace Libs::Graphics {
 
 RenderContext::RenderContext(GraphicContext& graphics)
     : m_graphics(graphics), m_render_executor(*this), m_command_scheduler(*this, graphics, true),
-      m_descriptor_heap(graphics, m_command_scheduler.GetMasterSemaphore()), m_guest_image_heap(graphics, m_page_manager),
-      // The guest image heap (--bindless) owns descriptor set 1; the resident image heap then stays unused.
+      m_descriptor_heap(graphics, m_command_scheduler.GetMasterSemaphore()),
+      m_guest_image_heap(graphics, m_page_manager),
+      // The guest image heap (--bindless) owns descriptor set 1; the resident image heap then stays
+      // unused.
       m_pipeline_cache(graphics, graphics.guest_image_heap_enabled ? nullptr : &m_image_heap),
       m_sampler_cache(graphics),
       m_buffer_cache(graphics, m_command_scheduler, m_page_manager, m_texture_cache),
@@ -23,7 +25,8 @@ RenderContext::RenderContext(GraphicContext& graphics)
       m_image_heap(*this, m_page_manager), m_occlusion_queries(graphics, m_command_scheduler) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	ShaderRecompiler::IR::SetSrtCleanReader([](uint64_t address, std::span<uint32_t> values) {
-		return Libs::LibKernel::Memory::TryReadGpuCleanBytes(address, values.data(), values.size_bytes());
+		return Libs::LibKernel::Memory::TryReadGpuCleanBytes(address, values.data(),
+		                                                     values.size_bytes());
 	});
 	ShaderRecompiler::IR::SetSrtGpuFills([] { return true; });
 	m_guest_image_heap.UseScheduler(m_command_scheduler);
@@ -82,12 +85,13 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		// A game writes its frame's data a page after the other, each page a fault (Marvel's
 		// Wolverine: 137,000 a second at its title, most of it a ring of skinning data that its job
 		// threads copy ~19 MB a frame into). One write fault opens the 512 KB around it for the
-		// buffer cache, else the 256 KB, else the 64 KB, unless a shader wrote in there (that would be
-		// a read back of all of it); a page opened without a write is uploaded again unchanged (512 KB:
-		// a quarter fewer faults for a fifth more upload at the cabin title; a megabyte cost frames).
-		// The texture cache keeps the byte.
+		// buffer cache, else the 256 KB, else the 64 KB, unless a shader wrote in there (that would
+		// be a read back of all of it); a page opened without a write is uploaded again unchanged
+		// (512 KB: a quarter fewer faults for a fifth more upload at the cabin title; a megabyte
+		// cost frames). The texture cache keeps the byte.
 		auto begin = fault_vaddr, size = fault_size;
-		for (const uint64_t window: {uint64_t {512} << 10u, uint64_t {256} << 10u, uint64_t {64} << 10u}) {
+		for (const uint64_t window:
+		     {uint64_t {512} << 10u, uint64_t {256} << 10u, uint64_t {64} << 10u}) {
 			const auto start = fault_vaddr & ~(window - 1u);
 			if (IsMapped(start, window) && !m_buffer_cache.IsRegionGpuModified(start, window)) {
 				begin = start;
@@ -99,9 +103,11 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 		m_guest_image_heap.InvalidateMemory(fault_vaddr, fault_size);
-	} else if (!m_buffer_cache.ReleaseKept(fault_vaddr) && m_buffer_cache.IsRegionGpuModified(fault_vaddr, fault_size)) {
-		// A page neither kept nor GPU-written skips this: another thread lifted it while this one faulted, so the
-		// instruction runs again with no trip through the GPU thread, and faults again if it's still protected.
+	} else if (!m_buffer_cache.ReleaseKept(fault_vaddr) &&
+	           m_buffer_cache.IsRegionGpuModified(fault_vaddr, fault_size)) {
+		// A page neither kept nor GPU-written skips this: another thread lifted it while this one
+		// faulted, so the instruction runs again with no trip through the GPU thread, and faults
+		// again if it's still protected.
 		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
 	}
 	return true;
@@ -167,9 +173,11 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 		m_buffer_cache.QueueBdaSync(vaddr, size);
 		m_mapped_ranges_version++;
 	}
-	m_buffer_cache.NoteMapped(vaddr, size); // before the invalidation below: no upload may meet a page not backed yet
-	// A buffer can already span this range from when it was reserved (a finite view over unmapped pages): it holds the
-	// zeros of then, and no write protection watches the new pages. Mark them CPU-written so the next use uploads them.
+	m_buffer_cache.NoteMapped(
+	    vaddr, size); // before the invalidation below: no upload may meet a page not backed yet
+	// A buffer can already span this range from when it was reserved (a finite view over unmapped
+	// pages): it holds the zeros of then, and no write protection watches the new pages. Mark them
+	// CPU-written so the next use uploads them.
 	if (m_buffer_cache.HoldsRegion(vaddr, size)) {
 		m_buffer_cache.InvalidateMemory(vaddr, size);
 	}
@@ -181,18 +189,19 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
-	// No part of the range mapped for the GPU, no guest-memory completion pending, and no cache holding
-	// anything there (a buffer outlives its range's unmap, and can stretch over unmapped neighbours): the
-	// GPU thread would only invalidate the range's pages, which a fault does from any thread too. Mapping
-	// over reserved memory (Marvel's Wolverine's automatic memory: ~1,200 a second in the white transition)
-	// then costs no round trip to the GPU thread.
+	// No part of the range mapped for the GPU, no guest-memory completion pending, and no cache
+	// holding anything there (a buffer outlives its range's unmap, and can stretch over unmapped
+	// neighbours): the GPU thread would only invalidate the range's pages, which a fault does from
+	// any thread too. Mapping over reserved memory (Marvel's Wolverine's automatic memory: ~1,200 a
+	// second in the white transition) then costs no round trip to the GPU thread.
 	bool mapped = false;
 	{
 		std::shared_lock lock(m_mapped_ranges_mutex);
 		mapped = m_mapped_ranges.Intersects(vaddr, size);
 	}
-	if (!mapped && !m_command_scheduler.HasPendingPriorityOperations() && !m_buffer_cache.HoldsRegion(vaddr, size) &&
-	    !m_texture_cache.HoldsRegion(vaddr, size) && m_image_heap.Empty()) {
+	if (!mapped && !m_command_scheduler.HasPendingPriorityOperations() &&
+	    !m_buffer_cache.HoldsRegion(vaddr, size) && !m_texture_cache.HoldsRegion(vaddr, size) &&
+	    m_image_heap.Empty()) {
 		m_buffer_cache.InvalidateMemory(vaddr, size);
 		return;
 	}
@@ -202,17 +211,17 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		m_texture_cache.ReleaseLevels(vaddr, size);
 		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
 		// access a range with no cached data, so they must finish before it is unmapped.
-		if (m_command_scheduler.Active() &&
-		    (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
-		     m_texture_cache.IsRegionRegistered(vaddr, size) ||
-		     m_command_scheduler.HasPendingPriorityOperations())) {
-			// Only the guest-memory completions (priority queue) and the fault scan's buffer lookups touch guest
-			// memory from the GPU's side; buffers, images and heap views free themselves at their own tick. So
-			// the wait is for the newest of those, not for all the work recorded so far (Marvel's Wolverine's
-			// white transition: 160 unmaps a second, each a full drain), unless it is in the command buffer
-			// being recorded.
-			const auto tick   = m_command_scheduler.CurrentTick();
-			const auto needed = std::max(m_command_scheduler.LastPriorityTick(), m_buffer_cache.LastFaultTick());
+		if (m_command_scheduler.Active() && (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
+		                                     m_texture_cache.IsRegionRegistered(vaddr, size) ||
+		                                     m_command_scheduler.HasPendingPriorityOperations())) {
+			// Only the guest-memory completions (priority queue) and the fault scan's buffer
+			// lookups touch guest memory from the GPU's side; buffers, images and heap views free
+			// themselves at their own tick. So the wait is for the newest of those, not for all the
+			// work recorded so far (Marvel's Wolverine's white transition: 160 unmaps a second,
+			// each a full drain), unless it is in the command buffer being recorded.
+			const auto tick = m_command_scheduler.CurrentTick();
+			const auto needed =
+			    std::max(m_command_scheduler.LastPriorityTick(), m_buffer_cache.LastFaultTick());
 			if (needed >= tick) {
 				m_command_scheduler.Finish();
 			} else if (needed != 0) {
@@ -255,9 +264,8 @@ void RenderContext::RunGarbageCollector() {
 	}
 	m_image_heap.RunGarbageCollector();
 	if (m_indirect_write_tables.TakePendingWrites()) {
-		m_buffer_cache.ProcessWriteBuffer([this](std::span<const uint64_t> pages) {
-			m_indirect_write_tables.NoteWrites(pages);
-		});
+		m_buffer_cache.ProcessWriteBuffer(
+		    [this](std::span<const uint64_t> pages) { m_indirect_write_tables.NoteWrites(pages); });
 		m_buffer_cache.ProcessDroppedStores([this](std::span<const uint64_t> pages) {
 			m_indirect_write_tables.NoteDroppedStores(pages);
 		});

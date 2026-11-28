@@ -1,5 +1,4 @@
 #include "common/assert.h"
-#include "common/upstreamPaths.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
@@ -7,6 +6,7 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "common/upstreamPaths.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/nullPrtWorkaround.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
@@ -62,16 +62,16 @@ vk::PhysicalDeviceVulkan11Features WindowContext::RequiredVulkan11Features() noe
 
 vk::PhysicalDeviceVulkan12Features WindowContext::RequiredVulkan12Features() noexcept {
 	vk::PhysicalDeviceVulkan12Features features {};
-	features.samplerMirrorClampToEdge  = VK_TRUE;
-	features.timelineSemaphore         = VK_TRUE;
-	features.shaderOutputLayer         = VK_TRUE;
-	features.shaderOutputViewportIndex = VK_TRUE;
-	features.bufferDeviceAddress       = VK_TRUE;
-	features.shaderBufferInt64Atomics  = VK_TRUE;
-	features.storageBuffer8BitAccess   = VK_TRUE;
-	features.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
-	features.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
-	features.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+	features.samplerMirrorClampToEdge                     = VK_TRUE;
+	features.timelineSemaphore                            = VK_TRUE;
+	features.shaderOutputLayer                            = VK_TRUE;
+	features.shaderOutputViewportIndex                    = VK_TRUE;
+	features.bufferDeviceAddress                          = VK_TRUE;
+	features.shaderBufferInt64Atomics                     = VK_TRUE;
+	features.storageBuffer8BitAccess                      = VK_TRUE;
+	features.shaderSampledImageArrayNonUniformIndexing    = VK_TRUE;
+	features.shaderStorageImageArrayNonUniformIndexing    = VK_TRUE;
+	features.shaderStorageBufferArrayNonUniformIndexing   = VK_TRUE;
 	features.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
 	features.descriptorBindingUpdateUnusedWhilePending    = VK_TRUE;
 	features.descriptorBindingPartiallyBound              = VK_TRUE;
@@ -90,13 +90,16 @@ static bool HasExtension(const std::vector<vk::ExtensionProperties>& extensions,
 	                   [name](const auto& ext) { return strcmp(ext.extensionName, name) == 0; });
 }
 
-// A compute shader that queries an image's LOD (ImageQueryLod) declares ComputeDerivativeGroupQuadsKHR
-// (spirvEmitterModule.cpp): the device enables the feature when it has it. Without it the SPIR-V is invalid for the
-// device, as it always was; most drivers accept it.
+// A compute shader that queries an image's LOD (ImageQueryLod) declares
+// ComputeDerivativeGroupQuadsKHR (spirvEmitterModule.cpp): the device enables the feature when it
+// has it. Without it the SPIR-V is invalid for the device, as it always was; most drivers accept
+// it.
 static bool HasExtension(const std::vector<const char*>& extensions, const char* name);
-static void ChainComputeDerivatives(vk::PhysicalDevice physical_device, const std::vector<const char*>& extensions,
-                                    vk::DeviceCreateInfo& create_info,
-                                    vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR& derivatives) {
+static void
+ChainComputeDerivatives(vk::PhysicalDevice                                     physical_device,
+                        const std::vector<const char*>&                        extensions,
+                        vk::DeviceCreateInfo&                                  create_info,
+                        vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR& derivatives) {
 	if (!HasExtension(extensions, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)) return;
 	vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR supported {};
 	vk::PhysicalDeviceFeatures2                           features {};
@@ -241,8 +244,8 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 		vk::PhysicalDeviceDepthClipControlFeaturesEXT depth_clip_control {};
 		depth_clip_control.pNext = &depth_clip_enable;
 
-		vk::PhysicalDeviceVulkan12Features features12 {};
-		vk::PhysicalDeviceVulkan11Features features11 {};
+		vk::PhysicalDeviceVulkan12Features       features12 {};
+		vk::PhysicalDeviceVulkan11Features       features11 {};
 		vk::PhysicalDeviceRobustness2FeaturesEXT robustness2 {};
 #if defined(__APPLE__)
 		features12.pNext = &depth_clip_control;
@@ -344,9 +347,11 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 		check_feature(device_features2.features.fillModeNonSolid, "fillModeNonSolid");
 		check_feature(device_features2.features.fragmentStoresAndAtomics,
 		              "fragmentStoresAndAtomics");
-		// Device creation requires these too (EXIT_NOT_IMPLEMENTED there): skip a device without them here.
+		// Device creation requires these too (EXIT_NOT_IMPLEMENTED there): skip a device without
+		// them here.
 		check_feature(device_features2.features.shaderInt64, "shaderInt64");
-		check_feature(device_features2.features.vertexPipelineStoresAndAtomics, "vertexPipelineStoresAndAtomics");
+		check_feature(device_features2.features.vertexPipelineStoresAndAtomics,
+		              "vertexPipelineStoresAndAtomics");
 		check_feature(device_features2.features.dualSrcBlend, "dualSrcBlend");
 
 		check_feature(device_features2.features.samplerAnisotropy, "samplerAnisotropy");
@@ -443,14 +448,17 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 			continue;
 		}
 
-		// A discrete GPU first, then the most device-local memory, the first on a tie: the launcher shows and stamps
-		// the card with the most dedicated memory (wolverineLauncher.cpp), and it was the last discrete one here.
-		const bool     discrete = device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
-		vk::DeviceSize local    = 0;
+		// A discrete GPU first, then the most device-local memory, the first on a tie: the launcher
+		// shows and stamps the card with the most dedicated memory (wolverineLauncher.cpp), and it
+		// was the last discrete one here.
+		const bool discrete  = device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
+		vk::DeviceSize local = 0;
 		for (const auto& heap: device.getMemoryProperties().memoryHeaps) {
-			if (heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) local = std::max(local, heap.size);
+			if (heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal)
+				local = std::max(local, heap.size);
 		}
-		if (best_device == nullptr || (discrete && !best_discrete) || (discrete == best_discrete && local > best_local)) {
+		if (best_device == nullptr || (discrete && !best_discrete) ||
+		    (discrete == best_discrete && local > best_local)) {
 			best_device       = device;
 			best_queue_family = queue_family;
 			best_discrete     = discrete;
@@ -462,28 +470,35 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 	out_queue_family = best_queue_family;
 }
 
-// KYTY_SPARSE_GEOMETRY (on unless 0): game buffers of 1 GiB or more are sparse. Every page is bound, to memory where the guest has mapped
-// some and else to one shared zero page (aliased), so no read meets an unbound page: AMD's scalar loads can hang on one
-// (vkd3d-proton, device_workarounds.c). Without aliasing, unbound pages must read 0 (residencyNonResidentStrict).
+// KYTY_SPARSE_GEOMETRY (on unless 0): game buffers of 1 GiB or more are sparse. Every page is
+// bound, to memory where the guest has mapped some and else to one shared zero page (aliased), so
+// no read meets an unbound page: AMD's scalar loads can hang on one (vkd3d-proton,
+// device_workarounds.c). Without aliasing, unbound pages must read 0 (residencyNonResidentStrict).
 static void ChooseSparseBuffers(GraphicContext& graphics, vk::PhysicalDevice physical_device,
-                                const vk::PhysicalDeviceFeatures& supported, bool queue_binds_sparse) {
+                                const vk::PhysicalDeviceFeatures& supported,
+                                bool                              queue_binds_sparse) {
 	const char* value  = std::getenv("KYTY_SPARSE_GEOMETRY");
 	const bool  wanted = value == nullptr || value[0] != '0';
-	const bool  strict = physical_device.getProperties().sparseProperties.residencyNonResidentStrict;
-	graphics.sparse_buffers = wanted && queue_binds_sparse && supported.sparseBinding && supported.sparseResidencyBuffer &&
-	                          (supported.sparseResidencyAliased || strict);
+	const bool strict = physical_device.getProperties().sparseProperties.residencyNonResidentStrict;
+	graphics.sparse_buffers         = wanted && queue_binds_sparse && supported.sparseBinding &&
+	                                  supported.sparseResidencyBuffer &&
+	                                  (supported.sparseResidencyAliased || strict);
 	graphics.sparse_buffers_aliased = graphics.sparse_buffers && supported.sparseResidencyAliased;
 	vk::PhysicalDeviceVulkan13Properties properties13 {};
 	vk::PhysicalDeviceProperties2        properties2 {};
 	properties2.pNext = &properties13;
 	physical_device.getProperties2(&properties2);
 	graphics.max_buffer_size = properties13.maxBufferSize;
-	LOGF("Sparse game buffers: %s%s, maxBufferSize %llu MiB\n", graphics.sparse_buffers ? "enabled" : "off",
-	     graphics.sparse_buffers ? (graphics.sparse_buffers_aliased ? " (zero page)" : " (unbound pages)") : "",
+	LOGF("Sparse game buffers: %s%s, maxBufferSize %llu MiB\n",
+	     graphics.sparse_buffers ? "enabled" : "off",
+	     graphics.sparse_buffers
+	         ? (graphics.sparse_buffers_aliased ? " (zero page)" : " (unbound pages)")
+	         : "",
 	     static_cast<unsigned long long>(graphics.max_buffer_size >> 20u));
 }
 
-// The BDA page table's unbound pages go on a zero page where the driver may hang on them (nullPrtWorkaround.h).
+// The BDA page table's unbound pages go on a zero page where the driver may hang on them
+// (nullPrtWorkaround.h).
 static void ChooseZeroPageTable(GraphicContext& graphics, vk::PhysicalDevice physical_device,
                                 const vk::PhysicalDeviceFeatures& supported) {
 	vk::PhysicalDeviceDriverProperties driver {};
@@ -492,19 +507,22 @@ static void ChooseZeroPageTable(GraphicContext& graphics, vk::PhysicalDevice phy
 	physical_device.getProperties2(&properties2);
 	const auto& properties = properties2.properties;
 	const char* force      = std::getenv("KYTY_ZERO_PAGE_TABLE");
-	const bool  wanted     = WantZeroPageTable(force, properties.vendorID, static_cast<uint32_t>(driver.driverID),
-	                                           properties.driverVersion);
-	graphics.zero_page_table = graphics.sparse_page_table && wanted && supported.sparseResidencyAliased;
-	LOGF("Zero page table (NULL PRT workaround): %s (%s; vendor 0x%04x, driver id %u, version 0x%08x)\n",
+	const bool  wanted =
+	    WantZeroPageTable(force, properties.vendorID, static_cast<uint32_t>(driver.driverID),
+	                      properties.driverVersion);
+	graphics.zero_page_table =
+	    graphics.sparse_page_table && wanted && supported.sparseResidencyAliased;
+	LOGF("Zero page table (NULL PRT workaround): %s (%s; vendor 0x%04x, driver id %u, version "
+	     "0x%08x)\n",
 	     graphics.zero_page_table ? "on" : "off",
 	     force != nullptr && (force[0] == '0' || force[0] == '1') ? "KYTY_ZERO_PAGE_TABLE"
-	     : wanted                                                  ? "driver match"
-	                                                               : "driver not affected",
+	     : wanted                                                 ? "driver match"
+	                                                              : "driver not affected",
 	     properties.vendorID, static_cast<uint32_t>(driver.driverID), properties.driverVersion);
 }
 
 static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR surface,
-	                                 const std::vector<const char*>& device_extensions) {
+                                     const std::vector<const char*>& device_extensions) {
 	const auto physical_device = graphics.physical_device;
 	const auto queue_family    = graphics.queue_family;
 	EXIT_IF(physical_device == nullptr);
@@ -520,7 +538,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	color_write_ext.colorWriteEnable = VK_TRUE;
 
 	vk::PhysicalDeviceDepthClipEnableFeaturesEXT depth_clip_enable {};
-	depth_clip_enable.pNext = &color_write_ext;
+	depth_clip_enable.pNext           = &color_write_ext;
 	depth_clip_enable.depthClipEnable = VK_TRUE;
 
 	vk::PhysicalDeviceDepthClipControlFeaturesEXT depth_clip_control {};
@@ -538,14 +556,14 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	const bool workgroup_layout_extension =
 	    HasExtension(device_extensions, VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
 	vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR supported_workgroup_layout {};
-	vk::PhysicalDeviceVulkan12Features supported_features12 {};
+	vk::PhysicalDeviceVulkan12Features                         supported_features12 {};
 	supported_features12.pNext = workgroup_layout_extension ? &supported_workgroup_layout : nullptr;
 	vk::PhysicalDeviceVulkan13Features supported_features13 {};
 	supported_features13.pNext = &supported_features12;
 
 	vk::PhysicalDeviceRobustness2FeaturesEXT supported_robustness2 {};
 	supported_robustness2.pNext = supported_features13.pNext;
-	supported_features13.pNext = &supported_robustness2;
+	supported_features13.pNext  = &supported_robustness2;
 
 	const bool mesh_extension = HasExtension(device_extensions, VK_EXT_MESH_SHADER_EXTENSION_NAME);
 	vk::PhysicalDeviceMeshShaderFeaturesEXT supported_mesh {};
@@ -555,47 +573,48 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	                                           : static_cast<void*>(&supported_features13);
 	const bool feedback_extensions =
 	    HasExtension(device_extensions, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
-	    HasExtension(device_extensions, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
-	vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT feedback_layout {};
+	    HasExtension(device_extensions,
+	                 VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+	vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT       feedback_layout {};
 	vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT feedback_dynamic {};
 	if (feedback_extensions) {
-		feedback_dynamic.pNext = supported_features2.pNext;
-		feedback_layout.pNext  = &feedback_dynamic;
+		feedback_dynamic.pNext    = supported_features2.pNext;
+		feedback_layout.pNext     = &feedback_dynamic;
 		supported_features2.pNext = &feedback_layout;
 	}
 	const bool provoking_extension =
 	    HasExtension(device_extensions, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
 	vk::PhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex {};
 	if (provoking_extension) {
-		provoking_vertex.pNext = supported_features2.pNext;
+		provoking_vertex.pNext    = supported_features2.pNext;
 		supported_features2.pNext = &provoking_vertex;
 	}
 	const bool maintenance8_extension =
 	    HasExtension(device_extensions, VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
 	vk::PhysicalDeviceMaintenance8FeaturesKHR maintenance8 {};
 	if (maintenance8_extension) {
-		maintenance8.pNext = supported_features2.pNext;
+		maintenance8.pNext        = supported_features2.pNext;
 		supported_features2.pNext = &maintenance8;
 	}
 	const bool maintenance6_extension =
 	    HasExtension(device_extensions, VK_KHR_MAINTENANCE_6_EXTENSION_NAME);
 	vk::PhysicalDeviceMaintenance6FeaturesKHR maintenance6 {};
 	if (maintenance6_extension) {
-		maintenance6.pNext = supported_features2.pNext;
+		maintenance6.pNext        = supported_features2.pNext;
 		supported_features2.pNext = &maintenance6;
 	}
 	const bool shader_clock_extension =
 	    HasExtension(device_extensions, VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
 	vk::PhysicalDeviceShaderClockFeaturesKHR shader_clock {};
 	if (shader_clock_extension) {
-		shader_clock.pNext = supported_features2.pNext;
+		shader_clock.pNext        = supported_features2.pNext;
 		supported_features2.pNext = &shader_clock;
 	}
 	const bool image_atomic_int64_extension =
 	    HasExtension(device_extensions, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
 	vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_atomic_int64 {};
 	if (image_atomic_int64_extension) {
-		image_atomic_int64.pNext = supported_features2.pNext;
+		image_atomic_int64.pNext  = supported_features2.pNext;
 		supported_features2.pNext = &image_atomic_int64;
 	}
 	const bool conditional_rendering_extension =
@@ -605,7 +624,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		conditional_rendering.pNext = supported_features2.pNext;
 		supported_features2.pNext   = &conditional_rendering;
 	}
-	const bool gpl_extension = HasExtension(device_extensions, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+	const bool gpl_extension =
+	    HasExtension(device_extensions, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 	vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT supported_gpl {};
 	if (gpl_extension) {
 		supported_gpl.pNext       = supported_features2.pNext;
@@ -618,7 +638,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		supported_barycentric.pNext = supported_features2.pNext;
 		supported_features2.pNext   = &supported_barycentric;
 	}
-	const bool ray_query_extensions = HasExtension(device_extensions, VK_KHR_RAY_QUERY_EXTENSION_NAME);
+	const bool ray_query_extensions =
+	    HasExtension(device_extensions, VK_KHR_RAY_QUERY_EXTENSION_NAME);
 	vk::PhysicalDeviceAccelerationStructureFeaturesKHR acceleration_structure {};
 	vk::PhysicalDeviceRayQueryFeaturesKHR              ray_query {};
 	if (ray_query_extensions) {
@@ -626,7 +647,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		acceleration_structure.pNext = supported_features2.pNext;
 		supported_features2.pNext    = &ray_query;
 	}
-	const bool fsr = Fsr::Enabled();
+	const bool                                     fsr = Fsr::Enabled();
 	vk::PhysicalDeviceCooperativeMatrixFeaturesKHR cooperative_matrix {};
 	if (fsr && HasExtension(device_extensions, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
 		cooperative_matrix.pNext  = supported_features2.pNext;
@@ -650,14 +671,14 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	graphics.shader_image_int64_atomics_enabled = image_atomic_int64.shaderImageInt64Atomics;
 	graphics.sampler_filter_minmax_enabled      = supported_features12.samplerFilterMinmax;
 
-	auto features12 = WindowContext::RequiredVulkan12Features();
+	auto features12                     = WindowContext::RequiredVulkan12Features();
 	features12.shaderSharedInt64Atomics = supported_features12.shaderSharedInt64Atomics;
 	features12.samplerFilterMinmax      = supported_features12.samplerFilterMinmax;
 	{
 		// The image heap is one set of twelve arrays of 65,536 sampled images, written while bound.
 		constexpr uint32_t HeapImages = 12u * 65536u;
 		// And the game's sampler heap, a float and an integer sampler a record.
-		constexpr uint32_t HeapSamplers = 2u * 256u;
+		constexpr uint32_t                   HeapSamplers = 2u * 256u;
 		vk::PhysicalDeviceVulkan12Properties properties12 {};
 		vk::PhysicalDeviceProperties2        properties2 {};
 		properties2.pNext = &properties12;
@@ -669,25 +690,28 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		    properties12.maxDescriptorSetUpdateAfterBindSampledImages >= HeapImages &&
 		    properties12.maxPerStageDescriptorUpdateAfterBindSampledImages >= HeapImages &&
 		    properties12.maxPerStageUpdateAfterBindResources >= HeapImages + 1u &&
-		    properties12.maxUpdateAfterBindDescriptorsInAllPools >= HeapImages + 1u + HeapSamplers &&
+		    properties12.maxUpdateAfterBindDescriptorsInAllPools >=
+		        HeapImages + 1u + HeapSamplers &&
 		    properties12.maxDescriptorSetUpdateAfterBindSamplers >= HeapSamplers &&
 		    properties12.maxPerStageDescriptorUpdateAfterBindSamplers >= HeapSamplers;
 		// KYTY_IMAGE_HEAP=0 leaves the heap off: upstream's per-draw descriptor tables.
 		if (const char* off = std::getenv("KYTY_IMAGE_HEAP"); off != nullptr && off[0] == '0') {
 			graphics.guest_image_heap_enabled = false;
 		}
-		// The three descriptor-binding features it needs are required ones (the resident image heap's).
-		LOGF("Image heap: %s\n", graphics.guest_image_heap_enabled ? "enabled" : "unavailable on this device");
+		// The three descriptor-binding features it needs are required ones (the resident image
+		// heap's).
+		LOGF("Image heap: %s\n",
+		     graphics.guest_image_heap_enabled ? "enabled" : "unavailable on this device");
 	}
 	vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR workgroup_layout {};
 	workgroup_layout.workgroupMemoryExplicitLayout =
 	    supported_workgroup_layout.workgroupMemoryExplicitLayout;
 	workgroup_layout.pNext = &depth_clip_control;
-	features12.pNext = workgroup_layout_extension ? static_cast<void*>(&workgroup_layout)
-	                                             : static_cast<void*>(&depth_clip_control);
-	auto features11 = WindowContext::RequiredVulkan11Features();
-	features11.pNext = features12.pNext;
-	features12.pNext = &features11;
+	features12.pNext       = workgroup_layout_extension ? static_cast<void*>(&workgroup_layout)
+	                                                    : static_cast<void*>(&depth_clip_control);
+	auto features11        = WindowContext::RequiredVulkan11Features();
+	features11.pNext       = features12.pNext;
+	features12.pNext       = &features11;
 	if (!features12.shaderSharedInt64Atomics || !workgroup_layout.workgroupMemoryExplicitLayout) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "WARNING: Native 64-bit LDS atomics are unavailable: shaderSharedInt64Atomics={}, "
@@ -697,8 +721,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	}
 	graphics.mesh_shader_enabled = mesh_extension && supported_mesh.meshShader;
 	// Upstream abc509d33: indirect mesh draws launch their records' groups from a task shader.
-	graphics.task_shader_enabled =
-	    graphics.mesh_shader_enabled && supported_mesh.taskShader && KYTY_UPSTREAM_PATH("abc509d33");
+	graphics.task_shader_enabled = graphics.mesh_shader_enabled && supported_mesh.taskShader &&
+	                               KYTY_UPSTREAM_PATH("abc509d33");
 
 	vk::PhysicalDeviceSubgroupSizeControlProperties subgroup_size_control {};
 
@@ -730,14 +754,17 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	graphics.block_texel_view_multiple_layers =
 	    maintenance6_extension && maintenance6.maintenance6 &&
 	    maintenance6_properties.blockTexelViewCompatibleMultipleLayers;
-	graphics.robust_storage_buffer_alignment = static_cast<uint32_t>(
-	    std::max(robustness2_properties.robustStorageBufferAccessSizeAlignment, vk::DeviceSize {1}));
-	graphics.graphics_pipeline_library_enabled =
-	    gpl_extension && supported_gpl.graphicsPipelineLibrary && gpl_properties.graphicsPipelineLibraryFastLinking;
+	graphics.robust_storage_buffer_alignment   = static_cast<uint32_t>(std::max(
+	    robustness2_properties.robustStorageBufferAccessSizeAlignment, vk::DeviceSize {1}));
+	graphics.graphics_pipeline_library_enabled = gpl_extension &&
+	                                             supported_gpl.graphicsPipelineLibrary &&
+	                                             gpl_properties.graphicsPipelineLibraryFastLinking;
 	if (gpl_extension) {
-		LOGF("Vulkan graphics pipeline library: %s\n", graphics.graphics_pipeline_library_enabled ? "on" : "no fast linking");
+		LOGF("Vulkan graphics pipeline library: %s\n",
+		     graphics.graphics_pipeline_library_enabled ? "on" : "no fast linking");
 	}
-	EXIT_NOT_IMPLEMENTED(!(properties11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote));
+	EXIT_NOT_IMPLEMENTED(
+	    !(properties11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote));
 
 	graphics.subgroup_size                 = properties11.subgroupSize;
 	graphics.min_subgroup_size             = subgroup_size_control.minSubgroupSize;
@@ -746,8 +773,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	graphics.compute_subgroup_size_control_enabled =
 	    supported_features13.subgroupSizeControl == VK_TRUE &&
 	    (graphics.required_subgroup_size_stages & vk::ShaderStageFlagBits::eCompute) &&
-	    subgroup_size_control.minSubgroupSize <= 64 &&
-	    subgroup_size_control.maxSubgroupSize >= 64;
+	    subgroup_size_control.minSubgroupSize <= 64 && subgroup_size_control.maxSubgroupSize >= 64;
 
 	graphics.compute_full_subgroups_enabled =
 	    supported_features13.computeFullSubgroups == VK_TRUE &&
@@ -761,13 +787,14 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	     graphics.compute_subgroup_size_control_enabled ? "true" : "false",
 	     graphics.SupportsComputeWave64() ? "true" : "false",
 	     graphics.compute_full_subgroups_enabled ? "true" : "false");
-	graphics.provoking_vertex_last_enabled = provoking_extension && provoking_vertex.provokingVertexLast;
-	graphics.attachment_feedback_loop_enabled =
-	    feedback_extensions && feedback_layout.attachmentFeedbackLoopLayout &&
-	    feedback_dynamic.attachmentFeedbackLoopDynamicState;
-	graphics.maintenance8_enabled = maintenance8_extension && maintenance8.maintenance8;
-	graphics.r8_srgb_views   = graphics.SamplesFiltered(vk::Format::eR8Srgb);
-	graphics.r8g8_srgb_views = graphics.SamplesFiltered(vk::Format::eR8G8Srgb);
+	graphics.provoking_vertex_last_enabled =
+	    provoking_extension && provoking_vertex.provokingVertexLast;
+	graphics.attachment_feedback_loop_enabled = feedback_extensions &&
+	                                            feedback_layout.attachmentFeedbackLoopLayout &&
+	                                            feedback_dynamic.attachmentFeedbackLoopDynamicState;
+	graphics.maintenance8_enabled             = maintenance8_extension && maintenance8.maintenance8;
+	graphics.r8_srgb_views                    = graphics.SamplesFiltered(vk::Format::eR8Srgb);
+	graphics.r8g8_srgb_views                  = graphics.SamplesFiltered(vk::Format::eR8G8Srgb);
 	// The device clock ticks at timestampPeriod nanoseconds.
 	if (shader_clock_extension && shader_clock.shaderDeviceClock) {
 		graphics.device_clock_period_ps = static_cast<uint32_t>(
@@ -775,8 +802,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	}
 	graphics.conditional_rendering_enabled =
 	    conditional_rendering_extension && conditional_rendering.conditionalRendering;
-	LOGF("Vulkan maintenance8 support: %s\n",
-	     graphics.maintenance8_enabled ? "true" : "false");
+	LOGF("Vulkan maintenance8 support: %s\n", graphics.maintenance8_enabled ? "true" : "false");
 	LOGF("Vulkan block texel views of several layers (maintenance6): %s\n",
 	     graphics.block_texel_view_multiple_layers ? "true" : "false");
 	LOGF("Vulkan depth feedback support: %s\n",
@@ -802,29 +828,29 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	device_features.depthClamp  = VK_TRUE;
 #endif
 	device_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
-	device_features.shaderStorageImageMultisample        =
+	device_features.shaderStorageImageMultisample =
 	    supported_features2.features.shaderStorageImageMultisample;
-	device_features.shaderImageGatherExtended            = VK_TRUE;
-	device_features.shaderResourceMinLod                 = VK_TRUE;
-	device_features.independentBlend                     = VK_TRUE;
-	device_features.dualSrcBlend                         = VK_TRUE;
-	device_features.tessellationShader                   = VK_TRUE;
-	device_features.drawIndirectFirstInstance            = VK_TRUE;
-	device_features.multiDrawIndirect                    = VK_TRUE;
-	device_features.sampleRateShading                    = VK_TRUE;
-	device_features.depthBiasClamp                       = VK_TRUE;
-	device_features.shaderClipDistance                   = VK_TRUE;
-	device_features.shaderCullDistance                   = VK_TRUE;
-	device_features.largePoints                          = VK_TRUE;
-	device_features.multiViewport                        = VK_TRUE;
-	device_features.fillModeNonSolid                      = VK_TRUE;
-	device_features.vertexPipelineStoresAndAtomics       = VK_TRUE;
+	device_features.shaderImageGatherExtended      = VK_TRUE;
+	device_features.shaderResourceMinLod           = VK_TRUE;
+	device_features.independentBlend               = VK_TRUE;
+	device_features.dualSrcBlend                   = VK_TRUE;
+	device_features.tessellationShader             = VK_TRUE;
+	device_features.drawIndirectFirstInstance      = VK_TRUE;
+	device_features.multiDrawIndirect              = VK_TRUE;
+	device_features.sampleRateShading              = VK_TRUE;
+	device_features.depthBiasClamp                 = VK_TRUE;
+	device_features.shaderClipDistance             = VK_TRUE;
+	device_features.shaderCullDistance             = VK_TRUE;
+	device_features.largePoints                    = VK_TRUE;
+	device_features.multiViewport                  = VK_TRUE;
+	device_features.fillModeNonSolid               = VK_TRUE;
+	device_features.vertexPipelineStoresAndAtomics = VK_TRUE;
 	// Storage image sample counts beyond 1x require the feature.
 	if (!device_features.shaderStorageImageMultisample) {
 		graphics.physical_device_properties.limits.storageImageSampleCounts =
 		    vk::SampleCountFlagBits::e1;
 	}
-	graphics.sample_rate_shading_enabled                 = true;
+	graphics.sample_rate_shading_enabled = true;
 	{
 		// Streamed textures hold only their loaded levels (sparse residency) where the device binds
 		// sparse images on our queue; KYTY_TEXTURE_SPARSE=0 makes them ordinary images as before.
@@ -832,35 +858,47 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		physical_device.getQueueFamilyProperties(&family_count, nullptr);
 		std::vector<vk::QueueFamilyProperties> families(family_count);
 		physical_device.getQueueFamilyProperties(&family_count, families.data());
-		const char* sparse = std::getenv("KYTY_TEXTURE_SPARSE");
-		graphics.sparse_textures_enabled =
-		    supported_features2.features.sparseBinding && supported_features2.features.sparseResidencyImage2D &&
-		    queue_family < family_count &&
-		    static_cast<bool>(families[queue_family].queueFlags & vk::QueueFlagBits::eSparseBinding) &&
-		    !(sparse != nullptr && sparse[0] == '0');
-		// The BDA page table (768 MB flat) is bound only where the guest has buffers; KYTY_SPARSE_PAGE_TABLE=0 keeps it dense.
+		const char* sparse               = std::getenv("KYTY_TEXTURE_SPARSE");
+		graphics.sparse_textures_enabled = supported_features2.features.sparseBinding &&
+		                                   supported_features2.features.sparseResidencyImage2D &&
+		                                   queue_family < family_count &&
+		                                   static_cast<bool>(families[queue_family].queueFlags &
+		                                                     vk::QueueFlagBits::eSparseBinding) &&
+		                                   !(sparse != nullptr && sparse[0] == '0');
+		// The BDA page table (768 MB flat) is bound only where the guest has buffers;
+		// KYTY_SPARSE_PAGE_TABLE=0 keeps it dense.
 		const char* sparse_table = std::getenv("KYTY_SPARSE_PAGE_TABLE");
 		ChooseSparseBuffers(graphics, physical_device, supported_features2.features,
 		                    queue_family < family_count &&
-		                        static_cast<bool>(families[queue_family].queueFlags & vk::QueueFlagBits::eSparseBinding));
+		                        static_cast<bool>(families[queue_family].queueFlags &
+		                                          vk::QueueFlagBits::eSparseBinding));
 		graphics.sparse_page_table =
-		    supported_features2.features.sparseBinding && supported_features2.features.sparseResidencyBuffer &&
-		    physical_device.getProperties().sparseProperties.residencyNonResidentStrict && queue_family < family_count &&
-		    static_cast<bool>(families[queue_family].queueFlags & vk::QueueFlagBits::eSparseBinding) &&
+		    supported_features2.features.sparseBinding &&
+		    supported_features2.features.sparseResidencyBuffer &&
+		    physical_device.getProperties().sparseProperties.residencyNonResidentStrict &&
+		    queue_family < family_count &&
+		    static_cast<bool>(families[queue_family].queueFlags &
+		                      vk::QueueFlagBits::eSparseBinding) &&
 		    !(sparse_table != nullptr && sparse_table[0] == '0');
 		ChooseZeroPageTable(graphics, physical_device, supported_features2.features);
-		device_features.sparseBinding          = graphics.sparse_textures_enabled || graphics.sparse_page_table || graphics.sparse_buffers;
+		device_features.sparseBinding = graphics.sparse_textures_enabled ||
+		                                graphics.sparse_page_table || graphics.sparse_buffers;
 		device_features.sparseResidencyImage2D = graphics.sparse_textures_enabled;
-		device_features.sparseResidencyBuffer  = graphics.sparse_page_table || graphics.sparse_buffers;
-		device_features.sparseResidencyAliased = graphics.sparse_buffers_aliased || graphics.zero_page_table;
-		// Binds go to a second queue of the family where it has one (as vkd3d-proton binds on its own
-		// submission thread): the GPU thread does not wait for the driver's binds.
-		graphics.sparse_queue_index =
-		    (graphics.sparse_textures_enabled || graphics.sparse_page_table || graphics.sparse_buffers) && families[queue_family].queueCount > 1 ? 1u : 0u;
+		device_features.sparseResidencyBuffer =
+		    graphics.sparse_page_table || graphics.sparse_buffers;
+		device_features.sparseResidencyAliased =
+		    graphics.sparse_buffers_aliased || graphics.zero_page_table;
+		// Binds go to a second queue of the family where it has one (as vkd3d-proton binds on its
+		// own submission thread): the GPU thread does not wait for the driver's binds.
+		graphics.sparse_queue_index  = (graphics.sparse_textures_enabled ||
+		                                graphics.sparse_page_table || graphics.sparse_buffers) &&
+		                                       families[queue_family].queueCount > 1
+		                                   ? 1u
+		                                   : 0u;
 		queue_create_info.queueCount = graphics.sparse_queue_index + 1u;
 		LOGF("Sparse textures: %s, sparse page table: %s, binds on queue %u\n",
-		     graphics.sparse_textures_enabled ? "enabled" : "off", graphics.sparse_page_table ? "enabled" : "off",
-		     graphics.sparse_queue_index);
+		     graphics.sparse_textures_enabled ? "enabled" : "off",
+		     graphics.sparse_page_table ? "enabled" : "off", graphics.sparse_queue_index);
 	}
 	// Occlusion queries reset their queries from the host and count samples exactly where they can.
 	graphics.occlusion_queries_enabled =
@@ -873,10 +911,9 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	LOGF("Vulkan occlusion queries: %s, precise: %s\n",
 	     graphics.occlusion_queries_enabled ? "true" : "false",
 	     graphics.occlusion_query_precise_enabled ? "true" : "false");
-	device_features.shaderInt64 = VK_TRUE;
-	device_features.shaderFloat64 =
-	    supported_features2.features.shaderFloat64 &&
-	    float_controls.shaderSignedZeroInfNanPreserveFloat64;
+	device_features.shaderInt64   = VK_TRUE;
+	device_features.shaderFloat64 = supported_features2.features.shaderFloat64 &&
+	                                float_controls.shaderSignedZeroInfNanPreserveFloat64;
 	// if (device_features.shaderFloat64 && !float_controls.shaderDenormPreserveFloat64) {
 	// 	Log::WriteToConsoleAndLog(
 	// 	    "WARNING: Vulkan device does not guarantee FP64 denormal preservation; "
@@ -901,9 +938,9 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	robustness2.robustImageAccess2  = supported_robustness2.robustImageAccess2;
 	robustness2.nullDescriptor      = VK_TRUE;
 
-	auto features13 = WindowContext::RequiredVulkan13Features();
-	features13.pNext = &robustness2;
-	features13.robustImageAccess   = supported_features13.robustImageAccess;
+	auto features13              = WindowContext::RequiredVulkan13Features();
+	features13.pNext             = &robustness2;
+	features13.robustImageAccess = supported_features13.robustImageAccess;
 	features13.subgroupSizeControl =
 	    graphics.compute_subgroup_size_control_enabled ? VK_TRUE : VK_FALSE;
 	features13.computeFullSubgroups = graphics.compute_full_subgroups_enabled ? VK_TRUE : VK_FALSE;
@@ -920,13 +957,14 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	     "storage alignment=%u\n",
 	     features13.robustImageAccess == VK_TRUE ? "true" : "false",
 	     robustness2.robustImageAccess2 == VK_TRUE ? "true" : "false",
-	     graphics.robust_buffer_access2 ? "true" : "false", graphics.robust_storage_buffer_alignment);
+	     graphics.robust_buffer_access2 ? "true" : "false",
+	     graphics.robust_storage_buffer_alignment);
 
-	vk::DeviceCreateInfo create_info {};
+	vk::DeviceCreateInfo                    create_info {};
 	vk::PhysicalDeviceMeshShaderFeaturesEXT mesh_features {};
-	mesh_features.pNext                 = &features13;
-	mesh_features.meshShader            = graphics.mesh_shader_enabled;
-	mesh_features.taskShader            = graphics.task_shader_enabled;
+	mesh_features.pNext      = &features13;
+	mesh_features.meshShader = graphics.mesh_shader_enabled;
+	mesh_features.taskShader = graphics.task_shader_enabled;
 	feedback_dynamic.pNext =
 	    mesh_extension ? static_cast<void*>(&mesh_features) : static_cast<void*>(&features13);
 	create_info.pNext = graphics.attachment_feedback_loop_enabled
@@ -935,22 +973,22 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	if (graphics.provoking_vertex_last_enabled) {
 		provoking_vertex.pNext = const_cast<void*>(create_info.pNext);
 		provoking_vertex.transformFeedbackPreservesProvokingVertex = VK_FALSE;
-		create_info.pNext = &provoking_vertex;
+		create_info.pNext                                          = &provoking_vertex;
 	}
 	if (graphics.shader_image_int64_atomics_enabled) {
-		image_atomic_int64.pNext = const_cast<void*>(create_info.pNext);
+		image_atomic_int64.pNext                   = const_cast<void*>(create_info.pNext);
 		image_atomic_int64.sparseImageInt64Atomics = VK_FALSE;
-		create_info.pNext = &image_atomic_int64;
+		create_info.pNext                          = &image_atomic_int64;
 	}
 	if (graphics.maintenance8_enabled) {
 		maintenance8.pNext = const_cast<void*>(create_info.pNext);
-		create_info.pNext = &maintenance8;
+		create_info.pNext  = &maintenance8;
 	}
 	if (graphics.block_texel_view_multiple_layers) {
-		maintenance6 = {};
+		maintenance6              = {};
 		maintenance6.maintenance6 = VK_TRUE;
-		maintenance6.pNext = const_cast<void*>(create_info.pNext);
-		create_info.pNext = &maintenance6;
+		maintenance6.pNext        = const_cast<void*>(create_info.pNext);
+		create_info.pNext         = &maintenance6;
 	}
 	vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_features {};
 	if (graphics.graphics_pipeline_library_enabled) {
@@ -963,29 +1001,29 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 		acceleration_structure.accelerationStructure = VK_TRUE;
 		ray_query                                    = {};
 		ray_query.rayQuery                           = VK_TRUE;
-		ray_query.pNext              = &acceleration_structure;
-		acceleration_structure.pNext = const_cast<void*>(create_info.pNext);
-		create_info.pNext            = &ray_query;
+		ray_query.pNext                              = &acceleration_structure;
+		acceleration_structure.pNext                 = const_cast<void*>(create_info.pNext);
+		create_info.pNext                            = &ray_query;
 	}
 	if (cooperative_matrix.cooperativeMatrix) {
-		cooperative_matrix = {};
+		cooperative_matrix                   = {};
 		cooperative_matrix.cooperativeMatrix = VK_TRUE;
 		cooperative_matrix.pNext             = const_cast<void*>(create_info.pNext);
 		create_info.pNext                    = &cooperative_matrix;
 	}
 	if (float8.shaderFloat8) {
-		float8 = {};
+		float8              = {};
 		float8.shaderFloat8 = VK_TRUE;
 		float8.pNext        = const_cast<void*>(create_info.pNext);
 		create_info.pNext   = &float8;
 	}
 	if (graphics.device_clock_period_ps != 0u) {
 		shader_clock.pNext = const_cast<void*>(create_info.pNext);
-		create_info.pNext = &shader_clock;
+		create_info.pNext  = &shader_clock;
 	}
 	if (graphics.conditional_rendering_enabled) {
 		conditional_rendering.pNext = const_cast<void*>(create_info.pNext);
-		create_info.pNext = &conditional_rendering;
+		create_info.pNext           = &conditional_rendering;
 	}
 	// The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates its
 	// PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when a
@@ -994,7 +1032,7 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	extended_dynamic_state.extendedDynamicState = VK_TRUE;
 	if (HasExtension(device_extensions, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)) {
 		extended_dynamic_state.pNext = const_cast<void*>(create_info.pNext);
-		create_info.pNext = &extended_dynamic_state;
+		create_info.pNext            = &extended_dynamic_state;
 	}
 	// Frame generation's swapchain presents and acquires on queues of its own (KYTY_FSR3_FG=1).
 	std::vector<vk::DeviceQueueCreateInfo> queue_infos {queue_create_info};
@@ -1018,10 +1056,11 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics, vk::SurfaceKHR su
 	return device;
 }
 
-// Upstream 8810d3869 builds the Vulkan device from structure chains. This is that construction carrying
-// everything lean's VulkanCreateDevice enables or reads (sparse binding and its second queue, the image heap
-// limits, GPL, maintenance6, memory priority, full subgroups, samplerFilterMinmax, the robust storage alignment),
-// so nothing is missing with KYTY_UPSTREAM_PATHS=8810d3869. Lean's CreateVulkan still picks the extensions.
+// Upstream 8810d3869 builds the Vulkan device from structure chains. This is that construction
+// carrying everything lean's VulkanCreateDevice enables or reads (sparse binding and its second
+// queue, the image heap limits, GPL, maintenance6, memory priority, full subgroups,
+// samplerFilterMinmax, the robust storage alignment), so nothing is missing with
+// KYTY_UPSTREAM_PATHS=8810d3869. Lean's CreateVulkan still picks the extensions.
 static vk::Device VulkanCreateDeviceChains(GraphicContext& graphics, vk::SurfaceKHR surface,
                                            const std::vector<const char*>& device_extensions) {
 	const auto physical_device = graphics.physical_device;
@@ -1031,38 +1070,43 @@ static vk::Device VulkanCreateDeviceChains(GraphicContext& graphics, vk::Surface
 	const auto has = [&](const char* name) { return HasExtension(device_extensions, name); };
 
 	// Optional feature structs stay in the query only with their extension.
-	vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan12Features,
-	                   vk::PhysicalDeviceVulkan13Features, vk::PhysicalDeviceRobustness2FeaturesEXT,
-	                   vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
-	                   vk::PhysicalDeviceMeshShaderFeaturesEXT,
-	                   vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT,
-	                   vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT,
-	                   vk::PhysicalDeviceProvokingVertexFeaturesEXT, vk::PhysicalDeviceMaintenance8FeaturesKHR,
-	                   vk::PhysicalDeviceMaintenance6FeaturesKHR, vk::PhysicalDeviceShaderClockFeaturesKHR,
-	                   vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT,
-	                   vk::PhysicalDeviceConditionalRenderingFeaturesEXT,
-	                   vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT,
-	                   vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
-	                   vk::PhysicalDeviceAccelerationStructureFeaturesKHR, vk::PhysicalDeviceRayQueryFeaturesKHR,
-	                   vk::PhysicalDeviceCooperativeMatrixFeaturesKHR, vk::PhysicalDeviceShaderFloat8FeaturesEXT>
+	vk::StructureChain<
+	    vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan12Features,
+	    vk::PhysicalDeviceVulkan13Features, vk::PhysicalDeviceRobustness2FeaturesEXT,
+	    vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
+	    vk::PhysicalDeviceMeshShaderFeaturesEXT,
+	    vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT,
+	    vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT,
+	    vk::PhysicalDeviceProvokingVertexFeaturesEXT, vk::PhysicalDeviceMaintenance8FeaturesKHR,
+	    vk::PhysicalDeviceMaintenance6FeaturesKHR, vk::PhysicalDeviceShaderClockFeaturesKHR,
+	    vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT,
+	    vk::PhysicalDeviceConditionalRenderingFeaturesEXT,
+	    vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT,
+	    vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
+	    vk::PhysicalDeviceAccelerationStructureFeaturesKHR, vk::PhysicalDeviceRayQueryFeaturesKHR,
+	    vk::PhysicalDeviceCooperativeMatrixFeaturesKHR, vk::PhysicalDeviceShaderFloat8FeaturesEXT>
 	    supported;
-	auto& [supported2, supported12, supported13, supported_robustness2, supported_workgroup, supported_mesh,
-	       feedback_layout, feedback_dynamic, provoking_vertex, maintenance8, maintenance6, shader_clock,
-	       image_atomic_int64, conditional_rendering, supported_gpl, supported_barycentric,
-	       supported_acceleration_structure, supported_ray_query, cooperative_matrix, float8] = supported;
-	const bool workgroup_layout_extension = has(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
-	const bool mesh_extension             = has(VK_EXT_MESH_SHADER_EXTENSION_NAME);
-	const bool feedback_extensions        = has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
-	                                 has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
-	const bool provoking_extension             = has(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
-	const bool maintenance8_extension          = has(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
-	const bool maintenance6_extension          = has(VK_KHR_MAINTENANCE_6_EXTENSION_NAME);
-	const bool shader_clock_extension          = has(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
-	const bool image_atomic_int64_extension    = has(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+	auto& [supported2, supported12, supported13, supported_robustness2, supported_workgroup,
+	       supported_mesh, feedback_layout, feedback_dynamic, provoking_vertex, maintenance8,
+	       maintenance6, shader_clock, image_atomic_int64, conditional_rendering, supported_gpl,
+	       supported_barycentric, supported_acceleration_structure, supported_ray_query,
+	       cooperative_matrix, float8] = supported;
+	const bool workgroup_layout_extension =
+	    has(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
+	const bool mesh_extension = has(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+	const bool feedback_extensions =
+	    has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
+	    has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+	const bool provoking_extension          = has(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+	const bool maintenance8_extension       = has(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+	const bool maintenance6_extension       = has(VK_KHR_MAINTENANCE_6_EXTENSION_NAME);
+	const bool shader_clock_extension       = has(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
+	const bool image_atomic_int64_extension = has(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
 	const bool conditional_rendering_extension = has(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
-	const bool gpl_extension                   = has(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
-	const bool barycentric_extension           = has(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
-	if (!workgroup_layout_extension) supported.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
+	const bool gpl_extension         = has(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+	const bool barycentric_extension = has(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+	if (!workgroup_layout_extension)
+		supported.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
 	if (!mesh_extension) supported.unlink<vk::PhysicalDeviceMeshShaderFeaturesEXT>();
 	if (!feedback_extensions) {
 		supported.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>();
@@ -1072,24 +1116,31 @@ static vk::Device VulkanCreateDeviceChains(GraphicContext& graphics, vk::Surface
 	if (!maintenance8_extension) supported.unlink<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
 	if (!maintenance6_extension) supported.unlink<vk::PhysicalDeviceMaintenance6FeaturesKHR>();
 	if (!shader_clock_extension) supported.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
-	if (!image_atomic_int64_extension) supported.unlink<vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT>();
-	if (!conditional_rendering_extension) supported.unlink<vk::PhysicalDeviceConditionalRenderingFeaturesEXT>();
+	if (!image_atomic_int64_extension)
+		supported.unlink<vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT>();
+	if (!conditional_rendering_extension)
+		supported.unlink<vk::PhysicalDeviceConditionalRenderingFeaturesEXT>();
 	if (!gpl_extension) supported.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
-	if (!barycentric_extension) supported.unlink<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
+	if (!barycentric_extension)
+		supported.unlink<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
 	// Ray queries take all three extensions or none (CreateVulkan adds them with --native-rt).
 	const bool ray_query_extension = has(VK_KHR_RAY_QUERY_EXTENSION_NAME);
 	if (!ray_query_extension) {
 		supported.unlink<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();
 		supported.unlink<vk::PhysicalDeviceRayQueryFeaturesKHR>();
 	}
-	// FSR's ML upscalers (AMD's DLLs) run on cooperative matrices; CreateVulkan adds these with them.
+	// FSR's ML upscalers (AMD's DLLs) run on cooperative matrices; CreateVulkan adds these with
+	// them.
 	const bool fsr = Fsr::Enabled();
-	if (!has(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) supported.unlink<vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>();
-	if (!has(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) supported.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
+	if (!has(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
+		supported.unlink<vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>();
+	if (!has(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME))
+		supported.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
 	physical_device.getFeatures2(&supported2);
 	const bool barycentric_supported =
 	    barycentric_extension && supported_barycentric.fragmentShaderBarycentric == VK_TRUE;
-	const bool ray_query_enabled = ray_query_extension && supported_acceleration_structure.accelerationStructure &&
+	const bool ray_query_enabled = ray_query_extension &&
+	                               supported_acceleration_structure.accelerationStructure &&
 	                               supported_ray_query.rayQuery;
 	LOGF("Vulkan ray query: %s\n", ray_query_enabled ? "true" : "false");
 	if (!barycentric_supported) {
@@ -1109,46 +1160,54 @@ static vk::Device VulkanCreateDeviceChains(GraphicContext& graphics, vk::Surface
 		constexpr uint32_t HeapImages = 12u * 65536u;
 		// And the game's sampler heap, a float and an integer sampler a record.
 		constexpr uint32_t HeapSamplers = 2u * 256u;
-		vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan12Properties> heap_chain;
+		vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan12Properties>
+		    heap_chain;
 		physical_device.getProperties2(&heap_chain.get<vk::PhysicalDeviceProperties2>());
 		const auto& properties12 = heap_chain.get<vk::PhysicalDeviceVulkan12Properties>();
 		graphics.guest_image_heap_enabled =
-		    supported12.descriptorBindingSampledImageUpdateAfterBind && supported12.descriptorBindingPartiallyBound &&
+		    supported12.descriptorBindingSampledImageUpdateAfterBind &&
+		    supported12.descriptorBindingPartiallyBound &&
 		    supported12.descriptorBindingUpdateUnusedWhilePending &&
 		    properties12.maxDescriptorSetUpdateAfterBindSampledImages >= HeapImages &&
 		    properties12.maxPerStageDescriptorUpdateAfterBindSampledImages >= HeapImages &&
 		    properties12.maxPerStageUpdateAfterBindResources >= HeapImages + 1u &&
-		    properties12.maxUpdateAfterBindDescriptorsInAllPools >= HeapImages + 1u + HeapSamplers &&
+		    properties12.maxUpdateAfterBindDescriptorsInAllPools >=
+		        HeapImages + 1u + HeapSamplers &&
 		    properties12.maxDescriptorSetUpdateAfterBindSamplers >= HeapSamplers &&
 		    properties12.maxPerStageDescriptorUpdateAfterBindSamplers >= HeapSamplers;
 		// KYTY_IMAGE_HEAP=0 leaves the heap off: upstream's per-draw descriptor tables.
 		if (const char* off = std::getenv("KYTY_IMAGE_HEAP"); off != nullptr && off[0] == '0') {
 			graphics.guest_image_heap_enabled = false;
 		}
-		LOGF("Image heap: %s\n", graphics.guest_image_heap_enabled ? "enabled" : "unavailable on this device");
+		LOGF("Image heap: %s\n",
+		     graphics.guest_image_heap_enabled ? "enabled" : "unavailable on this device");
 	}
 	const auto workgroup_memory_explicit_layout =
-	    workgroup_layout_extension ? supported_workgroup.workgroupMemoryExplicitLayout : vk::Bool32 {VK_FALSE};
+	    workgroup_layout_extension ? supported_workgroup.workgroupMemoryExplicitLayout
+	                               : vk::Bool32 {VK_FALSE};
 	if (!features12.shaderSharedInt64Atomics || !workgroup_memory_explicit_layout) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "WARNING: Native 64-bit LDS atomics are unavailable: shaderSharedInt64Atomics={}, "
 		    "workgroupMemoryExplicitLayout={}. Continuing with the selected Vulkan device.\n",
-		    features12.shaderSharedInt64Atomics != VK_FALSE, workgroup_memory_explicit_layout != VK_FALSE));
+		    features12.shaderSharedInt64Atomics != VK_FALSE,
+		    workgroup_memory_explicit_layout != VK_FALSE));
 	}
 	graphics.mesh_shader_enabled = mesh_extension && supported_mesh.meshShader;
 	// Upstream abc509d33: indirect mesh draws launch their records' groups from a task shader.
-	graphics.task_shader_enabled =
-	    graphics.mesh_shader_enabled && supported_mesh.taskShader && KYTY_UPSTREAM_PATH("abc509d33");
+	graphics.task_shader_enabled = graphics.mesh_shader_enabled && supported_mesh.taskShader &&
+	                               KYTY_UPSTREAM_PATH("abc509d33");
 
-	vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceRobustness2PropertiesEXT,
-	                   vk::PhysicalDeviceFloatControlsProperties, vk::PhysicalDeviceVulkan11Properties,
-	                   vk::PhysicalDeviceSubgroupSizeControlProperties, vk::PhysicalDeviceMeshShaderPropertiesEXT,
-	                   vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT,
-	                   vk::PhysicalDeviceMaintenance6PropertiesKHR>
+	vk::StructureChain<
+	    vk::PhysicalDeviceProperties2, vk::PhysicalDeviceRobustness2PropertiesEXT,
+	    vk::PhysicalDeviceFloatControlsProperties, vk::PhysicalDeviceVulkan11Properties,
+	    vk::PhysicalDeviceSubgroupSizeControlProperties, vk::PhysicalDeviceMeshShaderPropertiesEXT,
+	    vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT,
+	    vk::PhysicalDeviceMaintenance6PropertiesKHR>
 	    properties;
 	auto& [properties2, robustness2_properties, float_controls, properties11, subgroup_size_control,
 	       mesh_properties, gpl_properties, maintenance6_properties] = properties;
-	if (!graphics.mesh_shader_enabled) properties.unlink<vk::PhysicalDeviceMeshShaderPropertiesEXT>();
+	if (!graphics.mesh_shader_enabled)
+		properties.unlink<vk::PhysicalDeviceMeshShaderPropertiesEXT>();
 	if (!gpl_extension) properties.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT>();
 	if (!maintenance6_extension) properties.unlink<vk::PhysicalDeviceMaintenance6PropertiesKHR>();
 	physical_device.getProperties2(&properties2);
@@ -1157,16 +1216,20 @@ static vk::Device VulkanCreateDeviceChains(GraphicContext& graphics, vk::Surface
 		graphics.mesh_shader_properties.pNext = nullptr;
 	}
 	// Enabled for this property only: without it, a cube's uncompressed alias views break the spec.
-	graphics.block_texel_view_multiple_layers = maintenance6_extension && maintenance6.maintenance6 &&
-	                                            maintenance6_properties.blockTexelViewCompatibleMultipleLayers;
-	graphics.robust_storage_buffer_alignment = static_cast<uint32_t>(
-	    std::max(robustness2_properties.robustStorageBufferAccessSizeAlignment, vk::DeviceSize {1}));
-	graphics.graphics_pipeline_library_enabled =
-	    gpl_extension && supported_gpl.graphicsPipelineLibrary && gpl_properties.graphicsPipelineLibraryFastLinking;
+	graphics.block_texel_view_multiple_layers =
+	    maintenance6_extension && maintenance6.maintenance6 &&
+	    maintenance6_properties.blockTexelViewCompatibleMultipleLayers;
+	graphics.robust_storage_buffer_alignment   = static_cast<uint32_t>(std::max(
+	    robustness2_properties.robustStorageBufferAccessSizeAlignment, vk::DeviceSize {1}));
+	graphics.graphics_pipeline_library_enabled = gpl_extension &&
+	                                             supported_gpl.graphicsPipelineLibrary &&
+	                                             gpl_properties.graphicsPipelineLibraryFastLinking;
 	if (gpl_extension) {
-		LOGF("Vulkan graphics pipeline library: %s\n", graphics.graphics_pipeline_library_enabled ? "on" : "no fast linking");
+		LOGF("Vulkan graphics pipeline library: %s\n",
+		     graphics.graphics_pipeline_library_enabled ? "on" : "no fast linking");
 	}
-	EXIT_NOT_IMPLEMENTED(!(properties11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote));
+	EXIT_NOT_IMPLEMENTED(
+	    !(properties11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote));
 
 	graphics.subgroup_size                 = properties11.subgroupSize;
 	graphics.min_subgroup_size             = subgroup_size_control.minSubgroupSize;
@@ -1176,9 +1239,10 @@ static vk::Device VulkanCreateDeviceChains(GraphicContext& graphics, vk::Surface
 	    supported13.subgroupSizeControl == VK_TRUE &&
 	    (graphics.required_subgroup_size_stages & vk::ShaderStageFlagBits::eCompute) &&
 	    subgroup_size_control.minSubgroupSize <= 64 && subgroup_size_control.maxSubgroupSize >= 64;
-	graphics.compute_full_subgroups_enabled = supported13.computeFullSubgroups == VK_TRUE &&
-	                                          graphics.min_subgroup_size == graphics.subgroup_size &&
-	                                          graphics.max_subgroup_size == graphics.subgroup_size;
+	graphics.compute_full_subgroups_enabled =
+	    supported13.computeFullSubgroups == VK_TRUE &&
+	    graphics.min_subgroup_size == graphics.subgroup_size &&
+	    graphics.max_subgroup_size == graphics.subgroup_size;
 	LOGF("Vulkan subgroup: default=%u min=%u max=%u stages=0x%08x size_control=%s wave64=%s "
 	     "full_subgroups=%s\n",
 	     graphics.subgroup_size, graphics.min_subgroup_size, graphics.max_subgroup_size,
@@ -1186,22 +1250,26 @@ static vk::Device VulkanCreateDeviceChains(GraphicContext& graphics, vk::Surface
 	     graphics.compute_subgroup_size_control_enabled ? "true" : "false",
 	     graphics.SupportsComputeWave64() ? "true" : "false",
 	     graphics.compute_full_subgroups_enabled ? "true" : "false");
-	graphics.provoking_vertex_last_enabled = provoking_extension && provoking_vertex.provokingVertexLast;
-	graphics.attachment_feedback_loop_enabled = feedback_extensions && feedback_layout.attachmentFeedbackLoopLayout &&
+	graphics.provoking_vertex_last_enabled =
+	    provoking_extension && provoking_vertex.provokingVertexLast;
+	graphics.attachment_feedback_loop_enabled = feedback_extensions &&
+	                                            feedback_layout.attachmentFeedbackLoopLayout &&
 	                                            feedback_dynamic.attachmentFeedbackLoopDynamicState;
-	graphics.maintenance8_enabled = maintenance8_extension && maintenance8.maintenance8;
-	graphics.r8_srgb_views        = graphics.SamplesFiltered(vk::Format::eR8Srgb);
-	graphics.r8g8_srgb_views      = graphics.SamplesFiltered(vk::Format::eR8G8Srgb);
+	graphics.maintenance8_enabled             = maintenance8_extension && maintenance8.maintenance8;
+	graphics.r8_srgb_views                    = graphics.SamplesFiltered(vk::Format::eR8Srgb);
+	graphics.r8g8_srgb_views                  = graphics.SamplesFiltered(vk::Format::eR8G8Srgb);
 	// The device clock ticks at timestampPeriod nanoseconds.
 	if (shader_clock_extension && shader_clock.shaderDeviceClock) {
 		graphics.device_clock_period_ps = static_cast<uint32_t>(
 		    std::lround(graphics.physical_device_properties.limits.timestampPeriod * 1000.0f));
 	}
-	graphics.conditional_rendering_enabled = conditional_rendering_extension && conditional_rendering.conditionalRendering;
+	graphics.conditional_rendering_enabled =
+	    conditional_rendering_extension && conditional_rendering.conditionalRendering;
 	LOGF("Vulkan maintenance8 support: %s\n", graphics.maintenance8_enabled ? "true" : "false");
 	LOGF("Vulkan block texel views of several layers (maintenance6): %s\n",
 	     graphics.block_texel_view_multiple_layers ? "true" : "false");
-	LOGF("Vulkan depth feedback support: %s\n", graphics.attachment_feedback_loop_enabled ? "true" : "false");
+	LOGF("Vulkan depth feedback support: %s\n",
+	     graphics.attachment_feedback_loop_enabled ? "true" : "false");
 	if (graphics.mesh_shader_enabled) {
 		LOGF("Vulkan MeshEXT: invocations=%u vertices=%u primitives=%u shared=%u\n",
 		     graphics.mesh_shader_properties.maxMeshWorkGroupInvocations,
@@ -1221,68 +1289,81 @@ static vk::Device VulkanCreateDeviceChains(GraphicContext& graphics, vk::Surface
 	device_features.depthClamp  = VK_TRUE;
 #endif
 	device_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
-	device_features.shaderStorageImageMultisample        = supported2.features.shaderStorageImageMultisample;
-	device_features.shaderImageGatherExtended            = VK_TRUE;
-	device_features.shaderResourceMinLod                 = VK_TRUE;
-	device_features.independentBlend                     = VK_TRUE;
-	device_features.dualSrcBlend                         = VK_TRUE;
-	device_features.tessellationShader                   = VK_TRUE;
-	device_features.drawIndirectFirstInstance            = VK_TRUE;
-	device_features.multiDrawIndirect                    = VK_TRUE;
-	device_features.sampleRateShading                    = VK_TRUE;
-	device_features.depthBiasClamp                       = VK_TRUE;
-	device_features.shaderClipDistance                   = VK_TRUE;
-	device_features.shaderCullDistance                   = VK_TRUE;
-	device_features.largePoints                          = VK_TRUE;
-	device_features.multiViewport                        = VK_TRUE;
-	device_features.fillModeNonSolid                     = VK_TRUE;
-	device_features.vertexPipelineStoresAndAtomics       = VK_TRUE;
+	device_features.shaderStorageImageMultisample =
+	    supported2.features.shaderStorageImageMultisample;
+	device_features.shaderImageGatherExtended      = VK_TRUE;
+	device_features.shaderResourceMinLod           = VK_TRUE;
+	device_features.independentBlend               = VK_TRUE;
+	device_features.dualSrcBlend                   = VK_TRUE;
+	device_features.tessellationShader             = VK_TRUE;
+	device_features.drawIndirectFirstInstance      = VK_TRUE;
+	device_features.multiDrawIndirect              = VK_TRUE;
+	device_features.sampleRateShading              = VK_TRUE;
+	device_features.depthBiasClamp                 = VK_TRUE;
+	device_features.shaderClipDistance             = VK_TRUE;
+	device_features.shaderCullDistance             = VK_TRUE;
+	device_features.largePoints                    = VK_TRUE;
+	device_features.multiViewport                  = VK_TRUE;
+	device_features.fillModeNonSolid               = VK_TRUE;
+	device_features.vertexPipelineStoresAndAtomics = VK_TRUE;
 	// Storage image sample counts beyond 1x require the feature.
 	if (!device_features.shaderStorageImageMultisample) {
-		graphics.physical_device_properties.limits.storageImageSampleCounts = vk::SampleCountFlagBits::e1;
+		graphics.physical_device_properties.limits.storageImageSampleCounts =
+		    vk::SampleCountFlagBits::e1;
 	}
 	graphics.sample_rate_shading_enabled = true;
 	{
-		// As lean's VulkanCreateDevice: sparse textures and the sparse page table, binds on a second queue.
+		// As lean's VulkanCreateDevice: sparse textures and the sparse page table, binds on a
+		// second queue.
 		uint32_t family_count = 0;
 		physical_device.getQueueFamilyProperties(&family_count, nullptr);
 		std::vector<vk::QueueFamilyProperties> families(family_count);
 		physical_device.getQueueFamilyProperties(&family_count, families.data());
-		const char* sparse = std::getenv("KYTY_TEXTURE_SPARSE");
-		graphics.sparse_textures_enabled =
-		    supported2.features.sparseBinding && supported2.features.sparseResidencyImage2D &&
-		    queue_family < family_count &&
-		    static_cast<bool>(families[queue_family].queueFlags & vk::QueueFlagBits::eSparseBinding) &&
-		    !(sparse != nullptr && sparse[0] == '0');
-		const char* sparse_table = std::getenv("KYTY_SPARSE_PAGE_TABLE");
+		const char* sparse               = std::getenv("KYTY_TEXTURE_SPARSE");
+		graphics.sparse_textures_enabled = supported2.features.sparseBinding &&
+		                                   supported2.features.sparseResidencyImage2D &&
+		                                   queue_family < family_count &&
+		                                   static_cast<bool>(families[queue_family].queueFlags &
+		                                                     vk::QueueFlagBits::eSparseBinding) &&
+		                                   !(sparse != nullptr && sparse[0] == '0');
+		const char* sparse_table         = std::getenv("KYTY_SPARSE_PAGE_TABLE");
 		ChooseSparseBuffers(graphics, physical_device, supported2.features,
 		                    queue_family < family_count &&
-		                        static_cast<bool>(families[queue_family].queueFlags & vk::QueueFlagBits::eSparseBinding));
+		                        static_cast<bool>(families[queue_family].queueFlags &
+		                                          vk::QueueFlagBits::eSparseBinding));
 		graphics.sparse_page_table =
 		    supported2.features.sparseBinding && supported2.features.sparseResidencyBuffer &&
-		    physical_device.getProperties().sparseProperties.residencyNonResidentStrict && queue_family < family_count &&
-		    static_cast<bool>(families[queue_family].queueFlags & vk::QueueFlagBits::eSparseBinding) &&
+		    physical_device.getProperties().sparseProperties.residencyNonResidentStrict &&
+		    queue_family < family_count &&
+		    static_cast<bool>(families[queue_family].queueFlags &
+		                      vk::QueueFlagBits::eSparseBinding) &&
 		    !(sparse_table != nullptr && sparse_table[0] == '0');
 		ChooseZeroPageTable(graphics, physical_device, supported2.features);
-		device_features.sparseBinding          = graphics.sparse_textures_enabled || graphics.sparse_page_table || graphics.sparse_buffers;
+		device_features.sparseBinding = graphics.sparse_textures_enabled ||
+		                                graphics.sparse_page_table || graphics.sparse_buffers;
 		device_features.sparseResidencyImage2D = graphics.sparse_textures_enabled;
-		device_features.sparseResidencyBuffer  = graphics.sparse_page_table || graphics.sparse_buffers;
-		device_features.sparseResidencyAliased = graphics.sparse_buffers_aliased || graphics.zero_page_table;
-		graphics.sparse_queue_index =
-		    (graphics.sparse_textures_enabled || graphics.sparse_page_table || graphics.sparse_buffers) && families[queue_family].queueCount > 1
-		        ? 1u
-		        : 0u;
+		device_features.sparseResidencyBuffer =
+		    graphics.sparse_page_table || graphics.sparse_buffers;
+		device_features.sparseResidencyAliased =
+		    graphics.sparse_buffers_aliased || graphics.zero_page_table;
+		graphics.sparse_queue_index = (graphics.sparse_textures_enabled ||
+		                               graphics.sparse_page_table || graphics.sparse_buffers) &&
+		                                      families[queue_family].queueCount > 1
+		                                  ? 1u
+		                                  : 0u;
 		LOGF("Sparse textures: %s, sparse page table: %s, binds on queue %u\n",
-		     graphics.sparse_textures_enabled ? "enabled" : "off", graphics.sparse_page_table ? "enabled" : "off",
-		     graphics.sparse_queue_index);
+		     graphics.sparse_textures_enabled ? "enabled" : "off",
+		     graphics.sparse_page_table ? "enabled" : "off", graphics.sparse_queue_index);
 	}
 	// Occlusion queries reset their queries from the host and count samples exactly where they can.
-	graphics.occlusion_queries_enabled = Config::OcclusionQueriesEnabled() && supported12.hostQueryReset;
+	graphics.occlusion_queries_enabled =
+	    Config::OcclusionQueriesEnabled() && supported12.hostQueryReset;
 	graphics.occlusion_query_precise_enabled =
 	    graphics.occlusion_queries_enabled && supported2.features.occlusionQueryPrecise;
 	features12.hostQueryReset             = graphics.occlusion_queries_enabled;
 	device_features.occlusionQueryPrecise = graphics.occlusion_query_precise_enabled;
-	LOGF("Vulkan occlusion queries: %s, precise: %s\n", graphics.occlusion_queries_enabled ? "true" : "false",
+	LOGF("Vulkan occlusion queries: %s, precise: %s\n",
+	     graphics.occlusion_queries_enabled ? "true" : "false",
 	     graphics.occlusion_query_precise_enabled ? "true" : "false");
 	device_features.shaderInt64 = VK_TRUE;
 	device_features.shaderFloat64 =
@@ -1294,9 +1375,10 @@ static vk::Device VulkanCreateDeviceChains(GraphicContext& graphics, vk::Surface
 	robustness2.nullDescriptor      = VK_TRUE;
 	graphics.robust_buffer_access2  = robustness2.robustBufferAccess2 == VK_TRUE;
 
-	auto features13                 = WindowContext::RequiredVulkan13Features();
-	features13.robustImageAccess    = supported13.robustImageAccess;
-	features13.subgroupSizeControl  = graphics.compute_subgroup_size_control_enabled ? VK_TRUE : VK_FALSE;
+	auto features13              = WindowContext::RequiredVulkan13Features();
+	features13.robustImageAccess = supported13.robustImageAccess;
+	features13.subgroupSizeControl =
+	    graphics.compute_subgroup_size_control_enabled ? VK_TRUE : VK_FALSE;
 	features13.computeFullSubgroups = graphics.compute_full_subgroups_enabled ? VK_TRUE : VK_FALSE;
 	if (fsr) {
 		device_features.shaderInt16            = supported2.features.shaderInt16;
@@ -1310,7 +1392,8 @@ static vk::Device VulkanCreateDeviceChains(GraphicContext& graphics, vk::Surface
 	     "storage alignment=%u\n",
 	     features13.robustImageAccess == VK_TRUE ? "true" : "false",
 	     robustness2.robustImageAccess2 == VK_TRUE ? "true" : "false",
-	     graphics.robust_buffer_access2 ? "true" : "false", graphics.robust_storage_buffer_alignment);
+	     graphics.robust_buffer_access2 ? "true" : "false",
+	     graphics.robust_storage_buffer_alignment);
 
 	const std::array<float, 2> queue_priority {1.0f, 1.0f};
 	vk::DeviceQueueCreateInfo  queue_create_info {};
@@ -1346,65 +1429,72 @@ static vk::Device VulkanCreateDeviceChains(GraphicContext& graphics, vk::Surface
 	depth_clip_enable.depthClipEnable = VK_TRUE;
 	vk::PhysicalDeviceColorWriteEnableFeaturesEXT color_write {};
 	color_write.colorWriteEnable = VK_TRUE;
-	// The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates its PS epilog cache
-	// only when this EXT feature is enabled and crashes in vkCmdDraw when a depth- or stencil-writing fragment
-	// shader needs an epilog.
+	// The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates its
+	// PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when a depth-
+	// or stencil-writing fragment shader needs an epilog.
 	vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT extended_dynamic_state {};
-	extended_dynamic_state.extendedDynamicState = VK_TRUE;
+	extended_dynamic_state.extendedDynamicState                = VK_TRUE;
 	provoking_vertex.transformFeedbackPreservesProvokingVertex = VK_FALSE;
 	image_atomic_int64.sparseImageInt64Atomics                 = VK_FALSE;
 
-	vk::StructureChain create {create_info,
-	                           WindowContext::RequiredVulkan11Features(),
-	                           features12,
-	                           features13,
-	                           robustness2,
-	                           depth_clip_control,
-	                           image_view_min_lod,
-	                           depth_clip_enable,
-	                           color_write,
-	                           workgroup_layout,
-	                           barycentric,
-	                           mesh_features,
-	                           feedback_layout,
-	                           feedback_dynamic,
-	                           provoking_vertex,
-	                           image_atomic_int64,
-	                           maintenance8,
-	                           maintenance6_features,
-	                           gpl_features,
-	                           shader_clock,
-	                           conditional_rendering,
-	                           extended_dynamic_state,
-	                           vk::PhysicalDeviceAccelerationStructureFeaturesKHR {.accelerationStructure = VK_TRUE},
-	                           vk::PhysicalDeviceRayQueryFeaturesKHR {.rayQuery = VK_TRUE},
-	                           cooperative_matrix,
-	                           float8};
-	if (!workgroup_layout_extension) create.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
+	vk::StructureChain create {
+	    create_info,
+	    WindowContext::RequiredVulkan11Features(),
+	    features12,
+	    features13,
+	    robustness2,
+	    depth_clip_control,
+	    image_view_min_lod,
+	    depth_clip_enable,
+	    color_write,
+	    workgroup_layout,
+	    barycentric,
+	    mesh_features,
+	    feedback_layout,
+	    feedback_dynamic,
+	    provoking_vertex,
+	    image_atomic_int64,
+	    maintenance8,
+	    maintenance6_features,
+	    gpl_features,
+	    shader_clock,
+	    conditional_rendering,
+	    extended_dynamic_state,
+	    vk::PhysicalDeviceAccelerationStructureFeaturesKHR {.accelerationStructure = VK_TRUE},
+	    vk::PhysicalDeviceRayQueryFeaturesKHR {.rayQuery = VK_TRUE},
+	    cooperative_matrix,
+	    float8};
+	if (!workgroup_layout_extension)
+		create.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
 #if defined(__APPLE__)
 	// MoltenVK lacks these extensions (see CreateVulkan).
 	create.unlink<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>();
 	create.unlink<vk::PhysicalDeviceColorWriteEnableFeaturesEXT>();
 	create.unlink<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
 #else
-	if (!barycentric_supported) create.unlink<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
+	if (!barycentric_supported)
+		create.unlink<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
 #endif
 	if (!graphics.mesh_shader_enabled) create.unlink<vk::PhysicalDeviceMeshShaderFeaturesEXT>();
 	if (!graphics.attachment_feedback_loop_enabled) {
 		create.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>();
 		create.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT>();
 	}
-	if (!graphics.provoking_vertex_last_enabled) create.unlink<vk::PhysicalDeviceProvokingVertexFeaturesEXT>();
+	if (!graphics.provoking_vertex_last_enabled)
+		create.unlink<vk::PhysicalDeviceProvokingVertexFeaturesEXT>();
 	if (!graphics.shader_image_int64_atomics_enabled) {
 		create.unlink<vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT>();
 	}
 	if (!graphics.maintenance8_enabled) create.unlink<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
-	if (!graphics.block_texel_view_multiple_layers) create.unlink<vk::PhysicalDeviceMaintenance6FeaturesKHR>();
+	if (!graphics.block_texel_view_multiple_layers)
+		create.unlink<vk::PhysicalDeviceMaintenance6FeaturesKHR>();
 	if (!graphics.graphics_pipeline_library_enabled) {
 		create.unlink<vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
 	}
-	if (graphics.device_clock_period_ps == 0u) create.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
-	if (!graphics.conditional_rendering_enabled) create.unlink<vk::PhysicalDeviceConditionalRenderingFeaturesEXT>();
+	if (graphics.device_clock_period_ps == 0u)
+		create.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
+	if (!graphics.conditional_rendering_enabled)
+		create.unlink<vk::PhysicalDeviceConditionalRenderingFeaturesEXT>();
 	if (!has(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)) {
 		create.unlink<vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT>();
 	}
@@ -1654,8 +1744,8 @@ void WindowContext::CreateVulkan() {
 	}
 
 	vk::ValidationFeaturesEXT validation_features {};
-	validation_features.enabledValidationFeatureCount  = enabled_features_count;
-	validation_features.pEnabledValidationFeatures     = enabled_features;
+	validation_features.enabledValidationFeatureCount = enabled_features_count;
+	validation_features.pEnabledValidationFeatures    = enabled_features;
 
 	vk::DebugUtilsMessengerCreateInfoEXT dbg_create_info {};
 	dbg_create_info.pNext           = &validation_features;
@@ -1669,7 +1759,7 @@ void WindowContext::CreateVulkan() {
 	dbg_create_info.pfnUserCallback = VulkanDebugMessengerCallback;
 
 	vk::InstanceCreateInfo inst_info {};
-	inst_info.pNext                   = (r.enable_validation_layers ? &dbg_create_info : nullptr);
+	inst_info.pNext = (r.enable_validation_layers ? &dbg_create_info : nullptr);
 #if defined(__APPLE__)
 	// MoltenVK requires VK_KHR_portability_enumeration + flag to surface
 	// portability devices. Without this, enumeratePhysicalDevices hides the
@@ -1716,9 +1806,9 @@ void WindowContext::CreateVulkan() {
 	surface = native_surface;
 
 	std::vector<const char*> device_extensions = {
-	    VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
+	    VK_KHR_SWAPCHAIN_EXTENSION_NAME,          VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
 	    VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
-	    VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, "VK_KHR_maintenance1"};
+	    VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,       "VK_KHR_maintenance1"};
 
 #if defined(__APPLE__)
 	// MoltenVK lacks VK_EXT_depth_clip_enable and VK_EXT_color_write_enable; the renderer
@@ -1734,7 +1824,7 @@ void WindowContext::CreateVulkan() {
 		device_extensions.push_back(VK_KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION_NAME);
 	}
 
-	size_t      dlss_extensions_from = device_extensions.size(); // where Dlss::AppendExtensions starts
+	size_t dlss_extensions_from = device_extensions.size(); // where Dlss::AppendExtensions starts
 	std::string rejected_devices;
 	VulkanFindPhysicalDevice(graphic_ctx.instance, surface, device_extensions,
 	                         graphic_ctx.physical_device, graphic_ctx.queue_family,
@@ -1750,8 +1840,9 @@ void WindowContext::CreateVulkan() {
 	graphic_ctx.physical_device.getProperties2(&physical_device_properties);
 	graphic_ctx.physical_device_properties = physical_device_properties.properties;
 	// NVIDIA reloads coherent loads without a barrier; AMD's drivers need one (SpirvEmitter.h).
-	ShaderRecompiler::Spirv::SetCoherentLoadAcquire(graphic_ctx.physical_device_properties.vendorID != 0x10deu);
-	graphic_ctx.max_push_descriptors       = push_descriptor_properties.maxPushDescriptors;
+	ShaderRecompiler::Spirv::SetCoherentLoadAcquire(
+	    graphic_ctx.physical_device_properties.vendorID != 0x10deu);
+	graphic_ctx.max_push_descriptors = push_descriptor_properties.maxPushDescriptors;
 	graphic_ctx.physical_device.getMemoryProperties(&graphic_ctx.physical_device_memory_properties);
 	const auto& device_properties = graphic_ctx.GetPhysicalDeviceProperties();
 
@@ -1759,10 +1850,10 @@ void WindowContext::CreateVulkan() {
 
 	const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info {
 	    .format = vk::Format::eBc1RgbaUnormBlock,
-	    .type = vk::ImageType::e2D,
+	    .type   = vk::ImageType::e2D,
 	    .tiling = vk::ImageTiling::eOptimal,
-	    .usage = vk::ImageUsageFlagBits::eSampled,
-	    .flags = vk::ImageCreateFlagBits::eBlockTexelViewCompatible,
+	    .usage  = vk::ImageUsageFlagBits::eSampled,
+	    .flags  = vk::ImageCreateFlagBits::eBlockTexelViewCompatible,
 	};
 	const auto block_texel_view_props =
 	    graphic_ctx.physical_device.getImageFormatProperties2(block_texel_view_info);
@@ -1781,33 +1872,36 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 			graphic_ctx.memory_budget_ext_enabled = true;
 		}
-		for (const auto* extension: {VK_KHR_MAINTENANCE_8_EXTENSION_NAME,
-		                             VK_KHR_MAINTENANCE_6_EXTENSION_NAME,
-		                             VK_KHR_SHADER_CLOCK_EXTENSION_NAME,
-		                             VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME,
-		                             VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,
-		                             VK_EXT_MESH_SHADER_EXTENSION_NAME,
-		                             VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
-		                             VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME,
-		                             VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
-		                             VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
-		                             VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
-		                             VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME}) {
+		for (const auto* extension:
+		     {VK_KHR_MAINTENANCE_8_EXTENSION_NAME, VK_KHR_MAINTENANCE_6_EXTENSION_NAME,
+		      VK_KHR_SHADER_CLOCK_EXTENSION_NAME, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME,
+		      VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, VK_EXT_MESH_SHADER_EXTENSION_NAME,
+		      VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
+		      VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME,
+		      VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
+		      VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
+		      VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
+		      VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME}) {
 			if (HasExtension(available_extensions, extension)) {
 				device_extensions.push_back(extension);
 			}
 		}
-		// KYTY_GPL=1: graphics pipelines from libraries (pipelineCache.cpp); off by default until proven.
+		// KYTY_GPL=1: graphics pipelines from libraries (pipelineCache.cpp); off by default until
+		// proven.
 		if (const char* gpl = std::getenv("KYTY_GPL");
-		    gpl != nullptr && gpl[0] != '0' && HasExtension(available_extensions, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+		    gpl != nullptr && gpl[0] != '0' &&
+		    HasExtension(available_extensions, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
 		    HasExtension(available_extensions, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
 			device_extensions.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 		}
-		if (HasExtension(available_extensions, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
-		    HasExtension(available_extensions, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME)) {
+		if (HasExtension(available_extensions,
+		                 VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
+		    HasExtension(available_extensions,
+		                 VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
-			device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+			device_extensions.push_back(
+			    VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
 		}
 		// Ray queries take all three extensions or none (--native-rt).
 		if (Config::NativeRtEnabled() &&
@@ -1820,7 +1914,8 @@ void WindowContext::CreateVulkan() {
 		}
 		// FSR's ML upscalers (AMD's DLLs, --fsr-folder) run on cooperative matrices.
 		if (Fsr::Enabled()) {
-			for (const auto* extension: {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME}) {
+			for (const auto* extension:
+			     {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME}) {
 				if (HasExtension(available_extensions, extension)) {
 					device_extensions.push_back(extension);
 				}
@@ -1832,14 +1927,18 @@ void WindowContext::CreateVulkan() {
 	}
 
 	const auto create_device = [&] {
-		return KYTY_UPSTREAM_PATH("8810d3869") ? VulkanCreateDeviceChains(graphic_ctx, surface, device_extensions)
-		                                       : VulkanCreateDevice(graphic_ctx, surface, device_extensions);
+		return KYTY_UPSTREAM_PATH("8810d3869")
+		           ? VulkanCreateDeviceChains(graphic_ctx, surface, device_extensions)
+		           : VulkanCreateDevice(graphic_ctx, surface, device_extensions);
 	};
-	LibKernel::Memory::ReleaseDriverAddressRoom(); // NGX's CUDA side reserves its arena there as the device is made
+	LibKernel::Memory::ReleaseDriverAddressRoom(); // NGX's CUDA side reserves its arena there as
+	                                               // the device is made
 	graphic_ctx.device = create_device();
 	if (graphic_ctx.device == nullptr && device_extensions.size() > dlss_extensions_from) {
-		// NVIDIA's driver has refused a valid device with NGX's extensions inside the emulator (2026-11-11, 5090).
-		printf("DLSS: the Vulkan device refused NGX's extensions; DLSS is off, PSSR upscales linearly\n");
+		// NVIDIA's driver has refused a valid device with NGX's extensions inside the emulator
+		// (2026-11-11, 5090).
+		printf("DLSS: the Vulkan device refused NGX's extensions; DLSS is off, PSSR upscales "
+		       "linearly\n");
 		device_extensions.resize(dlss_extensions_from);
 		Dlss::Shutdown();
 		graphic_ctx.device = create_device();
@@ -1851,7 +1950,8 @@ void WindowContext::CreateVulkan() {
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
 	if (graphic_ctx.sparse_queue_index != 0u) {
-		graphic_ctx.device.getQueue(graphic_ctx.queue_family, graphic_ctx.sparse_queue_index, &graphic_ctx.sparse_queue);
+		graphic_ctx.device.getQueue(graphic_ctx.queue_family, graphic_ctx.sparse_queue_index,
+		                            &graphic_ctx.sparse_queue);
 	}
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);

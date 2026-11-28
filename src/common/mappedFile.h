@@ -8,8 +8,8 @@
 
 namespace Common {
 
-// A new file of a fixed size, written through a shared mapping. Its pages belong to the file, so they are not charged
-// to the commit limit as the same bytes on the heap would be.
+// A new file of a fixed size, written through a shared mapping. Its pages belong to the file, so
+// they are not charged to the commit limit as the same bytes on the heap would be.
 class MappedFile final {
 public:
 	MappedFile() = default;
@@ -18,7 +18,8 @@ public:
 
 	// Creates or replaces the file with size bytes and maps it. An open file is closed empty first.
 	bool Create(const std::filesystem::path& name, uint64_t size);
-	// Flushes, unmaps, cuts the file to final_size bytes and closes it. False when not open or when a step failed.
+	// Flushes, unmaps, cuts the file to final_size bytes and closes it. False when not open or when
+	// a step failed.
 	bool Close(uint64_t final_size);
 
 	[[nodiscard]] uint8_t* Data() const { return m_data; }

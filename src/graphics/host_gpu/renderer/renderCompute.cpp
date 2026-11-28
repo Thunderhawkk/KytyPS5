@@ -1,5 +1,4 @@
 #include "common/assert.h"
-#include "common/upstreamPaths.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -8,19 +7,20 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "common/upstreamPaths.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/fsr3FrameGen.h"
-#include "graphics/host_gpu/renderer/wolverineHudless.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/wolverineHudless.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -44,7 +44,7 @@
 
 namespace Libs::Graphics {
 static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
-                                 GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
+                                GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
 	for (uint32_t i = 0; i < sources.size(); ++i) {
 		if (i == output_buffer) continue;
 		const auto source = DecodeNativeDescriptor<ShaderBufferResource>(sources[i]);
@@ -60,7 +60,7 @@ static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::Descriptor
 // pointers its computed V#s derive from, so the BDA page table covers them. Returns whether the
 // dispatch can store that way.
 static bool PrepareIndirectWriteTargets(RenderContext& context, const PreparedBindings& bindings) {
-	const auto& program = *bindings.runtime->program;
+	const auto& program  = *bindings.runtime->program;
 	bool        prepared = program.info.indirect_stores;
 	if (prepared) {
 		auto&       tables    = context.GetIndirectWriteTables();
@@ -74,7 +74,8 @@ static bool PrepareIndirectWriteTargets(RenderContext& context, const PreparedBi
 			}
 			const uint64_t pointer =
 			    bindings.shader_data[low_at - registers.begin()] |
-			    (static_cast<uint64_t>(bindings.shader_data[high_at - registers.begin()] & 0xffffu) << 32u);
+			    (static_cast<uint64_t>(bindings.shader_data[high_at - registers.begin()] & 0xffffu)
+			     << 32u);
 			if (pointer != 0) {
 				tables.PrepareRoot(pointer);
 			}
@@ -91,9 +92,9 @@ static bool PrepareIndirectWriteTargets(RenderContext& context, const PreparedBi
 		if (table.address == 0 || table.size <= resource.indirect_table_offset) {
 			continue;
 		}
-		prepared |= context.GetIndirectWriteTables().Prepare(
-		    table.address + resource.indirect_table_offset,
-		    table.size - resource.indirect_table_offset);
+		prepared |=
+		    context.GetIndirectWriteTables().Prepare(table.address + resource.indirect_table_offset,
+		                                             table.size - resource.indirect_table_offset);
 	}
 	return prepared;
 }
@@ -130,10 +131,12 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	return false;
 }
 
-// A fill of kind Pattern (RecognizeLoadedPatternFill): Destination[id] = Pattern[id & mask] for id < count, mask
-// and count the constant buffer's first two words. Read as the dispatch runs, a pattern of equal 32-bit words is a
-// uniform fill of that word; a pattern or constant buffer a shader wrote is not read.
-static ShaderRecompiler::IR::UniformFill PatternFill(RenderContext& context, const ShaderComputeInputInfo& input) {
+// A fill of kind Pattern (RecognizeLoadedPatternFill): Destination[id] = Pattern[id & mask] for id
+// < count, mask and count the constant buffer's first two words. Read as the dispatch runs, a
+// pattern of equal 32-bit words is a uniform fill of that word; a pattern or constant buffer a
+// shader wrote is not read.
+static ShaderRecompiler::IR::UniformFill PatternFill(RenderContext&                context,
+                                                     const ShaderComputeInputInfo& input) {
 	using ShaderRecompiler::IR::UniformFillKind;
 	const auto& program   = *input.stage.program;
 	const auto& resources = *input.stage.resources;
@@ -147,16 +150,19 @@ static ShaderRecompiler::IR::UniformFill PatternFill(RenderContext& context, con
 	}
 	const auto read = [&](const ShaderBufferResource& buffer, uint32_t index, uint32_t& word) {
 		const auto address = buffer.Base48() + uint64_t {index} * sizeof(uint32_t);
-		return buffer.Base48() != 0 && (uint64_t {index} + 1u) * sizeof(uint32_t) <= buffer.GetSize() &&
+		return buffer.Base48() != 0 &&
+		       (uint64_t {index} + 1u) * sizeof(uint32_t) <= buffer.GetSize() &&
 		       !context.GetBufferCache().IsRegionGpuModified(address, sizeof(uint32_t)) &&
 		       LibKernel::Memory::TryReadBacking(address, &word, sizeof(uint32_t));
 	};
-	// The formatted load returns the word itself: one 32-bit channel, word-strided, in bounds for every id & mask.
+	// The formatted load returns the word itself: one 32-bit channel, word-strided, in bounds for
+	// every id & mask.
 	uint32_t mask = 0, count = 0, value = 0;
-	if (!constants || !pattern || pattern->Format() != Prospero::BufferFormat::k32UInt || pattern->Stride() != 4 ||
-	    pattern->SwizzleEnabled() || pattern->IndexStride() != 0 || pattern->AddTid() || pattern->DstSelX() != 4 ||
-	    !read(*constants, 0, mask) || !read(*constants, 1, count) || count == 0 ||
-	    mask >= std::min(pattern->NumRecords(), 16u) || !read(*pattern, 0, value)) {
+	if (!constants || !pattern || pattern->Format() != Prospero::BufferFormat::k32UInt ||
+	    pattern->Stride() != 4 || pattern->SwizzleEnabled() || pattern->IndexStride() != 0 ||
+	    pattern->AddTid() || pattern->DstSelX() != 4 || !read(*constants, 0, mask) ||
+	    !read(*constants, 1, count) || count == 0 || mask >= std::min(pattern->NumRecords(), 16u) ||
+	    !read(*pattern, 0, value)) {
 		return {};
 	}
 	for (uint32_t index = 1; index <= mask; ++index) {
@@ -173,7 +179,8 @@ static ShaderRecompiler::IR::UniformFill PatternFill(RenderContext& context, con
 bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
                               uint32_t group_y, uint32_t group_z, uint32_t mode,
                               ShaderBufferResource& resolved_descriptor, uint32_t& resolved_clear,
-                              uint64_t& resolved_size, const ShaderRecompiler::IR::UniformFill* resolved_fill) {
+                              uint64_t&                                resolved_size,
+                              const ShaderRecompiler::IR::UniformFill* resolved_fill) {
 	const auto& resources = *input.stage.resources;
 	const auto& fill      = resolved_fill != nullptr ? *resolved_fill : resources.uniform_fill;
 	if (fill.kind != ShaderRecompiler::IR::UniformFillKind::Buffer) {
@@ -200,10 +207,10 @@ bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t grou
 	                                 ? group_x
 	                                 : static_cast<uint64_t>(group_x) * input.threads_num[0];
 	const auto     size        = descriptor.GetSize();
-	const auto elements = descriptor.NumRecords();
-	const bool covered = fill.bounded_elements != 0
-	                         ? fill.bounded_elements == elements && invocations >= elements
-	                         : invocations == elements;
+	const auto     elements    = descriptor.NumRecords();
+	const bool     covered     = fill.bounded_elements != 0
+	                                 ? fill.bounded_elements == elements && invocations >= elements
+	                                 : invocations == elements;
 	if (!covered || invocations > uint64_t {UINT32_MAX} + 1 || size == 0 || size > UINT32_MAX ||
 	    (input.dispatch_thread_dimensions &&
 	     (group_x % input.threads_num[0] != 0 || input.dispatch_threads_num[0] != group_x ||
@@ -219,8 +226,8 @@ bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t grou
 }
 
 bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
-                                          CommandBuffer& command, uint32_t group_x,
-                                          uint32_t group_y, uint32_t group_z, uint32_t mode) {
+                                           CommandBuffer& command, uint32_t group_x,
+                                           uint32_t group_y, uint32_t group_z, uint32_t mode) {
 	const auto& program   = *input.stage.program;
 	const auto& resources = *input.stage.resources;
 	const auto& fill      = resources.uniform_fill;
@@ -248,7 +255,8 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			// final workgroup may extend beyond the selected image view.
 			if (threads == 0 || threads != fill.group_stride[axis] ||
 			    groups[axis] != (extents[axis] + threads - 1) / threads ||
-			    groups[axis] * threads > UINT32_MAX) return false;
+			    groups[axis] * threads > UINT32_MAX)
+				return false;
 		}
 		const auto  binding     = ResolveTexture(resource, resources.images[0]);
 		const auto& destination = binding.desc.info.data;
@@ -261,10 +269,11 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		    view.base_layer >= image.backing.layers || view.layer_count != extents[2] ||
 		    view.layer_count > image.backing.layers - view.base_layer ||
 		    std::max(1u, image.info.extent.width >> view.base_level) != extents[0] ||
-		    std::max(1u, image.info.extent.height >> view.base_level) != extents[1]) return false;
+		    std::max(1u, image.info.extent.height >> view.base_level) != extents[1])
+			return false;
 		const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eStencil, view.base_level,
 		                                       1, view.base_layer, view.layer_count};
-		vk::ClearValue clear {};
+		vk::ClearValue                  clear {};
 		clear.depthStencil = vk::ClearDepthStencilValue {0.0f, fill.value};
 		cache.ClearImage(command, binding.image_id, image.backing.format, range, clear);
 		return true;
@@ -272,10 +281,11 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	ShaderBufferResource descriptor;
 	uint32_t             packed_clear = 0;
 	uint64_t             size         = 0;
-	const auto buffer_fill =
-	    fill.kind == ShaderRecompiler::IR::UniformFillKind::Pattern ? PatternFill(m_context, input) : fill;
-	if (!ResolveComputeBufferFill(input, group_x, group_y, group_z, mode, descriptor, packed_clear, size,
-	                              &buffer_fill)) {
+	const auto           buffer_fill  = fill.kind == ShaderRecompiler::IR::UniformFillKind::Pattern
+	                                        ? PatternFill(m_context, input)
+	                                        : fill;
+	if (!ResolveComputeBufferFill(input, group_x, group_y, group_z, mode, descriptor, packed_clear,
+	                              size, &buffer_fill)) {
 		return false;
 	}
 	const bool image_clear =
@@ -285,8 +295,8 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		// partial or ambiguous image backings, including pooled metadata aliases.
 		// A pattern fill fills its buffer on the GPU: in guest memory it would be uploaded again
 		// (Marvel's Wolverine's forest title: +270 MB/s of buffer uploads).
-		if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Pattern || (descriptor.Base48() & 3u) != 0 ||
-		    !m_context.IsMapped(descriptor.Base48(), size) ||
+		if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Pattern ||
+		    (descriptor.Base48() & 3u) != 0 || !m_context.IsMapped(descriptor.Base48(), size) ||
 		    cache.IsRegionRegistered(descriptor.Base48(), size)) {
 			return false;
 		}
@@ -296,8 +306,8 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	}
 	static std::atomic<uint32_t> logged_clears {0};
 	if (logged_clears.fetch_add(1, std::memory_order_relaxed) < 32) {
-		LOGF("GraphicsRenderDispatchDirect: compute %s shader=0x%016" PRIx64
-		     " addr=0x%016" PRIx64 " size=0x%016" PRIx64 " value=0x%08" PRIx32 "\n",
+		LOGF("GraphicsRenderDispatchDirect: compute %s shader=0x%016" PRIx64 " addr=0x%016" PRIx64
+		     " size=0x%016" PRIx64 " value=0x%08" PRIx32 "\n",
 		     image_clear ? "image clear" : "buffer fill", input.stage.program->shader_hash,
 		     descriptor.Base48(), size, packed_clear);
 	}
@@ -320,8 +330,8 @@ static void BackAddressBases(RenderContext& context, const ShaderStageRuntime& s
 
 static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& input,
                              PreparedBindings& bindings, uint64_t indirect_args = 0) {
-	if (input.stage.program->bindings.descriptor_counts[
-	        static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory)] == 0) {
+	if (input.stage.program->bindings.descriptor_counts[static_cast<size_t>(
+	        ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory)] == 0) {
 		return;
 	}
 	auto& cache = context.GetBufferCache();
@@ -332,8 +342,9 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 	}
 	// LDS has no contents to preserve between dispatches. The existing shader hazard
 	// barriers also order other users of this GPU-only utility buffer.
-	auto& storage = cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
-	const auto limit = std::min<uint64_t>(storage.Size(),
+	auto&      storage = cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
+	const auto limit   = std::min<uint64_t>(
+	    storage.Size(),
 	    context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange);
 	uint64_t size = sizeof(uint32_t);
 	if (std::ranges::find(input.workgroup_counts, 0u) == std::end(input.workgroup_counts)) {
@@ -410,8 +421,8 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		const uint32_t group_sizes[] = {cs_regs.cs_regs.num_thread_x, cs_regs.cs_regs.num_thread_y,
 		                                cs_regs.cs_regs.num_thread_z};
 		for (uint32_t axis = 0; axis < 3u; ++axis) {
-			const auto size = std::max(group_sizes[axis], 1u);
-			const auto threads = input_info.workgroup_counts[axis];
+			const auto size                   = std::max(group_sizes[axis], 1u);
+			const auto threads                = input_info.workgroup_counts[axis];
 			input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
 		}
 	}
@@ -420,17 +431,17 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	    m_context.GetPipelineCache().GetComputeProgram(cs_regs, sh_regs, input_info);
 	if (!compute_program) return;
 	if (use_thread_dimensions) {
-		input_info.dispatch_threads_num[0]    = thread_group_x;
-		input_info.dispatch_threads_num[1]    = thread_group_y;
-		input_info.dispatch_threads_num[2]    = thread_group_z;
+		input_info.dispatch_threads_num[0] = thread_group_x;
+		input_info.dispatch_threads_num[1] = thread_group_y;
+		input_info.dispatch_threads_num[2] = thread_group_z;
 	}
 
 	const auto& program   = *input_info.stage.program;
 	const auto& resources = *input_info.stage.resources;
 	if (resources.specialization_reads.empty() &&
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
-	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
-	                           thread_group_z, mode))) {
+	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y, thread_group_z,
+	                           mode))) {
 		ResetBindings();
 		return;
 	}
@@ -455,12 +466,12 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}
 
 	buffer.EndRendering();
-	auto& pipeline =
-	    m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
+	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info, compute_program);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
-		std::copy(std::begin(input_info.dispatch_threads_num), std::end(input_info.dispatch_threads_num),
+		std::copy(std::begin(input_info.dispatch_threads_num),
+		          std::end(input_info.dispatch_threads_num),
 		          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
 	}
 	PreparedBindings* descriptor_stage = &bindings;
@@ -477,8 +488,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	RebindImages(bindings);
 	BindSharedMemory(m_context, input_info, bindings);
 	{
-		// A buffer-cache join inside the rebind leaves the bindings taken before it on the old buffer: repeat until a pass
-		// has no join; at the cap the dispatch goes on with what it has.
+		// A buffer-cache join inside the rebind leaves the bindings taken before it on the old
+		// buffer: repeat until a pass has no join; at the cap the dispatch goes on with what it
+		// has.
 		auto&    buffer_cache = m_context.GetBufferCache();
 		uint32_t passes       = 0;
 		bool     joined       = false;
@@ -489,11 +501,11 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		} while (++passes < BufferCache::kJoinPasses && joined);
 	}
 
-	auto              vk_buffer        = buffer.Recorder();
+	auto vk_buffer = buffer.Recorder();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
-	    HasShaderBufferWrites(input_info.stage) || indirect_writes;
+	                          HasShaderBufferWrites(input_info.stage) || indirect_writes;
 	has_storage_writes =
 	    std::any_of(program.info.images.begin(), program.info.images.end(),
 	                [](const auto& image) {
@@ -513,18 +525,17 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			    return image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Sampled;
 		    });
 		const uint32_t frame_num = static_cast<uint32_t>(m_context.GetGpu().GetFrameNum());
-		LOGF("GraphicsRenderDispatchDirect: frame=%u shader=0x%016" PRIx64
-		     " hash=0x%016" PRIx64 " tick=%" PRIu64 " completed_tick=%" PRIu64
-		     " groups=%ux%ux%u mode=0x%08" PRIx32 " local=%ux%ux%u "
+		LOGF("GraphicsRenderDispatchDirect: frame=%u shader=0x%016" PRIx64 " hash=0x%016" PRIx64
+		     " tick=%" PRIu64 " completed_tick=%" PRIu64 " groups=%ux%ux%u mode=0x%08" PRIx32
+		     " local=%ux%ux%u "
 		     "buffers=%zu textures=%zu sampled=%zu storage=%zu samplers=%zu push=%u\n",
 		     frame_num, sh_ctx.GetCs().cs_regs.data_addr, program.shader_hash,
 		     m_context.GetCommandScheduler().CurrentTick(),
-		     m_context.GetCommandScheduler().GetMasterSemaphore().KnownGpuTick(),
-		     thread_group_x, thread_group_y, thread_group_z, mode,
-		     input_info.threads_num[0], input_info.threads_num[1],
-		     input_info.threads_num[2], program.info.buffers.size(), program.info.images.size(),
-		     sampled_images, program.info.images.size() - sampled_images,
-		     program.info.samplers.size(),
+		     m_context.GetCommandScheduler().GetMasterSemaphore().KnownGpuTick(), thread_group_x,
+		     thread_group_y, thread_group_z, mode, input_info.threads_num[0],
+		     input_info.threads_num[1], input_info.threads_num[2], program.info.buffers.size(),
+		     program.info.images.size(), sampled_images,
+		     program.info.images.size() - sampled_images, program.info.samplers.size(),
 		     program.bindings.UsesPushData()
 		         ? static_cast<uint32_t>(sizeof(ShaderRecompiler::IR::PushData))
 		         : 0u);
@@ -590,8 +601,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 	} else {
 		if (Fsr3::FrameGen::Active()) {
-			WolverineHudless::BeforeDispatch(buffer, program.shader_hash, program.info.images, bindings.images,
-			                                 [&] { vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z); });
+			WolverineHudless::BeforeDispatch(
+			    buffer, program.shader_hash, program.info.images, bindings.images,
+			    [&] { vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z); });
 		}
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	}
@@ -603,15 +615,16 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	ResetBindings();
 }
 
-void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
-                                      uint64_t args_addr, uint32_t mode, bool async_compute) {
-	EXIT_IF((buffer.IsInvalid() && !KYTY_UPSTREAM_PATH("45b35fafb")) || args_addr == 0 || (args_addr & 3u) != 0 ||
+void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer, uint64_t args_addr,
+                                      uint32_t mode, bool async_compute) {
+	EXIT_IF((buffer.IsInvalid() && !KYTY_UPSTREAM_PATH("45b35fafb")) || args_addr == 0 ||
+	        (args_addr & 3u) != 0 ||
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
 	buffer.SetDebugInfo(static_cast<uint32_t>(CommandBufferDebugOp::DispatchIndirect), submit_id,
 	                    static_cast<uint32_t>(args_addr), static_cast<uint32_t>(args_addr >> 32u),
 	                    0, mode, buffer.GetShaders().GetCs().cs_regs.data_addr);
-	Common::LockGuard lock(m_context.GetMutex());
+	Common::LockGuard           lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
 	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
 	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
@@ -623,7 +636,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		return;
 	}
 	ShaderComputeInputInfo input_info {};
-	input_info.async_compute = async_compute;
+	input_info.async_compute         = async_compute;
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
 	const auto compute_program = m_context.GetPipelineCache().GetComputeProgram(
@@ -647,8 +660,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		m_context.GetImageHeap().Rebind(*this);
 	}
 	RebindImages(bindings);
-	// Acquiring arguments can merge cache buffers; finalize shader bindings afterward. A join in either leaves what was
-	// taken before it on the old buffer: repeat until a pass has no join; at the cap the dispatch goes on with what it has.
+	// Acquiring arguments can merge cache buffers; finalize shader bindings afterward. A join in
+	// either leaves what was taken before it on the old buffer: repeat until a pass has no join; at
+	// the cap the dispatch goes on with what it has.
 	Buffer*  args_buffer = nullptr;
 	uint64_t args_offset = 0;
 	{
@@ -659,7 +673,8 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 			const auto joins = buffer_cache.Joins();
 			std::tie(args_buffer, args_offset) =
 			    buffer_cache.ObtainBuffer(args_addr, sizeof(vk::DispatchIndirectCommand), false);
-			EXIT_IF((args_buffer == nullptr && !KYTY_UPSTREAM_PATH("e827c92a2")) || (args_offset & 3u) != 0);
+			EXIT_IF((args_buffer == nullptr && !KYTY_UPSTREAM_PATH("e827c92a2")) ||
+			        (args_offset & 3u) != 0);
 			RebindBuffers(bindings);
 			joined = buffer_cache.Joins() != joins;
 		} while (++passes < BufferCache::kJoinPasses && joined);
@@ -667,11 +682,12 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	const auto vk_buffer = buffer.Recorder();
-	const bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
-	    HasShaderBufferWrites(input_info.stage) || indirect_writes ||
+	const bool has_storage_writes =
+	    bindings.shared_memory.buffer != nullptr || HasShaderBufferWrites(input_info.stage) ||
+	    indirect_writes ||
 	    std::any_of(program.info.images.begin(), program.info.images.end(), [](const auto& image) {
-		    return image.written && image.resource_class ==
-		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
+		    return image.written &&
+		           image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
 	    });
 	if (has_storage_writes) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
@@ -679,11 +695,10 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	vk::MemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
 	barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
-	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
-	                              vk::PipelineStageFlagBits::eComputeShader |
-	                              vk::PipelineStageFlagBits::eTransfer,
-	                          vk::PipelineStageFlagBits::eDrawIndirect, {},
-	                          1, &barrier, 0, nullptr, 0, nullptr);
+	vk_buffer.pipelineBarrier(
+	    vk::PipelineStageFlagBits::eAllGraphics | vk::PipelineStageFlagBits::eComputeShader |
+	        vk::PipelineStageFlagBits::eTransfer,
+	    vk::PipelineStageFlagBits::eDrawIndirect, {}, 1, &barrier, 0, nullptr, 0, nullptr);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);

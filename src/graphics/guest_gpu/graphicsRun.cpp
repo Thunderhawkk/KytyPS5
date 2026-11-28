@@ -1,5 +1,4 @@
 #include "graphics/guest_gpu/graphicsRun.h"
-#include "graphics/guest_gpu/computeAhead.h"
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
@@ -9,6 +8,7 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
+#include "graphics/guest_gpu/computeAhead.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -160,7 +160,8 @@ void GuestGpu::RunReadBacks() {
 		Common::LockGuard lock(g_gpu_state->m_queue_mutex);
 		queued.swap(g_gpu_state->m_read_backs);
 	}
-	for (const auto& read_back: queued) read_back->Run();
+	for (const auto& read_back: queued)
+		read_back->Run();
 }
 
 void GuestGpu::Submit(std::span<const uint32_t> commands) {
@@ -182,7 +183,7 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 
 	const auto compute_queue = queue - ComputeQueueBase;
 	Submission submission;
-	submission.type     = SubmissionType::Commands;
+	submission.type         = SubmissionType::Commands;
 	submission.queue_id     = 1 + compute_queue;
 	submission.commands     = commands;
 	submission.heap_changes = m_renderer.GetGuestImageHeap().Diff();
@@ -370,8 +371,7 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 	std::memcpy(reinterpret_cast<void*>(dst_address), &value, num_bytes);
 	static std::atomic<uint32_t> clock_log_count {0};
 	if (clock_log_count.fetch_add(1) < 64) {
-		LOGF("\t copy_data reference clock: dst=0x%016" PRIx64 " value=0x%016" PRIx64
-		     " size=%u\n",
+		LOGF("\t copy_data reference clock: dst=0x%016" PRIx64 " value=0x%016" PRIx64 " size=%u\n",
 		     dst_address, value, num_bytes);
 	}
 }
@@ -482,8 +482,9 @@ void GuestGpu::ThreadRun(void* data) {
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	g_gpu_thread = true;
 	g_gpu_state  = gpu;
-	// Armed by the first submission: before it no shader wrote an image, and the GPU thread must not flush a
-	// scheduler another thread still drives (tests do, between InitializeGpu and their first submission).
+	// Armed by the first submission: before it no shader wrote an image, and the GPU thread must
+	// not flush a scheduler another thread still drives (tests do, between InitializeGpu and their
+	// first submission).
 	bool idle_read_back = true;
 
 	for (;;) {
@@ -495,9 +496,10 @@ void GuestGpu::ThreadRun(void* data) {
 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
 				gpu->m_processing = false;
 				gpu->m_idle.Signal();
-				// Linear images a shader wrote are read back at the game's suspend point, once a frame. One
-				// written after it stays unread, and a game that waits on the CPU for it submits nothing
-				// more (Marvel's Wolverine's reprojection grid, a freeze): a GPU idle for 50 ms reads it back.
+				// Linear images a shader wrote are read back at the game's suspend point, once a
+				// frame. One written after it stays unread, and a game that waits on the CPU for it
+				// submits nothing more (Marvel's Wolverine's reprojection grid, a freeze): a GPU
+				// idle for 50 ms reads it back.
 				if (!gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 50000) && !idle_read_back) {
 					idle_read_back = true;
 					gpu->m_commands.push_back([gpu] {
@@ -620,9 +622,7 @@ bool GuestGpu::Process(Submission& submission) {
 				cp.BufferFlush();
 			}
 			break;
-		case SubmissionType::FlipPreparation:
-			cp.PrepareCpuFlip(submission.flip_request_id);
-			break;
+		case SubmissionType::FlipPreparation: cp.PrepareCpuFlip(submission.flip_request_id); break;
 		case SubmissionType::SuspendPoint:
 			// Age caches at the frame boundary, not once per command list.
 			m_renderer.RunGarbageCollector();
@@ -646,7 +646,8 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	}
 	execution.m_suspended     = false;
 	execution.m_made_progress = false;
-	m_renderer.GetBufferCache().NewStreamEpoch(); // the guest may have written memory since the last packet
+	m_renderer.GetBufferCache()
+	    .NewStreamEpoch(); // the guest may have written memory since the last packet
 
 	struct ExecutionScope {
 		ExecutionScope(CommandProcessor& processor, Pm4Execution& execution)
@@ -680,8 +681,9 @@ void CommandProcessor::SuspendPm4() {
 	g_current_execution->m_suspended = true;
 }
 
-// Packets that neither write guest memory nor wait on it, so small stream copies made before them stay valid
-// (BufferCache::NewStreamEpoch). Any other packet, an unknown one included, ends their reuse.
+// Packets that neither write guest memory nor wait on it, so small stream copies made before them
+// stay valid (BufferCache::NewStreamEpoch). Any other packet, an unknown one included, ends their
+// reuse.
 static bool KeepsStreamCopies(uint32_t opcode, uint32_t packet_header) {
 	switch (opcode) {
 		case Pm4::IT_SET_BASE:
@@ -829,19 +831,20 @@ void CommandProcessor::SetNumInstances(uint32_t num_instances) {
 }
 
 uint64_t CommandProcessor::GpuNumInstances() {
-	// A count a shader wrote is copied into the draw on the GPU: reading it here would wait for that shader.
-	// shortcut: each such draw copies the record's count at its own place in the commands, where NumInstances
-	// keeps the first draw's; they differ only if the record is rewritten in between. Capture it at the
-	// multi-draw if a game does that.
-	return m_num_instances_addr != 0 &&
-	               m_renderer.GetBufferCache().HasGpuDirtyBytes(m_num_instances_addr, sizeof(m_num_instances))
+	// A count a shader wrote is copied into the draw on the GPU: reading it here would wait for
+	// that shader. shortcut: each such draw copies the record's count at its own place in the
+	// commands, where NumInstances keeps the first draw's; they differ only if the record is
+	// rewritten in between. Capture it at the multi-draw if a game does that.
+	return m_num_instances_addr != 0 && m_renderer.GetBufferCache().HasGpuDirtyBytes(
+	                                        m_num_instances_addr, sizeof(m_num_instances))
 	           ? m_num_instances_addr
 	           : 0;
 }
 
 uint32_t CommandProcessor::NumInstances() {
 	if (m_num_instances_addr != 0) {
-		// Through the buffer cache, as DrawIndirectMulti reads the records: a shader may have written it.
+		// Through the buffer cache, as DrawIndirectMulti reads the records: a shader may have
+		// written it.
 		m_renderer.GetBufferCache().ReadGuestBytes(m_num_instances_addr, &m_num_instances,
 		                                           sizeof(m_num_instances));
 		m_num_instances_addr = 0;
@@ -855,15 +858,13 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 	uint64_t value = 0;
 
 	switch (op) {
-		case 0x00:
-			m_predicate_skip = false;
-			return;
+		case 0x00: m_predicate_skip = false; return;
 		case 0x01: {
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
 			m_renderer.GetOcclusionQueries().Publish();
 			// One begin/end pair per DB; bit 63 marks each counter ready.
 			constexpr uint64_t ready_bit = 1ull << 63u;
-			const auto* results = reinterpret_cast<const volatile uint64_t*>(address);
+			const auto*        results   = reinterpret_cast<const volatile uint64_t*>(address);
 			for (uint32_t db = 0; db < 16u; db++) {
 				const auto begin = results[db * 2u];
 				const auto end   = results[db * 2u + 1u];
@@ -893,9 +894,10 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 }
 
 // Submits the recorded work every N draws so the host GPU starts before a long buffer ends.
-// Every draw and dispatch counts as work recorded into the open command buffer, which is submitted once 64 are
-// recorded. A read back submits the open buffer and waits for all of it, so without these early submits the GPU
-// starts on that work only at the wait (Trask with RT on: 14 % shorter frames; neutral with RT off).
+// Every draw and dispatch counts as work recorded into the open command buffer, which is submitted
+// once 64 are recorded. A read back submits the open buffer and waits for all of it, so without
+// these early submits the GPU starts on that work only at the wait (Trask with RT on: 14 % shorter
+// frames; neutral with RT off).
 void CommandProcessor::CountWork() {
 	auto& scheduler = GetScheduler();
 	if (scheduler.NoteWork() >= 64) {
@@ -921,7 +923,8 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 	auto& executor           = m_renderer.GetRenderExecutor();
 	if (args.instance_count == 0) {
 		args.instance_count_address = GpuNumInstances();
-		if (args.instance_count_address != 0 && executor.DrawIndex(m_submit_id, CurrentBuffer(), args)) {
+		if (args.instance_count_address != 0 &&
+		    executor.DrawIndex(m_submit_id, CurrentBuffer(), args)) {
 			return;
 		}
 		args.instance_count_address = 0;
@@ -952,8 +955,7 @@ static void PatchIndirectDrawOffsets(CommandProcessor& cp, IndirectDrawRegisters
 		if (location == Pm4::SH_NOP) {
 			return;
 		}
-		EXIT_NOT_IMPLEMENTED(location >= Pm4::SH_NUM ||
-		                     g_hw_sh_indirect_func[location] == nullptr);
+		EXIT_NOT_IMPLEMENTED(location >= Pm4::SH_NUM || g_hw_sh_indirect_func[location] == nullptr);
 		g_hw_sh_indirect_func[location](cp, location, value);
 	};
 	write(registers.vertex_offset, vertex_offset);
@@ -963,12 +965,15 @@ static void PatchIndirectDrawOffsets(CommandProcessor& cp, IndirectDrawRegisters
 }
 
 IndirectDrawRegisters IndirectDrawPacketRegisters(uint32_t cmd_id, const uint32_t* buffer) {
-	const auto opcode  = (cmd_id >> 8u) & 0xffu;
-	const bool multi   = opcode == Pm4::IT_DRAW_INDIRECT_MULTI || opcode == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI;
-	const bool indexed = opcode == Pm4::IT_DRAW_INDEX_INDIRECT || opcode == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI;
-	// The native indexed packet enables the high-half first-index destination in word 3, multi-draw in word 4; the
-	// destinations stay in 2/3. Multi-draw's word 4 also names the register that gets each draw's ordinal (bits 15:0),
-	// enabled by bit 31 (Mesa's S_2C3_DRAW_INDEX_ENABLE; bit 30 is the indirect count).
+	const auto opcode = (cmd_id >> 8u) & 0xffu;
+	const bool multi =
+	    opcode == Pm4::IT_DRAW_INDIRECT_MULTI || opcode == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI;
+	const bool indexed =
+	    opcode == Pm4::IT_DRAW_INDEX_INDIRECT || opcode == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI;
+	// The native indexed packet enables the high-half first-index destination in word 3, multi-draw
+	// in word 4; the destinations stay in 2/3. Multi-draw's word 4 also names the register that
+	// gets each draw's ordinal (bits 15:0), enabled by bit 31 (Mesa's S_2C3_DRAW_INDEX_ENABLE; bit
+	// 30 is the indirect count).
 	const uint32_t first_index_enable = multi ? buffer[3] : buffer[2];
 	return {buffer[1] & 0xffffu, buffer[2] & 0xffffu,
 	        indexed && (first_index_enable & (1u << 28u)) != 0 ? buffer[1] >> 16u : Pm4::SH_NOP,
@@ -1013,7 +1018,8 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	auto&    guest      = m_renderer.GetBufferCache();
 	uint32_t draw_count = max_count_or_count;
 	if (count_addr != nullptr) {
-		guest.ReadGuestBytes(reinterpret_cast<uint64_t>(count_addr), &draw_count, sizeof(draw_count));
+		guest.ReadGuestBytes(reinterpret_cast<uint64_t>(count_addr), &draw_count,
+		                     sizeof(draw_count));
 		draw_count = std::min(draw_count, max_count_or_count);
 	}
 	if (draw_count == 0) {
@@ -1028,12 +1034,13 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	                       offsetof(vk::DrawIndirectCommand, instanceCount);
 	// The GPU reads the records if the shaders allow; the VS prolog removes Vulkan's bases
 	// from the index VGPRs and copies them only to the user SGPRs the packet patches.
-	const bool no_patches = registers.vertex_offset == Pm4::SH_NOP &&
-	                        registers.instance_offset == Pm4::SH_NOP &&
-	                        registers.index_offset == Pm4::SH_NOP && registers.draw_index == Pm4::SH_NOP;
+	const bool no_patches =
+	    registers.vertex_offset == Pm4::SH_NOP && registers.instance_offset == Pm4::SH_NOP &&
+	    registers.index_offset == Pm4::SH_NOP && registers.draw_index == Pm4::SH_NOP;
 	DrawIndirectArgs records {args_addr, draw_count, stride_in_bytes};
-	// A single draw whose arguments a shader wrote. The GPU path takes it unless it's a mesh draw, which the renderer
-	// then reads on the GPU (mesh_indirect_args.comp), instead of waiting for them here.
+	// A single draw whose arguments a shader wrote. The GPU path takes it unless it's a mesh draw,
+	// which the renderer then reads on the GPU (mesh_indirect_args.comp), instead of waiting for
+	// them here.
 	const bool gpu_made = no_patches && !indexed && count_addr == nullptr && draw_count == 1u &&
 	                      guest.HasGpuDirtyBytes(args_addr, sizeof(vk::DrawIndirectCommand));
 	if (IndirectDrawOffsets(registers, records.offsets) && (!indexed || m_index_buffer_size != 0) &&
@@ -1042,32 +1049,39 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	                                   .index_addr          = IndexAddress(0),
 	                                   .index_type_and_size = m_index_type_and_size,
 	                                   .indirect            = records})
-	             : executor.DrawAuto(m_submit_id, CurrentBuffer(),
-	                                 {.indirect = records, .mesh_gpu_arguments = gpu_made ? args_addr : 0u}))) {
+	             : executor.DrawAuto(
+	                   m_submit_id, CurrentBuffer(),
+	                   {.indirect = records, .mesh_gpu_arguments = gpu_made ? args_addr : 0u}))) {
 		return;
 	}
 	if (gpu_made) {
-		// Not a mesh draw, and the GPU path declined it (a legacy quad list): the renderer reads them.
-		// Not through DrawIndexAuto: its NUM_INSTANCES would read the arguments here.
-		executor.DrawAuto(m_submit_id, CurrentBuffer(),
-		                  {.offset_source = DrawOffsetSource::IndirectArgs, .gpu_arguments = args_addr});
+		// Not a mesh draw, and the GPU path declined it (a legacy quad list): the renderer reads
+		// them. Not through DrawIndexAuto: its NUM_INSTANCES would read the arguments here.
+		executor.DrawAuto(
+		    m_submit_id, CurrentBuffer(),
+		    {.offset_source = DrawOffsetSource::IndirectArgs, .gpu_arguments = args_addr});
 		return;
 	}
 
 	const uint32_t max_indices = m_index_buffer_size != 0 ? m_index_buffer_size : UINT32_MAX;
-	// Whether this record leaves the registers as the one before it: the packet's patches are all that runs between them.
-	uint32_t   last_vertex = 0, last_instance = 0, last_index = 0;
-	// A draw index goes to its shader with the record; another stage's user data takes the full path.
-	const uint32_t index_slot = registers.draw_index == Pm4::SH_NOP ? UINT32_MAX : registers.draw_index - Pm4::SPI_SHADER_USER_DATA_GS_0;
-	const bool     index_goes = index_slot == UINT32_MAX || index_slot < HW::UserSgprInfo::SGPRS_MAX;
-	const auto same_patches = [&](uint32_t record, uint32_t vertex, uint32_t instance, uint32_t index) {
+	// Whether this record leaves the registers as the one before it: the packet's patches are all
+	// that runs between them.
+	uint32_t last_vertex = 0, last_instance = 0, last_index = 0;
+	// A draw index goes to its shader with the record; another stage's user data takes the full
+	// path.
+	const uint32_t index_slot = registers.draw_index == Pm4::SH_NOP
+	                                ? UINT32_MAX
+	                                : registers.draw_index - Pm4::SPI_SHADER_USER_DATA_GS_0;
+	const bool index_goes   = index_slot == UINT32_MAX || index_slot < HW::UserSgprInfo::SGPRS_MAX;
+	const auto same_patches = [&](uint32_t record, uint32_t vertex, uint32_t instance,
+	                              uint32_t index) {
 		const bool same = record != 0u && index_goes &&
 		                  (registers.vertex_offset == Pm4::SH_NOP || vertex == last_vertex) &&
 		                  (registers.instance_offset == Pm4::SH_NOP || instance == last_instance) &&
 		                  (registers.index_offset == Pm4::SH_NOP || index == last_index);
-		last_vertex   = vertex;
-		last_instance = instance;
-		last_index    = index;
+		last_vertex     = vertex;
+		last_instance   = instance;
+		last_index      = index;
 		return same;
 	};
 	for (uint32_t i = 0; i < draw_count; i++) {
@@ -1080,7 +1094,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 			    executor.DrawLaterMeshRecord(m_submit_id, CurrentBuffer(),
 			                                 {.index_count    = args.vertexCount,
 			                                  .instance_count = args.instanceCount,
-			                                  .base_vertex    = static_cast<int32_t>(args.firstVertex),
+			                                  .base_vertex = static_cast<int32_t>(args.firstVertex),
 			                                  .first_instance = args.firstInstance},
 			                                 false, index_slot, i)) {
 				continue;
@@ -1098,7 +1112,8 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		guest.ReadGuestBytes(addr, &args, sizeof(args));
 		PatchIndirectDrawOffsets(*this, registers, static_cast<uint32_t>(args.vertexOffset),
 		                         args.firstInstance, args.firstIndex, i);
-		if (same_patches(i, static_cast<uint32_t>(args.vertexOffset), args.firstInstance, args.firstIndex) &&
+		if (same_patches(i, static_cast<uint32_t>(args.vertexOffset), args.firstInstance,
+		                 args.firstIndex) &&
 		    executor.DrawLaterMeshRecord(m_submit_id, CurrentBuffer(),
 		                                 {.index_count    = std::min(args.indexCount, max_indices),
 		                                  .index_addr     = IndexAddress(args.firstIndex),
@@ -1147,7 +1162,8 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 		}
 
 		m_renderer.GetRenderExecutor().DispatchDirect(m_submit_id, CurrentBuffer(), thread_group_x,
-		                                              thread_group_y, thread_group_z, mode, IsAsyncComputeQueue());
+		                                              thread_group_y, thread_group_z, mode,
+		                                              IsAsyncComputeQueue());
 	}
 }
 
@@ -1160,10 +1176,11 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
 	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		// Reading the counts waits for the GPU when a shader wrote them, and a skipped shader needs
-		// none (Marvel's Wolverine: one dispatched ~250 times a frame, ~60 of them over shader output).
+		// none (Marvel's Wolverine: one dispatched ~250 times a frame, ~60 of them over shader
+		// output).
 		auto& buffer = CurrentBuffer();
-		if (m_renderer.GetPipelineCache().SkipsComputeShader(buffer.GetShaders().GetCs(),
-		                                                     buffer.GetRegisters().GetShaderRegisters())) {
+		if (m_renderer.GetPipelineCache().SkipsComputeShader(
+		        buffer.GetShaders().GetCs(), buffer.GetRegisters().GetShaderRegisters())) {
 			return;
 		}
 		vk::DispatchIndirectCommand args;
@@ -1182,7 +1199,8 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 	auto& executor = m_renderer.GetRenderExecutor();
 	if (args.instance_count == 0) {
 		args.instance_count_address = GpuNumInstances();
-		if (args.instance_count_address != 0 && executor.DrawAuto(m_submit_id, CurrentBuffer(), args)) {
+		if (args.instance_count_address != 0 &&
+		    executor.DrawAuto(m_submit_id, CurrentBuffer(), args)) {
 			return;
 		}
 		args.instance_count_address = 0;
@@ -1231,13 +1249,14 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
 	m_renderer.GetOcclusionQueries().Publish();
 
-	// A label on a page a shader wrote goes to the backing store and, in command order, to the cached
-	// buffer (BufferCache::WriteGuestBytes, as WRITE_DATA's labels do): a store would read the page back,
-	// and a backing-only write would leave the cached buffer, which shaders and pre-flush copies read,
-	// without the label. Other labels go through the guest mapping, whose fault keeps a clean cached copy
-	// current.
+	// A label on a page a shader wrote goes to the backing store and, in command order, to the
+	// cached buffer (BufferCache::WriteGuestBytes, as WRITE_DATA's labels do): a store would read
+	// the page back, and a backing-only write would leave the cached buffer, which shaders and
+	// pre-flush copies read, without the label. Other labels go through the guest mapping, whose
+	// fault keeps a clean cached copy current.
 	const auto write_label = [this, address](const void* value, uint64_t size) {
-		if (!m_renderer.GetBufferCache().WriteGuestBytes(reinterpret_cast<uint64_t>(address), value, size)) {
+		if (!m_renderer.GetBufferCache().WriteGuestBytes(reinterpret_cast<uint64_t>(address), value,
+		                                                 size)) {
 			std::memcpy(address, value, size);
 		}
 	};

@@ -43,7 +43,8 @@ public:
 		if (it != m_ranges.begin() && std::prev(it)->second > address) {
 			it = std::prev(it);
 		}
-		// The parts that stay keep their nodes: a hole punched in a range allocates one node, not two after a free.
+		// The parts that stay keep their nodes: a hole punched in a range allocates one node, not
+		// two after a free.
 		while (it != m_ranges.end() && it->first < end) {
 			if (it->first < address) {
 				const auto last = it->second;
@@ -123,19 +124,22 @@ private:
 };
 
 // GPU write tracking: `bits` has a bit for each 4 KiB from `base`, set where a dispatch wrote. Of
-// [vaddr, vaddr + size), the GPU-written (`dirty`) bytes on a set bit become `known` written; those on
-// a clear bit leave `dirty` unless `known` or `keep` holds them, and go to `cleared(begin, end)`.
+// [vaddr, vaddr + size), the GPU-written (`dirty`) bytes on a set bit become `known` written; those
+// on a clear bit leave `dirty` unless `known` or `keep` holds them, and go to `cleared(begin,
+// end)`.
 template <typename Func>
-void ResolveWriteBitmap(RangeSet& dirty, RangeSet& known, const RangeSet& keep, uint64_t base, uint64_t vaddr,
-                        uint64_t size, std::span<const uint32_t> bits, Func&& cleared) {
+void ResolveWriteBitmap(RangeSet& dirty, RangeSet& known, const RangeSet& keep, uint64_t base,
+                        uint64_t vaddr, uint64_t size, std::span<const uint32_t> bits,
+                        Func&& cleared) {
 	constexpr uint64_t Page = 4096;
-	const auto         bit  = [&](uint64_t page) { return ((bits[page / 32u] >> (page % 32u)) & 1u) != 0u; };
-	const uint64_t     pages = bits.size() * 32u;
-	// known and keep are read in place, not merged into a copy: known's ranges in a run the bitmap cleared are the
-	// same before and after the runs it set (those add only within themselves). A copy was a node for each of the
-	// thousands of known ranges of Marvel's Wolverine's 2.7 GB geometry heap, at every tracked write over it.
+	const auto bit = [&](uint64_t page) { return ((bits[page / 32u] >> (page % 32u)) & 1u) != 0u; };
+	const uint64_t pages = bits.size() * 32u;
+	// known and keep are read in place, not merged into a copy: known's ranges in a run the bitmap
+	// cleared are the same before and after the runs it set (those add only within themselves). A
+	// copy was a node for each of the thousands of known ranges of Marvel's Wolverine's 2.7 GB
+	// geometry heap, at every tracked write over it.
 	std::vector<std::pair<uint64_t, uint64_t>> ranges;
-	const auto outside_keep = [&](uint64_t from, uint64_t to) {
+	const auto                                 outside_keep = [&](uint64_t from, uint64_t to) {
 		auto at = from;
 		keep.ForEachInRange(from, to - from, [&](uint64_t first, uint64_t past) {
 			if (at < first) {
@@ -159,7 +163,7 @@ void ResolveWriteBitmap(RangeSet& dirty, RangeSet& known, const RangeSet& keep, 
 			}
 			last = (last / 32u + 1u) * 32u;
 		}
-		last = std::min(last, pages);
+		last             = std::min(last, pages);
 		const auto begin = std::max(vaddr, base + page * Page);
 		const auto end   = std::min(vaddr + size, base + last * Page);
 		page             = last;

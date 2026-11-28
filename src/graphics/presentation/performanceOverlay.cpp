@@ -38,7 +38,7 @@ constexpr float  FRAME_TIME_MEDIUM = 34.0f;
 constexpr size_t COUNTER_COUNT     = static_cast<size_t>(Counter::Count);
 constexpr auto   HITCH_WINDOW      = std::chrono::seconds(10);
 // At least 50 ms per hitch means at most 200 can finish in a ten-second window.
-constexpr size_t HITCH_HISTORY     = 256;
+constexpr size_t HITCH_HISTORY = 256;
 
 using CounterTotals = std::array<uint64_t, COUNTER_COUNT>;
 
@@ -117,26 +117,26 @@ struct FrameWindow {
 
 // Shown values, recomputed once per refresh interval.
 struct Snapshot {
-	double                              fps          = 0.0;
-	double                              frame_ms     = 0.0;
-	double                              max_frame_ms = 0.0;
-	double                              low_fps      = 0.0; // From the 99th percentile.
-	double                              stalled_s    = 0.0;
-	uint32_t                            guest_width  = 0;
-	uint32_t                            guest_height = 0;
-	std::optional<Loader::WolverineRenderStep::ActiveStep> render_step;
-	std::array<double, COUNTER_COUNT>   rates {};
-	std::array<uint64_t, COUNTER_COUNT> totals {};
-	CounterTotals                       deltas {};
-	uint32_t                            frame_count = 0;
-	size_t                              recent_hitches = 0;
-	Hitch                               last_hitch;
-	std::string                         hitch_activity;
-	uint64_t                            shader_compile_peak_ns  = 0;
-	uint64_t                            pipeline_create_peak_ns = 0;
-	Common::HostStats                   host;
-	std::optional<uint64_t>             device_memory;
-	uint64_t                            device_budget = 0;
+	double   fps          = 0.0;
+	double   frame_ms     = 0.0;
+	double   max_frame_ms = 0.0;
+	double   low_fps      = 0.0; // From the 99th percentile.
+	double   stalled_s    = 0.0;
+	uint32_t guest_width  = 0;
+	uint32_t guest_height = 0;
+	std::optional<Loader::WolverineRenderStep::ActiveStep>     render_step;
+	std::array<double, COUNTER_COUNT>                          rates {};
+	std::array<uint64_t, COUNTER_COUNT>                        totals {};
+	CounterTotals                                              deltas {};
+	uint32_t                                                   frame_count    = 0;
+	size_t                                                     recent_hitches = 0;
+	Hitch                                                      last_hitch;
+	std::string                                                hitch_activity;
+	uint64_t                                                   shader_compile_peak_ns  = 0;
+	uint64_t                                                   pipeline_create_peak_ns = 0;
+	Common::HostStats                                          host;
+	std::optional<uint64_t>                                    device_memory;
+	uint64_t                                                   device_budget = 0;
 	std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
 	uint32_t                                                   heap_count = 0;
 	std::array<float, FRAME_HISTORY>                           history {};
@@ -385,9 +385,8 @@ void ResolutionRows(const Snapshot& shown) {
 	} else {
 		Row("3D render", "n/a (no step yet)", NEUTRAL);
 	}
-	Row("Guest output", shown.guest_width != 0
-	                        ? Fmt("%ux%u", shown.guest_width, shown.guest_height)
-	                        : std::string("n/a"));
+	Row("Guest output", shown.guest_width != 0 ? Fmt("%ux%u", shown.guest_width, shown.guest_height)
+	                                           : std::string("n/a"));
 }
 
 void GpuActivityRows(const Snapshot& shown) {
@@ -428,7 +427,7 @@ void FrameTimingRows(const Snapshot& shown) {
 	const auto row = [&](const char* label, double first, double second) {
 		Row(label, shown.frame_count > 0
 		               ? Fmt("%.1f / %.1f", first / shown.frame_count, second / shown.frame_count)
-					   : std::string("n/a"));
+		               : std::string("n/a"));
 	};
 	row("Guest GPU / compile", ms(Counter::GpuThreadBusyNs),
 	    ms(Counter::ShaderCompileNs) + ms(Counter::PipelineCreateNs));
@@ -452,8 +451,8 @@ std::string HitchActivity(const Hitch& hitch) {
 	    Activity {"acquire", ms(Counter::PresentAcquireNs)},
 	    Activity {"overlay", ms(Counter::OverlayNs)},
 	    Activity {"other present",
-		          std::max(0.0, ms(Counter::PresentNs) - ms(Counter::PresentAcquireNs) -
-		                            ms(Counter::OverlayNs))}};
+	              std::max(0.0, ms(Counter::PresentNs) - ms(Counter::PresentAcquireNs) -
+	                                ms(Counter::OverlayNs))}};
 	std::partial_sort(activity.begin(), activity.begin() + 2, activity.end(),
 	                  [](const Activity& a, const Activity& b) { return a.ms > b.ms; });
 	std::string text;
@@ -487,10 +486,9 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 	                           : std::chrono::duration<double>(now - shown.sample_time).count();
 	for (size_t i = 0; i < COUNTER_COUNT; i++) {
 		const auto value = Common::DebugCounters::Get(static_cast<Counter>(i));
-		shown.deltas[i] = seconds > 0.0 ? value - shown.totals[i] : 0;
-		shown.rates[i] =
-		    seconds > 0.0 ? static_cast<double>(shown.deltas[i]) / seconds : 0.0;
-		shown.totals[i] = value;
+		shown.deltas[i]  = seconds > 0.0 ? value - shown.totals[i] : 0;
+		shown.rates[i]   = seconds > 0.0 ? static_cast<double>(shown.deltas[i]) / seconds : 0.0;
+		shown.totals[i]  = value;
 	}
 	if (seconds <= 0.0) {
 		shown.frame_count = 0;
@@ -564,9 +562,10 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 		Row("Hitches (10 s)", Fmt("%zu", shown.recent_hitches),
 		    shown.recent_hitches > 0 ? MEDIUM : GOOD);
 		if (shown.last_hitch.ms > 0.0f) {
-			Row("Last hitch", Fmt("%.0f ms, %.0f s ago", shown.last_hitch.ms,
-			                     std::chrono::duration<double>(shown.sample_time -
-			                                                   shown.last_hitch.time).count()));
+			Row("Last hitch",
+			    Fmt("%.0f ms, %.0f s ago", shown.last_hitch.ms,
+			        std::chrono::duration<double>(shown.sample_time - shown.last_hitch.time)
+			            .count()));
 			Row("  Activity", shown.hitch_activity);
 		}
 		Row("Window", Fmt("%ux%u  %s  %u Hz", extent.width, extent.height,
@@ -607,10 +606,10 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 		}
 		if (host.page_faults_per_s) {
 			// Windows has no per-process count of faults that read from disk.
-			Row("Page faults", host.page_ins_per_s
-			                       ? Fmt("%.0f/s  (%.0f from disk)", *host.page_faults_per_s,
-			                             *host.page_ins_per_s)
-			                       : Fmt("%.0f/s", *host.page_faults_per_s));
+			Row("Page faults",
+			    host.page_ins_per_s
+			        ? Fmt("%.0f/s  (%.0f from disk)", *host.page_faults_per_s, *host.page_ins_per_s)
+			        : Fmt("%.0f/s", *host.page_faults_per_s));
 		}
 		Row("Thermal", ThermalName(host.thermal_pressure), ThermalColor(host.thermal_pressure));
 		const auto emulated = Rate(shown, Counter::EmulatedInstructions);
@@ -835,7 +834,8 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 			shown.max_frame_ms   = frames.max_ms;
 			shown.frame_count    = frames.flips;
 			shown.recent_hitches = frames.RecentHitches(now);
-			shown.last_hitch = frames.hitches[(frames.next_hitch + HITCH_HISTORY - 1) % HITCH_HISTORY];
+			shown.last_hitch =
+			    frames.hitches[(frames.next_hitch + HITCH_HISTORY - 1) % HITCH_HISTORY];
 			shown.stalled_s   = frames.last_flip == Clock::time_point {}
 			                        ? 0.0
 			                        : std::chrono::duration<double>(now - frames.last_flip).count();
@@ -846,7 +846,7 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 			frames.window_start = now;
 		}
 		shown.hitch_activity = HitchActivity(shown.last_hitch);
-		shown_details = details;
+		shown_details        = details;
 		if (shown.history_count > 0) {
 			auto       sorted     = shown.history;
 			const auto end        = sorted.begin() + shown.history_count;

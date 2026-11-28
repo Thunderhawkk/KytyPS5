@@ -58,7 +58,6 @@ struct EventKeyboard {
 	double   timestamp_seconds;
 };
 
-
 static Controller::Axis ControllerAxisFromSdl(int axis_id) {
 	switch (axis_id) {
 		case SDL_GAMEPAD_AXIS_LEFTX: return Controller::Axis::LeftX;
@@ -72,8 +71,7 @@ static Controller::Axis ControllerAxisFromSdl(int axis_id) {
 }
 
 static bool ControllerAxisIsTrigger(int axis_id) {
-	return axis_id == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ||
-	       axis_id == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+	return axis_id == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || axis_id == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
 }
 
 static int ControllerAxisValueFromSdl(int axis_id, int axis_value) {
@@ -202,7 +200,7 @@ static void ToggleDesktopFullscreen() {
 		return;
 	}
 
-	const auto flags = static_cast<uint32_t>(SDL_GetWindowFlags(g_window->window));
+	const auto flags      = static_cast<uint32_t>(SDL_GetWindowFlags(g_window->window));
 	const bool fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0u;
 	if (!SDL_SetWindowFullscreen(g_window->window, !fullscreen)) {
 		LOGF("Toggle fullscreen failed: %s\n", SDL_GetError());
@@ -718,9 +716,8 @@ void WindowContext::ProcessEvent(double time_s) {
 				                      sensor.sensor == SDL_SENSOR_ACCEL ? Controller::Sensor::Accel
 				                                                        : Controller::Sensor::Gyro,
 				                      sensor.data,
-				                      sensor.sensor_timestamp != 0
-				                          ? sensor.sensor_timestamp / 1000
-				                          : sensor.timestamp / 1000);
+				                      sensor.sensor_timestamp != 0 ? sensor.sensor_timestamp / 1000
+				                                                   : sensor.timestamp / 1000);
 			}
 			break;
 		}
@@ -774,7 +771,8 @@ void WindowContext::Run() {
 					return static_cast<double>(count) * 1000.0 / static_cast<double>(elapsed);
 				};
 				UpdateTitle(frames, per_second(frames - title_frames),
-				            Fsr3::FrameGen::Active() ? per_second(presents - title_presents) : -1.0);
+				            Fsr3::FrameGen::Active() ? per_second(presents - title_presents)
+				                                     : -1.0);
 			}
 			title_time     = now;
 			title_frames   = frames;
@@ -816,7 +814,7 @@ static void WindowCreate(WindowContext& context) {
 	if (std::getenv("SDL_VULKAN_LIBRARY") == nullptr) {
 		if (const char* base_path = SDL_GetBasePath(); base_path != nullptr) {
 			const std::string base_path_str = base_path;
-			std::string moltenvk_path = base_path_str + "libMoltenVK.dylib";
+			std::string       moltenvk_path = base_path_str + "libMoltenVK.dylib";
 			if (!Common::File::IsFileExisting(moltenvk_path)) {
 				moltenvk_path = base_path_str + "../Frameworks/libMoltenVK.dylib";
 			}
@@ -955,8 +953,8 @@ static void WindowLoadPngIcon(const std::filesystem::path& path, WindowIcon* ico
 
 	EXIT_IF(icon->pixels == nullptr);
 
-	icon->surface = SDL_CreateSurfaceFrom(width, height, SDL_PIXELFORMAT_RGBA32, icon->pixels,
-	                                      width * 4);
+	icon->surface =
+	    SDL_CreateSurfaceFrom(width, height, SDL_PIXELFORMAT_RGBA32, icon->pixels, width * 4);
 	EXIT_NOT_IMPLEMENTED(icon->surface == nullptr);
 }
 
@@ -994,11 +992,11 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps, double s
 	// With frame generation: the rate shown (real and generated presents), then the game's own.
 	const auto fps = shown_fps >= 0.0 ? fmt::format("{:.0f} (game {:.0f})", shown_fps, current_fps)
 	                                  : fmt::format("{:.0f}", current_fps);
-	auto text = fmt::format(
-	    "[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {}", KYTY_BUILD_LABEL, build_type,
-	    (has_title ? title : ""), (has_title ? ", " : ""), (has_title_id ? title_id : ""),
-	    (has_title_id ? ", " : ""), (has_app_ver ? app_ver : ""), (has_app_ver ? " " : ""),
-	    device_name, processor_name, frame_num, fps);
+	auto text = fmt::format("[{} | {}] {}{}{}{}{}{}[{}] [{}], frame: {}, fps: {}", KYTY_BUILD_LABEL,
+	                        build_type, (has_title ? title : ""), (has_title ? ", " : ""),
+	                        (has_title_id ? title_id : ""), (has_title_id ? ", " : ""),
+	                        (has_app_ver ? app_ver : ""), (has_app_ver ? " " : ""), device_name,
+	                        processor_name, frame_num, fps);
 
 	SDL_SetWindowTitle(window, text.c_str());
 }

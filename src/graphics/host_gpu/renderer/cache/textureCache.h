@@ -9,19 +9,18 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+#include "graphics/host_gpu/renderer/cmdRecorder.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
-#include "graphics/host_gpu/renderer/cmdRecorder.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bitset>
 #include <map>
-#include <span>
-#include <type_traits>
 #include <mutex>
+#include <span>
 #include <type_traits>
 #include <unordered_set>
 #include <vector>
@@ -40,7 +39,7 @@ struct TextureCacheTestAccess;
 namespace BcAlias {
 [[nodiscard]] bool Matches(const ImageInfo& requested, const ImageInfo& cached);
 [[nodiscard]] bool Publish(TextureCache& cache, Image& image);
-void Resolve(TextureCache& cache, ImageId cached, ImageId merged);
+void               Resolve(TextureCache& cache, ImageId cached, ImageId merged);
 } // namespace BcAlias
 
 class TextureCache {
@@ -60,18 +59,20 @@ public:
 	KYTY_CLASS_NO_COPY(TextureCache);
 
 	// With `create` false only an image that exists is returned (or a view of one): none is made.
-	// `plain` (when given) is the found image's lookup stamp when the answer depended on nothing but the images over
-	// the request's pages: an image of the same backing was found (not a stencil plane's record), none of the
-	// candidates is held by level or a block-compressed alias of the request, no grow was pending, nothing was made,
-	// freed or viewed at another level, and `desc` is unchanged. 0 otherwise. While that image's stamp stands, the
-	// same lookup finds it again, and RepeatLookup does the rest of what it did.
-	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false, bool create = true,
-	                                      uint64_t* plain = nullptr);
-	// What a plain lookup that found `id` with `stamp` did beside finding it (the access tick, the LRU touch, the
-	// color-clear materialization), for the same `desc` and its view's base layer as it was asked. False, with nothing
-	// done, when the image's stamp moved or a grow is pending (FindImage completes those first): look up again.
-	[[nodiscard]] bool          RepeatLookup(ImageId id, uint64_t stamp, const ImageDesc& desc,
-	                                         uint32_t metadata_base_layer);
+	// `plain` (when given) is the found image's lookup stamp when the answer depended on nothing
+	// but the images over the request's pages: an image of the same backing was found (not a
+	// stencil plane's record), none of the candidates is held by level or a block-compressed alias
+	// of the request, no grow was pending, nothing was made, freed or viewed at another level, and
+	// `desc` is unchanged. 0 otherwise. While that image's stamp stands, the same lookup finds it
+	// again, and RepeatLookup does the rest of what it did.
+	[[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_format = false, bool create = true,
+	                                uint64_t* plain = nullptr);
+	// What a plain lookup that found `id` with `stamp` did beside finding it (the access tick, the
+	// LRU touch, the color-clear materialization), for the same `desc` and its view's base layer as
+	// it was asked. False, with nothing done, when the image's stamp moved or a grow is pending
+	// (FindImage completes those first): look up again.
+	[[nodiscard]] bool RepeatLookup(ImageId id, uint64_t stamp, const ImageDesc& desc,
+	                                uint32_t metadata_base_layer);
 	// The image's lookup stamp (FindImage), 0 for none.
 	[[nodiscard]] uint64_t      LookupStamp(ImageId id);
 	void                        UpdateImage(ImageId id);
@@ -93,23 +94,26 @@ public:
 	[[nodiscard]] bool HasHeapImageAt(uint64_t address, ImageId own);
 	// A target of the draw being prepared, or its stencil plane, overlaps these bytes.
 	[[nodiscard]] bool HasTargetIn(uint64_t address, uint64_t size);
-	// The bytes HasTargetIn looks for when these images are the draw's targets: theirs and their linked stencil planes',
-	// and those of an image a target merged into, which keeps the flag (ResolveOverlap). No other image can make it true.
-	void AppendTargetBytes(std::span<const ImageId> targets, std::vector<std::pair<uint64_t, uint64_t>>& bytes);
-	// What RepeatLookup reads besides an image's stamp. While it stands every stamp stands too (RestampOwners), so a
-	// lookup repeated under it repeats again, and its touch has nothing left to do (LruCache::Touch).
+	// The bytes HasTargetIn looks for when these images are the draw's targets: theirs and their
+	// linked stencil planes', and those of an image a target merged into, which keeps the flag
+	// (ResolveOverlap). No other image can make it true.
+	void AppendTargetBytes(std::span<const ImageId>                    targets,
+	                       std::vector<std::pair<uint64_t, uint64_t>>& bytes);
+	// What RepeatLookup reads besides an image's stamp. While it stands every stamp stands too
+	// (RestampOwners), so a lookup repeated under it repeats again, and its touch has nothing left
+	// to do (LruCache::Touch).
 	struct LookupState {
-		uint64_t clock = UINT64_MAX;
-		uint64_t tick  = UINT64_MAX;
-		bool     grows = true;
+		uint64_t clock                                = UINT64_MAX;
+		uint64_t tick                                 = UINT64_MAX;
+		bool     grows                                = true;
 		bool     operator==(const LookupState&) const = default;
 	};
 	[[nodiscard]] LookupState GetLookupState() {
 		std::scoped_lock lock {m_lock};
 		return {m_image_change_clock, m_gc_tick, !m_pending_grows.empty()};
 	}
-	// The one part of RepeatLookup that reads guest memory, so nothing can stand in for it: a color image's metadata can
-	// ask for a clear at any time. Such a check can change the state above.
+	// The one part of RepeatLookup that reads guest memory, so nothing can stand in for it: a color
+	// image's metadata can ask for a clear at any time. Such a check can change the state above.
 	[[nodiscard]] static bool HasColorClearCheck(const ImageDesc& desc) {
 		return !desc.info.data.Empty() && (desc.info.metadata.kind == ImageMetadataKind::Dcc ||
 		                                   desc.info.metadata.kind == ImageMetadataKind::Cmask);
@@ -119,14 +123,17 @@ public:
 	}
 	// An image of this backing exists: a lookup for it neither makes nor replaces one.
 	[[nodiscard]] bool HasImageFor(const ImageInfo& info);
-	// Counts changes to the set of images: registrations, unregistrations and images marked for rebind. While it
-	// stands, a lookup that found no image, or HasImageFor, gives the same answer (group reuse and the texture memo,
-	// PrepareBindings).
-	[[nodiscard]] uint64_t ImageSetEpoch() const { return m_image_set_epoch.load(std::memory_order_relaxed); }
-	// The changes RestampOwners made (images registered or unregistered, stencil records linked again), each as the
-	// bytes of the pages it covered: HasImageFor, or a lookup that found no image, gives the same answer for bytes no
-	// later change covers (group reuse, PrepareBindings). ImageChangesSince calls visit(address, end) for every change
-	// after `clock`, false when the list no longer holds them all.
+	// Counts changes to the set of images: registrations, unregistrations and images marked for
+	// rebind. While it stands, a lookup that found no image, or HasImageFor, gives the same answer
+	// (group reuse and the texture memo, PrepareBindings).
+	[[nodiscard]] uint64_t ImageSetEpoch() const {
+		return m_image_set_epoch.load(std::memory_order_relaxed);
+	}
+	// The changes RestampOwners made (images registered or unregistered, stencil records linked
+	// again), each as the bytes of the pages it covered: HasImageFor, or a lookup that found no
+	// image, gives the same answer for bytes no later change covers (group reuse, PrepareBindings).
+	// ImageChangesSince calls visit(address, end) for every change after `clock`, false when the
+	// list no longer holds them all.
 	[[nodiscard]] uint64_t ImageChangeClock() {
 		std::scoped_lock lock {m_lock};
 		return m_image_change_clock;
@@ -165,13 +172,13 @@ public:
 	[[nodiscard]] bool WriteBackImages();
 	// The tick of the latest write-back pending over the range's pages, or 0 when none is.
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
-	void RunGarbageCollector();
+	void                   RunGarbageCollector();
 
 	// A streamed texture is held by level (sparse residency, HeldLevels) when its levels can get
 	// memory one by one: a block-compressed tiled 2D chain whose finest level fills a sparse block.
 	// It is one image for life, and a lower min LOD binds and uploads only the levels added.
-	[[nodiscard]] bool HoldsLevels(Prospero::BufferFormat format, Prospero::TileMode tile, uint32_t width,
-	                               uint32_t height, bool metadata, uint32_t first);
+	[[nodiscard]] bool HoldsLevels(Prospero::BufferFormat format, Prospero::TileMode tile,
+	                               uint32_t width, uint32_t height, bool metadata, uint32_t first);
 	// Before an unmap: the game drops a streamed texture's finest levels by unmapping their pages,
 	// after it raised its min LOD. An image held by level gives those levels' memory back and keeps
 	// the rest, so the unmap does not have to wait for the GPU.
@@ -292,12 +299,13 @@ private:
 		}
 	}
 
-	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, uint32_t resident = HeldLevels::NotHeld);
+	[[nodiscard]] ImageId InsertImage(const ImageInfo& info,
+	                                  uint32_t         resident = HeldLevels::NotHeld);
 	// An image held by level: memory and texels from level `first` on.
-	void                      HoldLevels(ImageId id, uint32_t first);
+	void HoldLevels(ImageId id, uint32_t first);
 	// Deferred grows whose bind the bind thread has sent: the images show the new levels.
-	void                      CompleteGrows();
-	[[nodiscard]] ImageId     GetNullImage(const ImageDesc& desc);
+	void                  CompleteGrows();
+	[[nodiscard]] ImageId GetNullImage(const ImageDesc& desc);
 	// A new lookup stamp for every image over these pages (Image::lookup_stamp).
 	void                      RestampOwners(uint64_t address, uint64_t size);
 	void                      RegisterImage(ImageId id);
@@ -323,13 +331,12 @@ private:
 	                                                ImageId cached);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);
 	void                        RefreshImage(ImageId id);
-	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
-	                                                uint32_t metadata_base_layer);
-	void                        InitializeImage(ImageId id);
-	[[nodiscard]] bool          CanDownload(const Image& image) const;
-	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
-	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
-	                   uint64_t destination_size, uint32_t levels);
+	void MaterializeColorClear(ImageId id, const ImageDesc& desc, uint32_t metadata_base_layer);
+	void InitializeImage(ImageId id);
+	[[nodiscard]] bool CanDownload(const Image& image) const;
+	void               UploadImage(Image& image, Buffer& source, uint64_t source_offset);
+	void               DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
+	                                 uint64_t destination_size, uint32_t levels);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
 	void CommitGpuWrite(Image& image);
 	// Caller holds m_lock. Volume layer ranges select depth slices.
@@ -338,11 +345,10 @@ private:
 	// Caller holds m_lock and ends rendering. Begins rendering `layers` layers of one color mip
 	// through a `format` view, clearing them or, when `clear` is null, loading them; returns the
 	// render area.
-	vk::Rect2D BeginColorRendering(Image& image, vk::Format format, uint32_t level,
-	                               uint32_t layer, uint32_t layers, const vk::ClearValue* clear,
-	                               Cmd command);
-	void PrepareImageCopy(Image& image);
-	void RefreshCopySource(ImageId id);
+	vk::Rect2D BeginColorRendering(Image& image, vk::Format format, uint32_t level, uint32_t layer,
+	                               uint32_t layers, const vk::ClearValue* clear, Cmd command);
+	void       PrepareImageCopy(Image& image);
+	void       RefreshCopySource(ImageId id);
 	[[nodiscard]] bool CopyD16(Image& destination, Image& source);
 	void               CopyImage(ImageId destination, ImageId source);
 	// The depth image's stencil plane record covering exactly range, or none.
@@ -355,16 +361,17 @@ private:
 	[[nodiscard]] bool DownloadImageMemory(ImageId id);
 	[[nodiscard]] bool DownloadQueuedImages();
 
-	GraphicContext&                                   m_graphics;
-	CommandScheduler&                                 m_scheduler;
-	TrackingSpinLock                                  m_lock;
-	PageManager&                                      m_page_manager;
-	BlitHelper                                        m_blit_helper;
-	TileManager                                       m_tiler;
-	BufferCache&                                      m_buffer_cache;
-	Common::SlotVector<Image>                         m_slot_images;
-	ImagePageTable                                    m_image_page_table;
-	std::map<std::pair<vk::Format, Prospero::ImageType>, ImageId> m_null_images; // by format and base type
+	GraphicContext&           m_graphics;
+	CommandScheduler&         m_scheduler;
+	TrackingSpinLock          m_lock;
+	PageManager&              m_page_manager;
+	BlitHelper                m_blit_helper;
+	TileManager               m_tiler;
+	BufferCache&              m_buffer_cache;
+	Common::SlotVector<Image> m_slot_images;
+	ImagePageTable            m_image_page_table;
+	std::map<std::pair<vk::Format, Prospero::ImageType>, ImageId>
+	                                                  m_null_images; // by format and base type
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
 	std::unordered_set<ImageId>                       m_download_images;
 	GroupNotices                                      m_group_notices;
@@ -374,17 +381,18 @@ private:
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
-	uint64_t         m_critical_gc_memory     = 3ull * 1024 * 1024 * 1024;
-	uint64_t         m_gc_tick                = 0;
+	uint64_t              m_critical_gc_memory = 3ull * 1024 * 1024 * 1024;
+	uint64_t              m_gc_tick            = 0;
 	std::atomic<uint64_t> m_image_set_epoch {0}; // ImageSetEpoch
-	uint64_t         m_lookup_clock           = 0; // the last lookup stamp given (RestampOwners)
+	uint64_t              m_lookup_clock = 0;    // the last lookup stamp given (RestampOwners)
 	std::array<std::pair<uint64_t, uint64_t>, 4096> m_image_changes {}; // ImageChangesSince, a ring
-	uint64_t         m_image_change_clock     = 0;
-	bool             m_readback_linear_images = false;
-	std::vector<ImageId> m_pending_grows; // held images with a deferred grow (CompleteGrows)
-	std::vector<ImageId> m_merged_targets; // images a target merged into, while they keep its flag (AppendTargetBytes)
-	bool             m_readback_tiled_images  = false;
-	bool             m_readback_storage_images = false;
+	uint64_t                                        m_image_change_clock     = 0;
+	bool                                            m_readback_linear_images = false;
+	std::vector<ImageId> m_pending_grows;  // held images with a deferred grow (CompleteGrows)
+	std::vector<ImageId> m_merged_targets; // images a target merged into, while they keep its flag
+	                                       // (AppendTargetBytes)
+	bool m_readback_tiled_images   = false;
+	bool m_readback_storage_images = false;
 
 	friend struct TextureCacheTestAccess;
 	friend class BufferCache;

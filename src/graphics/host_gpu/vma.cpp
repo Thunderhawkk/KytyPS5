@@ -41,9 +41,10 @@ bool GraphicContext::CreateAllocator() {
 	info.device           = device;
 	info.pVulkanFunctions = &functions;
 	info.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
-	info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
-	// VMA's default 256 MiB blocks left 0.6-1.2 GB unused inside them in Marvel's Wolverine (Pro mode, Telambang; most of
-	// it in a few blocks holding a handful of allocations). Smaller blocks are freed sooner and leave smaller gaps.
+	info.flags            = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+	// VMA's default 256 MiB blocks left 0.6-1.2 GB unused inside them in Marvel's Wolverine (Pro
+	// mode, Telambang; most of it in a few blocks holding a handful of allocations). Smaller blocks
+	// are freed sooner and leave smaller gaps.
 	info.preferredLargeHeapBlockSize = 64ull * 1024ull * 1024ull;
 	if (memory_budget_ext_enabled) {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
@@ -158,19 +159,19 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT; // see AllocateSparse
 
-	// Near a full card the image goes to system memory, keeping the room for sparse buffer pages (RoomTypes); an image
-	// that may live in video memory only is created there as before.
+	// Near a full card the image goes to system memory, keeping the room for sparse buffer pages
+	// (RoomTypes); an image that may live in video memory only is created there as before.
 	alloc_info.memoryTypeBits = RoomTypes(UINT32_MAX, 0);
 
 	vk::Image::CType native_image = VK_NULL_HANDLE;
-	auto              result       = static_cast<vk::Result>(
+	auto             result       = static_cast<vk::Result>(
 	    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
 	                   &alloc_info, &native_image, &image.allocation, nullptr));
 	if (result != vk::Result::eSuccess && alloc_info.memoryTypeBits != UINT32_MAX) {
 		alloc_info.memoryTypeBits = 0;
-		result = static_cast<vk::Result>(vmaCreateImage(allocator,
-		                                                static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
-		                                                &alloc_info, &native_image, &image.allocation, nullptr));
+		result                    = static_cast<vk::Result>(vmaCreateImage(
+		    allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info), &alloc_info,
+		    &native_image, &image.allocation, nullptr));
 	}
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
@@ -215,9 +216,11 @@ uint32_t GraphicContext::RoomTypes(uint32_t types, uint64_t size) const {
 	const auto& memory = physical_device_memory_properties;
 	uint32_t    local  = 0;
 	for (uint32_t i = 0; i < memory.memoryTypeCount; i++) {
-		if (memory.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal) local |= 1u << i;
+		if (memory.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal)
+			local |= 1u << i;
 	}
-	if ((types & ~local) == 0 || !CanReportMemoryUsage()) return types; // nowhere else to go (or a unified memory GPU)
+	if ((types & ~local) == 0 || !CanReportMemoryUsage())
+		return types; // nowhere else to go (or a unified memory GPU)
 	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
 	vmaGetHeapBudgets(allocator, budgets);
 	for (uint32_t heap = 0; heap < memory.memoryHeapCount; heap++) {
@@ -243,7 +246,9 @@ void GraphicContext::LogFallback(VmaAllocation allocation, const char* what) con
 	if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) return;
 	static std::atomic_bool logged = false;
 	if (logged.exchange(true)) return;
-	LOGF("Video memory full: a %s placed in system memory (slower; logged for the first one only)\n", what);
+	LOGF(
+	    "Video memory full: a %s placed in system memory (slower; logged for the first one only)\n",
+	    what);
 	LogMemoryBudget();
 }
 
@@ -251,9 +256,10 @@ VmaAllocation GraphicContext::AllocateSparse(const vk::MemoryRequirements& image
                                              vk::DeviceMemory& memory, uint64_t& offset) {
 	const VkMemoryRequirements need {size, image.alignment, RoomTypes(image.memoryTypeBits, size)};
 	VmaAllocationCreateInfo    create {};
-	// Preferred, not required: when video memory runs out (a 12 GB card in Telambang, 2026-11-16), VMA goes on to the
-	// other memory types the resource allows, i.e. system memory over PCIe: slower, but drawn, where required exits.
-	create.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	// Preferred, not required: when video memory runs out (a 12 GB card in Telambang, 2026-11-16),
+	// VMA goes on to the other memory types the resource allows, i.e. system memory over PCIe:
+	// slower, but drawn, where required exits.
+	create.preferredFlags        = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	VmaAllocation     allocation = nullptr;
 	VmaAllocationInfo info {};
 	if (vmaAllocateMemory(allocator, &need, &create, &allocation, &info) != VK_SUCCESS) {

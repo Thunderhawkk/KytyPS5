@@ -1,10 +1,10 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
-#include "common/upstreamPaths.h"
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/upstreamPaths.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
@@ -68,7 +68,7 @@ size_t CommandScheduler::CommandPool::Grow() {
 
 vk::CommandBuffer CommandScheduler::CommandPool::Commit(uint64_t tick) {
 	auto       gpu_tick = m_master.KnownGpuTick();
-	const auto search   = [this, &gpu_tick, tick](size_t begin, size_t end) -> std::optional<size_t> {
+	const auto search = [this, &gpu_tick, tick](size_t begin, size_t end) -> std::optional<size_t> {
 		for (size_t index = begin; index < end; ++index) {
 			if (gpu_tick >= m_ticks[index]) {
 				m_ticks[index] = tick;
@@ -100,15 +100,17 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 	return g_deferred_callback_scheduler != nullptr;
 }
 
-CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics, bool record_thread)
+CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics,
+                                   bool record_thread)
     : m_master(graphics), m_sparse(graphics), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
 	if (graphics.sparse_queue) {
 		m_sparse_thread = std::jthread([this](std::stop_token stop) { SparseThread(stop); });
 	}
-	// The Vulkan calls of the GPU thread's command buffers go to a recording thread, on before the first command buffer
-	// begins; KYTY_RECORD_THREAD=0 keeps them on the GPU thread. KYTY_RECORD_VERIFY=1 also checks every packet.
+	// The Vulkan calls of the GPU thread's command buffers go to a recording thread, on before the
+	// first command buffer begins; KYTY_RECORD_THREAD=0 keeps them on the GPU thread.
+	// KYTY_RECORD_VERIFY=1 also checks every packet.
 	const auto* thread = std::getenv("KYTY_RECORD_THREAD");
 	if (record_thread && (thread == nullptr || std::strcmp(thread, "0") != 0)) {
 		const auto* verify = std::getenv("KYTY_RECORD_VERIFY");
@@ -124,10 +126,13 @@ CommandScheduler::~CommandScheduler() {
 
 // Pending binds go out at the next submit, binds first: their batch is the next value of
 // m_sparse, the unbinds' the one after at most.
-uint64_t CommandScheduler::BindSparse(vk::Image image, const vk::SparseImageMemoryBind& level, bool deferred) {
+uint64_t CommandScheduler::BindSparse(vk::Image image, const vk::SparseImageMemoryBind& level,
+                                      bool deferred) {
 	// Binds go before unbinds: an unbind of this level still waiting would undo this bind.
 	std::erase_if(m_sparse_unbinds, [&](const SparseBind& unbind) {
-		if (unbind.image != image || unbind.level.subresource.mipLevel != level.subresource.mipLevel) return false;
+		if (unbind.image != image ||
+		    unbind.level.subresource.mipLevel != level.subresource.mipLevel)
+			return false;
 		m_sparse_retired.emplace_back(m_sparse.CurrentTick(), unbind.unbound); // free once rebound
 		return true;
 	});
@@ -144,8 +149,8 @@ uint64_t CommandScheduler::SendSparseGrows() {
 		return 0u;
 	}
 	if (Threaded()) {
-		// The value now, in order; the batch goes to the bind thread after the submits queued before it, as it
-		// would without the recording thread.
+		// The value now, in order; the batch goes to the bind thread after the submits queued
+		// before it, as it would without the recording thread.
 		struct P {
 			CommandScheduler* self;
 			SparseBatch*      batch;
@@ -198,8 +203,9 @@ uint64_t CommandScheduler::SendSparse(std::vector<SparseBind>& binds, vk::Semaph
 	return signal;
 }
 
-CommandScheduler::SparseBatch CommandScheduler::MakeSparse(std::vector<SparseBind>& binds, vk::Semaphore wait,
-                                                           uint64_t wait_value) {
+CommandScheduler::SparseBatch CommandScheduler::MakeSparse(std::vector<SparseBind>& binds,
+                                                           vk::Semaphore            wait,
+                                                           uint64_t                 wait_value) {
 	// Values are given here, in order: a submit may wait for a batch the bind thread has not sent
 	// yet (a timeline semaphore allows the wait before the signal).
 	SparseBatch batch {.binds      = std::move(binds),
@@ -418,8 +424,9 @@ void CommandScheduler::Wait(uint64_t tick) {
 	}
 }
 
-// A driver wait for a value no submit has sent yet is legal and silent: it would park behind the recording thread with
-// nothing in a stack to say so. Wait for the send first; a blocked recording thread then shows here.
+// A driver wait for a value no submit has sent yet is legal and silent: it would park behind the
+// recording thread with nothing in a stack to say so. Wait for the send first; a blocked recording
+// thread then shows here.
 void CommandScheduler::WaitSent(uint64_t tick) {
 	for (auto sent = m_sent_tick.load(std::memory_order_acquire); sent < tick;
 	     sent      = m_sent_tick.load(std::memory_order_acquire)) {
@@ -428,8 +435,9 @@ void CommandScheduler::WaitSent(uint64_t tick) {
 }
 
 void CommandScheduler::PopPendingOperations() {
-	// Thousands of calls a frame, nearly all with nothing pending: no lock, and only every eighth call asks the driver
-	// for the tick (IsFree asks for itself when it needs a newer one). An operation queued by now waits for a later tick.
+	// Thousands of calls a frame, nearly all with nothing pending: no lock, and only every eighth
+	// call asks the driver for the tick (IsFree asks for itself when it needs a newer one). An
+	// operation queued by now waits for a later tick.
 	if (m_pending_count.load(std::memory_order_acquire) == 0u) {
 		thread_local uint32_t calls = 0;
 		if ((++calls & 7u) == 0u) m_master.Refresh();
@@ -490,7 +498,7 @@ bool CommandScheduler::HasPendingPriorityOperations() {
 
 uint64_t CommandScheduler::LastPriorityTick() {
 	std::lock_guard lock(m_operation_mutex);
-	uint64_t tick = m_priority_active ? m_priority_active_tick : 0;
+	uint64_t        tick = m_priority_active ? m_priority_active_tick : 0;
 	if (!m_priority_operations.empty()) {
 		tick = std::max(tick, m_priority_operations.back().tick);
 	}
@@ -620,9 +628,10 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 			RequireSparse(SendSparse(m_sparse_binds, nullptr, 0));
 		}
 		if (m_sparse_required != 0) {
-			// The queue waits only for a batch already sent: NVIDIA's bind waits for this queue in turn
-			// (a submit waiting for an unsent bind deadlocked).
-			for (auto sent = m_sparse_sent.load(); sent < m_sparse_required; sent = m_sparse_sent.load()) {
+			// The queue waits only for a batch already sent: NVIDIA's bind waits for this queue in
+			// turn (a submit waiting for an unsent bind deadlocked).
+			for (auto sent = m_sparse_sent.load(); sent < m_sparse_required;
+			     sent      = m_sparse_sent.load()) {
 				m_sparse_sent.wait(sent);
 			}
 			submit.AddWait(m_sparse.Handle(), std::exchange(m_sparse_required, 0));
@@ -671,7 +680,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 }
 
 uint64_t CommandScheduler::SubmitThreaded(SubmitInfo& submit) {
-	// Everything the direct Submit decides, decided here in the same order; the recording thread only sends.
+	// Everything the direct Submit decides, decided here in the same order; the recording thread
+	// only sends.
 	auto job = std::make_unique<SubmitJob>();
 	if (!m_sparse_binds.empty()) {
 		job->binds = std::make_unique<SparseBatch>(MakeSparse(m_sparse_binds, nullptr, 0));
@@ -684,7 +694,8 @@ uint64_t CommandScheduler::SubmitThreaded(SubmitInfo& submit) {
 	job->tick = m_master.NextTick();
 	submit.AddSignal(m_master.Handle(), job->tick);
 	if (!m_sparse_unbinds.empty()) {
-		job->unbinds = std::make_unique<SparseBatch>(MakeSparse(m_sparse_unbinds, m_master.Handle(), job->tick));
+		job->unbinds = std::make_unique<SparseBatch>(
+		    MakeSparse(m_sparse_unbinds, m_master.Handle(), job->tick));
 	}
 	job->submit          = submit;
 	job->debug_op        = m_command.m_debug_op;
@@ -745,8 +756,9 @@ uint64_t CommandScheduler::SubmitThreaded(SubmitInfo& submit) {
 		self.m_sent_tick.notify_all();
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 		if (result != vk::Result::eSuccess) {
-			ReportVulkanFatal("vkQueueSubmit", result, job.tick, job.debug_op, job.debug_submit_id, job.debug_arg0,
-			                  job.debug_arg1, job.debug_arg2, job.debug_arg3, job.debug_arg4);
+			ReportVulkanFatal("vkQueueSubmit", result, job.tick, job.debug_op, job.debug_submit_id,
+			                  job.debug_arg0, job.debug_arg1, job.debug_arg2, job.debug_arg3,
+			                  job.debug_arg4);
 		}
 		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 		back.command = nullptr;
@@ -755,10 +767,11 @@ uint64_t CommandScheduler::SubmitThreaded(SubmitInfo& submit) {
 	FreeSparse();
 	m_command.m_open = false;
 
-	// At most four command buffers wait for the recording thread: it bounds the memory the stream holds and how far
-	// a wait for a tick lags behind its submit.
+	// At most four command buffers wait for the recording thread: it bounds the memory the stream
+	// holds and how far a wait for a tick lags behind its submit.
 	m_submit_marks.push_back(m_stream->Appended());
-	while (!m_submit_marks.empty() && m_submit_marks.front() <= m_stream->Executed()) m_submit_marks.pop_front();
+	while (!m_submit_marks.empty() && m_submit_marks.front() <= m_stream->Executed())
+		m_submit_marks.pop_front();
 	if (m_submit_marks.size() > 4) {
 		m_backlog_waits++;
 		m_stream->WaitExecuted(m_submit_marks.front());
@@ -768,10 +781,12 @@ uint64_t CommandScheduler::SubmitThreaded(SubmitInfo& submit) {
 	return tick;
 }
 
-// Between command buffers only (BeginCommand), so each one is recorded one way from begin to submit.
+// Between command buffers only (BeginCommand), so each one is recorded one way from begin to
+// submit.
 void CommandScheduler::SwitchRecording() {
 	if (Threaded()) {
-		// Everything queued, the last submit and heap writes included, goes out before direct recording starts.
+		// Everything queued, the last submit and heap writes included, goes out before direct
+		// recording starts.
 		m_stream->Drain();
 		m_submit_marks.clear();
 	}
@@ -785,16 +800,18 @@ void CommandScheduler::EnableRecordingThread(bool verify, bool on) {
 	m_back.device    = m_graphics.device;
 	m_back.scheduler = this;
 	m_stream         = std::make_unique<Common::PacketStream>(
-        &m_back, verify, 1024, [](void* /*context*/, Common::PacketStream::Run run, size_t bytes) {
-            static std::atomic<uint32_t> logged = 0;
-            if (logged.fetch_add(1) < 32) {
-                LOGF("Recording thread: a packet changed between queueing and recording (run %p, %zu bytes)\n",
-                     reinterpret_cast<void*>(run), bytes);
-            }
-        });
+	    &m_back, verify, 1024, [](void* /*context*/, Common::PacketStream::Run run, size_t bytes) {
+		    static std::atomic<uint32_t> logged = 0;
+		    if (logged.fetch_add(1) < 32) {
+			    LOGF("Recording thread: a packet changed between queueing and recording (run %p, "
+			         "%zu bytes)\n",
+			         reinterpret_cast<void*>(run), bytes);
+		    }
+	    });
 	m_stream->Start();
 	struct P {};
-	Cmd(*m_stream).PutBack(P {}, [](CmdBack&, const P&) { KYTY_PROFILER_THREAD("Thread_GpuRecord"); });
+	Cmd(*m_stream).PutBack(P {},
+	                       [](CmdBack&, const P&) { KYTY_PROFILER_THREAD("Thread_GpuRecord"); });
 	m_stream->Publish();
 	m_threaded.store(on, std::memory_order_relaxed);
 	m_threaded_wanted = on;
@@ -809,23 +826,26 @@ vk::CommandBuffer CommandScheduler::DrainRecording(const char* file, uint32_t li
 	EXIT_IF(!Threaded());
 	m_drains++;
 	std::string site = file;
-	if (const auto slash = site.find_last_of("/\\"); slash != std::string::npos) site.erase(0, slash + 1);
+	if (const auto slash = site.find_last_of("/\\"); slash != std::string::npos)
+		site.erase(0, slash + 1);
 	m_drain_sites[site + ":" + std::to_string(line)]++;
 	m_stream->Drain();
 	return m_back.command;
 }
 
-// Every 5 s with the recording thread: command buffers, packets, drains (raw Handle() uses, where the GPU thread
-// waited for the recording thread) by site, waits for a backlog or a block, and packets that changed (verify).
+// Every 5 s with the recording thread: command buffers, packets, drains (raw Handle() uses, where
+// the GPU thread waited for the recording thread) by site, waits for a backlog or a block, and
+// packets that changed (verify).
 void CommandScheduler::ReportRecording() {
 	m_report_buffers++;
-	const auto now = static_cast<uint64_t>(
-	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-	        .count());
+	const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+	                                           std::chrono::steady_clock::now().time_since_epoch())
+	                                           .count());
 	if (m_report_time == 0) m_report_time = now;
 	if (now - m_report_time < 5000) return;
 	std::vector<std::pair<uint64_t, std::string>> sites;
-	for (const auto& [site, count]: m_drain_sites) sites.emplace_back(count, site);
+	for (const auto& [site, count]: m_drain_sites)
+		sites.emplace_back(count, site);
 	std::sort(sites.rbegin(), sites.rend());
 	std::string top;
 	for (size_t i = 0; i < sites.size() && i < 6; i++) {
@@ -833,8 +853,8 @@ void CommandScheduler::ReportRecording() {
 	}
 	const auto packets = m_stream->Appended();
 	LOGF("Recording thread (5 s): %" PRIu64 " command buffers, %" PRIu64 " packets, %" PRIu64
-	     " drains%s, %" PRIu64 " backlog waits, %" PRIu64 " block waits, %" PRIu64 " changed, %" PRIu64
-	     " queued from other threads\n",
+	     " drains%s, %" PRIu64 " backlog waits, %" PRIu64 " block waits, %" PRIu64
+	     " changed, %" PRIu64 " queued from other threads\n",
 	     m_report_buffers, packets - m_report_packets, m_drains - m_report_drains, top.c_str(),
 	     m_backlog_waits - m_report_waits, m_stream->BackpressureWaits(), m_stream->Mismatches(),
 	     m_stream->ForeignAppends());

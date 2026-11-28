@@ -337,15 +337,15 @@ struct PthreadMutexPrivate {
 		Waiter*                 previous = nullptr;
 		Waiter*                 next     = nullptr;
 	};
-	uint8_t                 reserved[256];
-	std::string             name;
-	std::mutex              m;
-	Pthread                 owner     = nullptr;
-	uint32_t                count     = 0;
-	int                     type      = 1;
-	int                     pprotocol = PTHREAD_PRIO_NONE;
-	Waiter*                 first_waiter = nullptr;
-	Waiter*                 last_waiter  = nullptr;
+	uint8_t     reserved[256];
+	std::string name;
+	std::mutex  m;
+	Pthread     owner        = nullptr;
+	uint32_t    count        = 0;
+	int         type         = 1;
+	int         pprotocol    = PTHREAD_PRIO_NONE;
+	Waiter*     first_waiter = nullptr;
+	Waiter*     last_waiter  = nullptr;
 };
 
 struct PthreadMutexattrPrivate {
@@ -380,23 +380,23 @@ struct PthreadGuestData {
 static_assert(sizeof(PthreadGuestData) == 4096);
 
 struct PthreadPrivate {
-	PthreadGuestData      guest;
-	std::string           name;
-	pthread_t             p;
-	PthreadAttr           attr;
-	pthread_entry_func_t  entry;
-	void*                 arg;
-	int                   unique_id;
-	std::atomic_bool      detached;
-	std::atomic_bool      almost_done;
-	std::atomic_bool      free;
-	uint64_t              host_thread_id;
-	uintptr_t             guest_host_rbx;
-	uintptr_t             guest_host_rsp;
-	uintptr_t             guest_host_rbp;
-	uint64_t              cond_sequence = 0;
+	PthreadGuestData        guest;
+	std::string             name;
+	pthread_t               p;
+	PthreadAttr             attr;
+	pthread_entry_func_t    entry;
+	void*                   arg;
+	int                     unique_id;
+	std::atomic_bool        detached;
+	std::atomic_bool        almost_done;
+	std::atomic_bool        free;
+	uint64_t                host_thread_id;
+	uintptr_t               guest_host_rbx;
+	uintptr_t               guest_host_rsp;
+	uintptr_t               guest_host_rbp;
+	uint64_t                cond_sequence = 0;
 	std::condition_variable cond_cv;
-	std::atomic<uint64_t> pending_signal_mask {0};
+	std::atomic<uint64_t>   pending_signal_mask {0};
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	uintptr_t guest_host_gs8;
 	uintptr_t guest_host_gs10;
@@ -447,12 +447,13 @@ struct PthreadCondattrPrivate {
 };
 
 struct PthreadCondPrivate {
-	uint8_t                 reserved[256];
-	std::string             name;
-	std::mutex              m;
-	KernelClockid           clock_id = KERNEL_CLOCK_REALTIME;
-	std::vector<Pthread>    waiters;
-	std::atomic<uint32_t>   in_flight {0}; // waits still touching this: a signal takes them off `waiters` first
+	uint8_t               reserved[256];
+	std::string           name;
+	std::mutex            m;
+	KernelClockid         clock_id = KERNEL_CLOCK_REALTIME;
+	std::vector<Pthread>  waiters;
+	std::atomic<uint32_t> in_flight {
+	    0}; // waits still touching this: a signal takes them off `waiters` first
 };
 
 static void CondAddWaiter(PthreadCondPrivate* cond, Pthread thread) {
@@ -528,11 +529,11 @@ static void CondWaitUntil(std::unique_lock<std::mutex>& lock, std::condition_var
 		if (remaining <= coarse_margin) {
 			lock.unlock();
 			if (remaining > yield_margin) {
-				Common::Thread::SleepMicro(static_cast<uint32_t>(
-				    std::chrono::duration_cast<std::chrono::microseconds>(
-				        std::min<std::chrono::steady_clock::duration>(remaining - yield_margin,
-				                                                      fine_slice))
-				        .count()));
+				Common::Thread::SleepMicro(
+				    static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+				                              std::min<std::chrono::steady_clock::duration>(
+				                                  remaining - yield_margin, fine_slice))
+				                              .count()));
 			} else {
 				std::this_thread::yield();
 			}
@@ -1279,8 +1280,8 @@ static int PthreadRwlockInitNamed(PthreadRwlock* rwlock, const PthreadRwlockattr
                                   const char* name);
 static int PthreadCondInitNamed(PthreadCond* cond, const PthreadCondattr* attr, const char* name);
 
-static void NativeMutexRemoveWaiter(PthreadMutexPrivate* mutex,
-                                     PthreadMutexPrivate::Waiter* waiter) {
+static void NativeMutexRemoveWaiter(PthreadMutexPrivate*         mutex,
+                                    PthreadMutexPrivate::Waiter* waiter) {
 	if (waiter->previous != nullptr) {
 		waiter->previous->next = waiter->next;
 	} else {
@@ -1332,12 +1333,11 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 	} else {
 		mutex->first_waiter = &waiter;
 	}
-	mutex->last_waiter = &waiter;
-	const auto deadline = timeout_us != nullptr
-	                          ? std::chrono::steady_clock::now() +
-	                                std::chrono::microseconds(*timeout_us)
-	                          : std::chrono::steady_clock::time_point::max();
-	int result = OK;
+	mutex->last_waiter  = &waiter;
+	const auto deadline = timeout_us != nullptr ? std::chrono::steady_clock::now() +
+	                                                  std::chrono::microseconds(*timeout_us)
+	                                            : std::chrono::steady_clock::time_point::max();
+	int        result   = OK;
 	while (mutex->owner != self) {
 		const auto now = std::chrono::steady_clock::now();
 		if (now >= deadline) {
@@ -1345,8 +1345,8 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 			result = ETIMEDOUT;
 			break;
 		}
-		waiter.cv.wait_until(lock, std::min(deadline, now +
-		    std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+		waiter.cv.wait_until(
+		    lock, std::min(deadline, now + std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
 		if (mutex->owner != self) {
 			lock.unlock();
 			KernelDispatchPendingSignalForCurrentThread();
@@ -2920,8 +2920,8 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 
 	std::unique_lock cond_lock(cond_value->m);
 	cond_value->in_flight++;
-	auto*            thread          = g_pthread_self;
-	const auto       thread_sequence = thread->cond_sequence;
+	auto*      thread          = g_pthread_self;
+	const auto thread_sequence = thread->cond_sequence;
 	CondAddWaiter(cond_value, thread);
 
 	uint32_t recurse = 0;
@@ -2994,8 +2994,8 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 
 	std::unique_lock cond_lock(cond_value->m);
 	cond_value->in_flight++;
-	auto*            thread          = g_pthread_self;
-	const auto       thread_sequence = thread->cond_sequence;
+	auto*      thread          = g_pthread_self;
+	const auto thread_sequence = thread->cond_sequence;
 	CondAddWaiter(cond_value, thread);
 
 	uint32_t recurse = 0;
@@ -3055,8 +3055,8 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 
 	std::unique_lock cond_lock(cond_value->m);
 	cond_value->in_flight++;
-	auto*            thread          = g_pthread_self;
-	const auto       thread_sequence = thread->cond_sequence;
+	auto*      thread          = g_pthread_self;
+	const auto thread_sequence = thread->cond_sequence;
 	CondAddWaiter(cond_value, thread);
 
 	uint32_t recurse = 0;

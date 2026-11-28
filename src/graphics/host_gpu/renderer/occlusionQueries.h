@@ -2,8 +2,8 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_OCCLUSIONQUERIES_H_
 
 #include "common/common.h"
-#include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/host_gpu/renderer/cmdRecorder.h"
+#include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstdint>
 #include <vector>
@@ -39,10 +39,8 @@ public:
 	[[nodiscard]] bool Enabled() const { return m_pool != nullptr; }
 
 	// In the draw's rendering: the query that counts its samples, or -1.
-	[[nodiscard]] int32_t Begin(Cmd command) {
-		return m_open == 0 ? -1 : BeginQuery(command);
-	}
-	void End(Cmd command, int32_t query) const {
+	[[nodiscard]] int32_t Begin(Cmd command) { return m_open == 0 ? -1 : BeginQuery(command); }
+	void                  End(Cmd command, int32_t query) const {
 		if (query >= 0) {
 			command.endQuery(m_pool, static_cast<uint32_t>(query));
 		}

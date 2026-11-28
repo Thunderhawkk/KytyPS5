@@ -47,10 +47,11 @@ struct Presenter::Frame {
 	bool          hdr          = false;
 	bool          blank        = false;
 	// Frame generation's newest prepared frame when this flip was made (0: none, no motion).
-	uint64_t      fg_frame     = 0;
-	// Frame generation: the flip buffer before the game drew its HUD (WolverineHudless), when taken.
-	VulkanImage   hudless;
-	bool          has_hudless = false;
+	uint64_t fg_frame = 0;
+	// Frame generation: the flip buffer before the game drew its HUD (WolverineHudless), when
+	// taken.
+	VulkanImage hudless;
+	bool        has_hudless = false;
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(Cmd command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -188,8 +189,7 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	}
 }
 
-void Presenter::Frame::Transit(Cmd command, vk::ImageLayout layout,
-                               vk::AccessFlags2 access) {
+void Presenter::Frame::Transit(Cmd command, vk::ImageLayout layout, vk::AccessFlags2 access) {
 	const auto     stage  = access == vk::AccessFlagBits2::eTransferRead ||
 	                                access == vk::AccessFlagBits2::eTransferWrite
 	                            ? vk::PipelineStageFlagBits2::eTransfer
@@ -259,41 +259,45 @@ public:
 	[[nodiscard]] bool   NeedsResize() const;
 	[[nodiscard]] Status AcquireNextImage(CommandScheduler& scheduler);
 	[[nodiscard]] bool   PrepareSystemOverlay();
-	void     RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer& command, Presenter::Frame* source,
-	                               const Presenter::Layer& overlay, bool draw_system_overlay);
+	void     RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer& command,
+	                               Presenter::Frame* source, const Presenter::Layer& overlay,
+	                               bool draw_system_overlay);
 	uint64_t Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present();
 
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
 		return static_cast<uint32_t>(m_images.size());
 	}
-	[[nodiscard]] vk::Format Format() const noexcept { return m_format; }
-	[[nodiscard]] bool       FrameGeneration() const noexcept { return m_frame_generation; }
+	[[nodiscard]] vk::Format       Format() const noexcept { return m_format; }
+	[[nodiscard]] bool             FrameGeneration() const noexcept { return m_frame_generation; }
 	[[nodiscard]] vk::SwapchainKHR Handle() const noexcept { return m_handle; }
 	// Where RecordPresentCommands put the game image.
 	[[nodiscard]] vk::Rect2D GameRect() const noexcept { return m_game_rect; }
 	// The HUD-less image RecordPresentCommands made for this present (shader-read), or null.
-	[[nodiscard]] vk::Image Hudless() const noexcept { return m_hudless_ready ? m_hudless.image : nullptr; }
+	[[nodiscard]] vk::Image Hudless() const noexcept {
+		return m_hudless_ready ? m_hudless.image : nullptr;
+	}
 	[[nodiscard]] bool IsHdrSupported() const noexcept { return m_hdr_supported.load(); }
-	bool SetHdr(bool hdr) {
+	bool               SetHdr(bool hdr) {
 		const bool changed = m_hdr_active != (hdr && IsHdrSupported());
-		m_hdr_requested = hdr;
+		m_hdr_requested    = hdr;
 		return changed;
 	}
 
 private:
 	vk::SurfaceFormatKHR SelectFormat();
-	void Destroy();
+	void                 Destroy();
 	// Frame generation's swapchain takes images to present in SHADER_READ_ONLY_OPTIMAL.
 	[[nodiscard]] vk::ImageLayout PresentLayout() const noexcept {
-		return m_frame_generation ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::ePresentSrcKHR;
+		return m_frame_generation ? vk::ImageLayout::eShaderReadOnlyOptimal
+		                          : vk::ImageLayout::ePresentSrcKHR;
 	}
 	void DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
 	               const vk::Rect2D& rect);
 
 	WindowContext&   m_window;
-	vk::SwapchainKHR m_handle = nullptr;
-	vk::Format       m_format = vk::Format::eUndefined;
+	vk::SwapchainKHR m_handle           = nullptr;
+	vk::Format       m_format           = vk::Format::eUndefined;
 	bool             m_frame_generation = false;
 	vk::Rect2D       m_game_rect {};
 	VulkanImage      m_hudless;
@@ -316,8 +320,9 @@ private:
 	vk::Sampler                    m_overlay_sampler     = nullptr;
 	uint32_t                       m_image_index         = 0;
 	uint32_t                       m_frame_index         = 0;
-	// A suboptimal acquire or present still shows the frame; the swapchain is made again before the next one.
-	bool                           m_suboptimal          = false;
+	// A suboptimal acquire or present still shows the frame; the swapchain is made again before the
+	// next one.
+	bool m_suboptimal = false;
 };
 
 struct Presenter::Impl {
@@ -334,7 +339,8 @@ struct Presenter::Impl {
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::SwapchainRecreations);
 		swapchain.Recreate(status == Swapchain::Status::SurfaceLost);
 		if (swapchain.Handle() == nullptr) {
-			LOGF("Vulkan swapchain: the window has no area (minimised); presenting waits until it has\n");
+			LOGF("Vulkan swapchain: the window has no area (minimised); presenting waits until it "
+			     "has\n");
 			return;
 		}
 		frames.SetFormat(swapchain.Format());
@@ -423,8 +429,10 @@ void Swapchain::Create() {
 	const auto& surface = m_window.surface_capabilities;
 	EXIT_NOT_IMPLEMENTED(surface.formats.empty());
 	// A minimised Win32 window reports a 0x0 extent, and no swapchain may be created for it
-	// (VUID-VkSwapchainCreateInfoKHR-imageExtent-01689). Presenting creates it once the window has an area.
-	if (surface.capabilities.currentExtent.width == 0 || surface.capabilities.currentExtent.height == 0) {
+	// (VUID-VkSwapchainCreateInfoKHR-imageExtent-01689). Presenting creates it once the window has
+	// an area.
+	if (surface.capabilities.currentExtent.width == 0 ||
+	    surface.capabilities.currentExtent.height == 0) {
 		return;
 	}
 
@@ -450,7 +458,7 @@ void Swapchain::Create() {
 	        ? vk::CompositeAlphaFlagBitsKHR::eOpaque
 	        : vk::CompositeAlphaFlagBitsKHR::eInherit;
 
-	const auto format = SelectFormat();
+	const auto format             = SelectFormat();
 	m_format                      = format.format;
 	const auto swapchain_features = graphics.GetFormatProperties(m_format).optimalTilingFeatures;
 	if (!static_cast<bool>(swapchain_features & vk::FormatFeatureFlagBits::eBlitDst)) {
@@ -488,17 +496,18 @@ void Swapchain::Create() {
 	}
 	create_info.clipped = VK_TRUE;
 	m_frame_generation  = Fsr3::FrameGen::Active();
-	RequireVulkanSuccess(m_frame_generation ? Fsr3::FrameGen::CreateSwapchain(create_info, &m_handle)
-	                                        : graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
+	RequireVulkanSuccess(m_frame_generation
+	                         ? Fsr3::FrameGen::CreateSwapchain(create_info, &m_handle)
+	                         : graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
 	                     "vkCreateSwapchainKHR");
 	EXIT_IF(m_handle == nullptr);
 	LOGF("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
 
-	m_images = EnumerateVulkan<vk::Image>(
-	    "vkGetSwapchainImagesKHR", [&](uint32_t* count, vk::Image* images) {
-		    return m_frame_generation ? Fsr3::FrameGen::GetSwapchainImages(m_handle, count, images)
-		                              : graphics.device.getSwapchainImagesKHR(m_handle, count, images);
-	    });
+	m_images = EnumerateVulkan<vk::Image>("vkGetSwapchainImagesKHR", [&](uint32_t*  count,
+	                                                                     vk::Image* images) {
+		return m_frame_generation ? Fsr3::FrameGen::GetSwapchainImages(m_handle, count, images)
+		                          : graphics.device.getSwapchainImagesKHR(m_handle, count, images);
+	});
 	EXIT_NOT_IMPLEMENTED(m_images.empty());
 
 	m_image_views.resize(m_images.size());
@@ -629,12 +638,12 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	// Repeated frames can wrap the semaphore ring without acquiring a new source frame.
 	// Wait for the submission that consumed this slot before signaling it again.
 	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
-	const auto result =
-	    m_frame_generation
-	        ? Fsr3::FrameGen::AcquireNextImage(m_handle, m_image_acquired[m_frame_index], &m_image_index)
-	        : m_window.graphic_ctx.device.acquireNextImageKHR(m_handle, std::numeric_limits<uint64_t>::max(),
-	                                                          m_image_acquired[m_frame_index], nullptr,
-	                                                          &m_image_index);
+	const auto result = m_frame_generation
+	                        ? Fsr3::FrameGen::AcquireNextImage(
+	                              m_handle, m_image_acquired[m_frame_index], &m_image_index)
+	                        : m_window.graphic_ctx.device.acquireNextImageKHR(
+	                              m_handle, std::numeric_limits<uint64_t>::max(),
+	                              m_image_acquired[m_frame_index], nullptr, &m_image_index);
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eSuboptimalKHR:
@@ -786,8 +795,8 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 	                       (frame.hdr ? 4u : 0u) |
 	                       (frame.image.format == vk::Format::eR16G16B16A16Sfloat ? 8u : 0u) |
 	                       (layer.bus == 0 ? 16u : 0u);
-	command.pushConstants(m_overlay_layout, vk::ShaderStageFlagBits::eFragment, 0,
-	                      sizeof(flags), &flags);
+	command.pushConstants(m_overlay_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(flags),
+	                      &flags);
 	command.bindPipeline(vk::PipelineBindPoint::eGraphics, m_overlay_pipeline);
 	vk::RenderingAttachmentInfo attachment {};
 	attachment.imageView   = m_image_views[m_image_index];
@@ -812,8 +821,9 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 	command.endRendering();
 }
 
-void Swapchain::RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer& command, Presenter::Frame* source,
-                                      const Presenter::Layer& overlay, bool draw_system_overlay) {
+void Swapchain::RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer& command,
+                                      Presenter::Frame* source, const Presenter::Layer& overlay,
+                                      bool draw_system_overlay) {
 	auto       vk_command      = command.Handle();
 	const bool convert_source  = source != nullptr && source->hdr && !m_hdr_active;
 	const bool blit_source     = source != nullptr && !convert_source;
@@ -852,9 +862,9 @@ void Swapchain::RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer
 
 	const auto* aspect_source = source != nullptr ? source : overlay.frame;
 	const auto  game_rect     = !Config::StretchEnabled() && aspect_source != nullptr
-	                               ? FitAspect(aspect_source->image.extent, m_extent)
-	                               : vk::Rect2D {{0, 0}, m_extent};
-	m_game_rect = game_rect;
+	                                ? FitAspect(aspect_source->image.extent, m_extent)
+	                                : vk::Rect2D {{0, 0}, m_extent};
+	m_game_rect               = game_rect;
 	if (source == nullptr || game_rect.extent != m_extent) {
 		const vk::ClearColorValue black {};
 		vk_command.clearColorImage(m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal,
@@ -864,9 +874,8 @@ void Swapchain::RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer
 			after_clear.srcAccessMask          = vk::AccessFlagBits::eTransferWrite;
 			after_clear.oldLayout              = vk::ImageLayout::eTransferDstOptimal;
 			vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-			                           vk::PipelineStageFlagBits::eTransfer,
-			                           vk::DependencyFlags {}, 0, nullptr, 0, nullptr, 1,
-			                           &after_clear);
+			                           vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {},
+			                           0, nullptr, 0, nullptr, 1, &after_clear);
 		}
 	}
 	if (blit_source) {
@@ -882,38 +891,47 @@ void Swapchain::RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer
 		region.dstSubresource.mipLevel       = 0;
 		region.dstSubresource.baseArrayLayer = 0;
 		region.dstSubresource.layerCount     = 1;
-		region.dstOffsets[0].x = game_rect.offset.x;
-		region.dstOffsets[0].y = game_rect.offset.y;
+		region.dstOffsets[0].x               = game_rect.offset.x;
+		region.dstOffsets[0].y               = game_rect.offset.y;
 		region.dstOffsets[1].x = game_rect.offset.x + static_cast<int>(game_rect.extent.width);
 		region.dstOffsets[1].y = game_rect.offset.y + static_cast<int>(game_rect.extent.height);
-		region.dstOffsets[1].z               = 1;
+		region.dstOffsets[1].z = 1;
 		vk_command.blitImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
 		                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
 		                     &region, vk::Filter::eLinear);
-		// Frame generation's HUD-less colour: the flip's pre-HUD copy, placed as the game image is. A minimised window
-		// has a 0x0 extent, and no image can be made at that size: that frame goes without a HUD-less colour.
-		m_hudless_ready = m_frame_generation && source->has_hudless && m_extent.width != 0 && m_extent.height != 0 &&
+		// Frame generation's HUD-less colour: the flip's pre-HUD copy, placed as the game image is.
+		// A minimised window has a 0x0 extent, and no image can be made at that size: that frame
+		// goes without a HUD-less colour.
+		m_hudless_ready = m_frame_generation && source->has_hudless && m_extent.width != 0 &&
+		                  m_extent.height != 0 &&
 		                  source->hudless.extent.width == source->image.extent.width &&
 		                  source->hudless.extent.height == source->image.extent.height;
 		if (m_hudless_ready) {
-			// The previous present's frame generation may still read the old image: free it after this tick.
+			// The previous present's frame generation may still read the old image: free it after
+			// this tick.
 			WolverineHudless::Ensure(m_window.graphic_ctx, m_hudless, m_extent, m_format,
-			                         vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+			                         vk::ImageUsageFlagBits::eTransferDst |
+			                             vk::ImageUsageFlagBits::eSampled,
 			                         &scheduler);
-			WolverineHudless::Transit(vk_command, source->hudless, vk::ImageLayout::eTransferSrcOptimal,
+			WolverineHudless::Transit(vk_command, source->hudless,
+			                          vk::ImageLayout::eTransferSrcOptimal,
 			                          vk::AccessFlagBits2::eTransferRead);
 			WolverineHudless::Transit(vk_command, m_hudless, vk::ImageLayout::eTransferDstOptimal,
 			                          vk::AccessFlagBits2::eTransferWrite);
 			if (game_rect.extent != m_extent) {
 				const vk::ClearColorValue       black {};
 				const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
-				vk_command.clearColorImage(m_hudless.image, vk::ImageLayout::eTransferDstOptimal, &black, 1, &range);
-				WolverineHudless::Transit(vk_command, m_hudless, vk::ImageLayout::eTransferDstOptimal,
+				vk_command.clearColorImage(m_hudless.image, vk::ImageLayout::eTransferDstOptimal,
+				                           &black, 1, &range);
+				WolverineHudless::Transit(vk_command, m_hudless,
+				                          vk::ImageLayout::eTransferDstOptimal,
 				                          vk::AccessFlagBits2::eTransferWrite);
 			}
-			vk_command.blitImage(source->hudless.image, vk::ImageLayout::eTransferSrcOptimal, m_hudless.image,
-			                     vk::ImageLayout::eTransferDstOptimal, 1, &region, vk::Filter::eLinear);
-			WolverineHudless::Transit(vk_command, m_hudless, vk::ImageLayout::eShaderReadOnlyOptimal,
+			vk_command.blitImage(source->hudless.image, vk::ImageLayout::eTransferSrcOptimal,
+			                     m_hudless.image, vk::ImageLayout::eTransferDstOptimal, 1, &region,
+			                     vk::Filter::eLinear);
+			WolverineHudless::Transit(vk_command, m_hudless,
+			                          vk::ImageLayout::eShaderReadOnlyOptimal,
 			                          vk::AccessFlagBits2::eShaderRead);
 		}
 	} else {
@@ -921,17 +939,17 @@ void Swapchain::RecordPresentCommands(CommandScheduler& scheduler, CommandBuffer
 	}
 
 	vk::ImageMemoryBarrier to_present {};
-	to_present.sType               = vk::StructureType::eImageMemoryBarrier;
-	to_present.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
-	to_present.dstAccessMask       = draw_attachment ? vk::AccessFlagBits::eColorAttachmentRead |
-	                                                       vk::AccessFlagBits::eColorAttachmentWrite
-	                                                 : vk::AccessFlagBits::eMemoryRead;
-	to_present.oldLayout           = vk::ImageLayout::eTransferDstOptimal;
-	to_present.newLayout           = draw_attachment ? vk::ImageLayout::eColorAttachmentOptimal
-	                                                 : PresentLayout();
-	to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	to_present.image               = m_images[m_image_index];
+	to_present.sType         = vk::StructureType::eImageMemoryBarrier;
+	to_present.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	to_present.dstAccessMask = draw_attachment ? vk::AccessFlagBits::eColorAttachmentRead |
+	                                                 vk::AccessFlagBits::eColorAttachmentWrite
+	                                           : vk::AccessFlagBits::eMemoryRead;
+	to_present.oldLayout     = vk::ImageLayout::eTransferDstOptimal;
+	to_present.newLayout =
+	    draw_attachment ? vk::ImageLayout::eColorAttachmentOptimal : PresentLayout();
+	to_present.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+	to_present.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
+	to_present.image                           = m_images[m_image_index];
 	to_present.subresourceRange.aspectMask     = vk::ImageAspectFlagBits::eColor;
 	to_present.subresourceRange.baseMipLevel   = 0;
 	to_present.subresourceRange.levelCount     = 1;
@@ -1036,7 +1054,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		case vk::Format::eB8G8R8A8Srgb: frame_format = vk::Format::eB8G8R8A8Unorm; break;
 		default: break;
 	}
-	auto* frame = m_impl->frames.Acquire({info.extent.width, info.extent.height}, frame_format);
+	auto* frame     = m_impl->frames.Acquire({info.extent.width, info.extent.height}, frame_format);
 	frame->hdr      = hdr;
 	frame->blank    = false;
 	frame->fg_frame = Fsr3::FrameGen::LatestFrame();
@@ -1048,9 +1066,11 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	frame->Configure(m_impl->window.graphic_ctx,
 	                 {image.backing.extent.width, image.backing.extent.height}, frame_format);
 	frame->CopyFrom(buffer, image);
-	// TakeFor may replace frame->hudless at once: Acquire waited for this frame's last present, the only reader.
+	// TakeFor may replace frame->hudless at once: Acquire waited for this frame's last present, the
+	// only reader.
 	frame->has_hudless = Fsr3::FrameGen::Active() &&
-	                     WolverineHudless::TakeFor(buffer.Recorder(), m_impl->window.graphic_ctx, image, frame->hudless);
+	                     WolverineHudless::TakeFor(buffer.Recorder(), m_impl->window.graphic_ctx,
+	                                               image, frame->hudless);
 	if (headset) {
 		// The frame holds the raw display-encoded pixels the headset needs.
 		frame->Transit(buffer.Recorder(), vk::ImageLayout::eTransferSrcOptimal,
@@ -1063,10 +1083,10 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, bool opaque,
                                                CommandBuffer* producer) {
 	KYTY_PROFILER_FUNCTION();
-	auto              format = m_impl->frames.GetFormat();
-	auto*             frame  = m_impl->frames.Acquire({width, height}, format);
-	frame->hdr      = false;
-	frame->blank    = true;
+	auto  format       = m_impl->frames.GetFormat();
+	auto* frame        = m_impl->frames.Acquire({width, height}, format);
+	frame->hdr         = false;
+	frame->blank       = true;
 	frame->fg_frame    = 0;
 	frame->has_hudless = false;
 	frame->Configure(m_impl->window.graphic_ctx, {width, height}, format);
@@ -1077,7 +1097,7 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 		frame->Clear(*producer, clear);
 	} else {
 		Common::LockGuard lock(m_impl->present_mutex);
-		auto& command = m_impl->present_scheduler.BeginCommand();
+		auto&             command = m_impl->present_scheduler.BeginCommand();
 		frame->Clear(command, clear);
 		frame->present_tick = m_impl->present_scheduler.Submit();
 	}
@@ -1130,7 +1150,7 @@ void Presenter::ClearLayer(int bus) {
 		return;
 	}
 	Common::LockGuard lock(m_impl->present_mutex);
-	auto& layer = m_impl->layers[bus];
+	auto&             layer = m_impl->layers[bus];
 	if (layer.frame != nullptr) {
 		m_impl->frames.Release(layer.frame);
 		layer = {};
@@ -1146,8 +1166,8 @@ void Presenter::Impl::Present() {
 	const auto overlay_visual = GetSystemOverlayVisualState();
 	// Keep black/blank flips in the current color space; only real main-bus frames switch it.
 	const auto* main_frame = layers[0].frame;
-	const bool hdr_changed = main_frame != nullptr && !main_frame->blank &&
-	                         swapchain.SetHdr(main_frame->hdr);
+	const bool  hdr_changed =
+	    main_frame != nullptr && !main_frame->blank && swapchain.SetHdr(main_frame->hdr);
 	if (swapchain.Handle() == nullptr) {
 		swapchain.Create();
 		if (swapchain.Handle() == nullptr) {
@@ -1174,7 +1194,7 @@ void Presenter::Impl::Present() {
 		}
 		// present_mutex owns the prepared frames and this scheduler. Only queue submission
 		// is shared with rendering, and it has its own queue_mutex.
-		auto&      command = present_scheduler.BeginCommand();
+		auto&      command             = present_scheduler.BeginCommand();
 		const bool draw_system_overlay = [&] {
 			ScopedTimer overlay_time(Counter::OverlayNs);
 			return (overlay_visual.active || PerformanceOverlayEnabled()) &&
@@ -1188,10 +1208,12 @@ void Presenter::Impl::Present() {
 				layer.frame->present_tick = tick;
 			}
 		}
-		const Fsr3::FrameGen::DumpGenerated dump_generated; // none (no frame dump); lives until swapchain.Present returns
+		const Fsr3::FrameGen::DumpGenerated
+		    dump_generated; // none (no frame dump); lives until swapchain.Present returns
 		if (swapchain.FrameGeneration()) {
 			const auto* shown = layers[0].frame;
-			Fsr3::FrameGen::Configure(swapchain.Handle(), shown != nullptr && !shown->blank ? shown->fg_frame : 0,
+			Fsr3::FrameGen::Configure(swapchain.Handle(),
+			                          shown != nullptr && !shown->blank ? shown->fg_frame : 0,
 			                          swapchain.GameRect(), swapchain.Hudless(), dump_generated);
 		}
 		status = swapchain.Present();

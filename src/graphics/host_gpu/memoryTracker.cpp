@@ -125,14 +125,15 @@ void MemoryTracker::KeepGpuProtection(std::span<const std::pair<uint64_t, uint64
 		}
 	};
 	for (const auto& [begin, end]: runs) {
-		Iterate<false>(begin, end - begin, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-			if (manager != region) {
-				apply();
-				region = manager;
-				mask.Clear();
-			}
-			manager->AddPages(mask, manager->GetCpuAddr() + offset, bytes);
-		});
+		Iterate<false>(begin, end - begin,
+		               [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			               if (manager != region) {
+				               apply();
+				               region = manager;
+				               mask.Clear();
+			               }
+			               manager->AddPages(mask, manager->GetCpuAddr() + offset, bytes);
+		               });
 	}
 	apply();
 }
@@ -142,10 +143,11 @@ bool MemoryTracker::ReleaseKept(uint64_t vaddr, uint64_t window) {
 	EXIT_IF(window == 0 || (window & (window - 1u)) != 0 || window > TRACKER_REGION_SIZE);
 	const auto page  = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	const auto begin = vaddr & ~(window - 1u);
-	return Iterate<false>(begin, window, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-		std::scoped_lock lock(manager->lock);
-		return manager->ReleaseKept(page, manager->GetCpuAddr() + offset, bytes);
-	});
+	return Iterate<false>(
+	    begin, window, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		    std::scoped_lock lock(manager->lock);
+		    return manager->ReleaseKept(page, manager->GetCpuAddr() + offset, bytes);
+	    });
 }
 
 void MemoryTracker::ReleaseKeptRange(uint64_t vaddr, uint64_t size) {
@@ -186,9 +188,10 @@ void MemoryTracker::UntrackMemory(uint64_t vaddr, uint64_t size) {
 	for (auto* manager: managers) {
 		locks.emplace_back(manager->lock);
 	}
-	if (Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-		    return manager->IsModified<DirtySource::Gpu>(offset, bytes);
-	    }) &&
+	if (Iterate<false>(vaddr, size,
+	                   [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		                   return manager->IsModified<DirtySource::Gpu>(offset, bytes);
+	                   }) &&
 	    !KYTY_UPSTREAM_PATH("25fb20e53")) {
 		EXIT("cannot untrack GPU-dirty memory\n");
 	}

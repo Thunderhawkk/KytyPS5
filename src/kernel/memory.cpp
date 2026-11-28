@@ -66,9 +66,9 @@ constexpr uint64_t DEFAULT_FLEXIBLE_MEMORY_SIZE = 448ull * 1024ull * 1024ull;
 // A game gets 12.5 GiB. A fixed 64 MiB cache and mapping table memory past the 64 MiB included
 // for each of the CPU, GPU and AMM tables come off the top; flexible and direct memory share what
 // is left. One 4 KiB table maps 2 MiB.
-constexpr uint64_t GUEST_MEMORY_BUDGET   = 12800ull * 1024ull * 1024ull;
-// Marvel's Wolverine holds about 13,700 MiB of direct memory in Pro mode before it has finished booting, and base mode
-// takes up to 160 MiB more after that point.
+constexpr uint64_t GUEST_MEMORY_BUDGET = 12800ull * 1024ull * 1024ull;
+// Marvel's Wolverine holds about 13,700 MiB of direct memory in Pro mode before it has finished
+// booting, and base mode takes up to 160 MiB more after that point.
 constexpr uint64_t TRINITY_EXTRA_MEMORY  = 1536ull * 1024ull * 1024ull;
 constexpr uint64_t RESERVED_CACHE_SIZE   = 64ull * 1024ull * 1024ull;
 constexpr uint64_t INCLUDED_TABLE_MEMORY = 64ull * 1024ull * 1024ull;
@@ -188,8 +188,8 @@ static std::atomic<uint64_t> g_test_free_range_visits {0};
 static std::recursive_mutex g_memory_operation_mutex;
 static std::shared_mutex    g_memory_state_mutex;
 
-// Lean (438cb01c5): set by the emulator before the memory subsystem starts (EnableFirstTouchCommit); the unit tests
-// install no fault handler.
+// Lean (438cb01c5): set by the emulator before the memory subsystem starts
+// (EnableFirstTouchCommit); the unit tests install no fault handler.
 static bool g_first_touch_commit = false;
 
 #include "memoryAddressSpace.inc"
@@ -268,9 +268,7 @@ public:
 		return RemoveUnlocked(start, size);
 	}
 
-	bool HasOverlap(uint64_t start, uint64_t size) {
-		return FindOverlap(start, size) != nullptr;
-	}
+	bool HasOverlap(uint64_t start, uint64_t size) { return FindOverlap(start, size) != nullptr; }
 
 	bool QueryOverlap(uint64_t start, uint64_t size, Range* out) {
 		EXIT_IF(out == nullptr);
@@ -399,8 +397,9 @@ public:
 		return true;
 	}
 
-	// Lean (7ab7e1b55): through_reserved counts reserved ranges too, for buffer views over the game's lazily committed
-	// pools. Lean (cf9ae2a9f): answers are remembered until a range under them changes.
+	// Lean (7ab7e1b55): through_reserved counts reserved ranges too, for buffer views over the
+	// game's lazily committed pools. Lean (cf9ae2a9f): answers are remembered until a range under
+	// them changes.
 	uint64_t ClampRangeSize(uint64_t virtual_addr, uint64_t size, bool through_reserved = false) {
 		const auto counts = [through_reserved](VirtualRangeType type) {
 			return through_reserved || IsCommittedRangeType(type);
@@ -410,16 +409,19 @@ public:
 			return 0;
 		}
 
-		// The GPU thread asks the same few views every draw (Marvel's Wolverine's geometry pool with the game's lazy
-		// commit: a 2.7 GB view over hundreds of ranges, ~6 ms a frame walked each time). The answer depends only on the
-		// ranges overlapping [virtual_addr, virtual_addr + size), and every change to one forgets it (UpdatePageTableEntries).
-		// Readers share the state lock, so the memo has a lock of its own; a change holds the state lock exclusively, so no
-		// reader stores an answer from before it.
-		const auto slot = ((virtual_addr >> 16u) ^ (size >> 12u) ^ (through_reserved ? 1u : 0u)) % m_clamp_memo.size();
+		// The GPU thread asks the same few views every draw (Marvel's Wolverine's geometry pool
+		// with the game's lazy commit: a 2.7 GB view over hundreds of ranges, ~6 ms a frame walked
+		// each time). The answer depends only on the ranges overlapping [virtual_addr, virtual_addr
+		// + size), and every change to one forgets it (UpdatePageTableEntries). Readers share the
+		// state lock, so the memo has a lock of its own; a change holds the state lock exclusively,
+		// so no reader stores an answer from before it.
+		const auto slot = ((virtual_addr >> 16u) ^ (size >> 12u) ^ (through_reserved ? 1u : 0u)) %
+		                  m_clamp_memo.size();
 		{
 			std::lock_guard memo_lock(m_clamp_memo_mutex);
 			const auto&     memo = m_clamp_memo[slot];
-			if (memo.valid && memo.vaddr == virtual_addr && memo.size == size && memo.through_reserved == through_reserved) {
+			if (memo.valid && memo.vaddr == virtual_addr && memo.size == size &&
+			    memo.through_reserved == through_reserved) {
 				return memo.result;
 			}
 		}
@@ -439,8 +441,8 @@ public:
 		uint64_t expected     = virtual_addr + clamped_size;
 		++vma;
 
-		while (vma != m_ranges.end() && vma->second.start == expected &&
-		       counts(vma->second.type) && clamped_size < size) {
+		while (vma != m_ranges.end() && vma->second.start == expected && counts(vma->second.type) &&
+		       clamped_size < size) {
 			const auto chunk = std::min(size - clamped_size, vma->second.size);
 			clamped_size += chunk;
 			expected += chunk;
@@ -450,17 +452,17 @@ public:
 		return remember(clamped_size);
 	}
 
-	// The gapless span of guest data memory (reserved, direct, flexible or pooled; no stack or code) around
-	// [virtual_addr, virtual_addr + size), at most limit bytes past each end; the range itself when it isn't all such
-	// memory.
+	// The gapless span of guest data memory (reserved, direct, flexible or pooled; no stack or
+	// code) around [virtual_addr, virtual_addr + size), at most limit bytes past each end; the
+	// range itself when it isn't all such memory.
 	std::pair<uint64_t, uint64_t> GuestSpan(uint64_t virtual_addr, uint64_t size, uint64_t limit) {
 		const auto is_data = [](const Range& range) {
 			return range.type != VirtualRangeType::Stack && range.type != VirtualRangeType::Code &&
 			       range.type != VirtualRangeType::Runtime;
 		};
-		const auto end = End(virtual_addr, size);
-		const auto low = virtual_addr - std::min(virtual_addr, limit);
-		const auto high = End(end, limit);
+		const auto end   = End(virtual_addr, size);
+		const auto low   = virtual_addr - std::min(virtual_addr, limit);
+		const auto high  = End(end, limit);
 		auto       first = FindContaining(virtual_addr);
 		if (first == m_ranges.end() || !is_data(first->second)) {
 			return {virtual_addr, end};
@@ -468,7 +470,8 @@ public:
 		auto last = first;
 		while (End(last->second.start, last->second.size) < high) {
 			const auto next = std::next(last);
-			if (next == m_ranges.end() || next->second.start != End(last->second.start, last->second.size) ||
+			if (next == m_ranges.end() ||
+			    next->second.start != End(last->second.start, last->second.size) ||
 			    !is_data(next->second)) {
 				break;
 			}
@@ -480,7 +483,8 @@ public:
 		}
 		while (first->second.start > low && first != m_ranges.begin()) {
 			const auto previous = std::prev(first);
-			if (End(previous->second.start, previous->second.size) != first->second.start || !is_data(previous->second)) {
+			if (End(previous->second.start, previous->second.size) != first->second.start ||
+			    !is_data(previous->second)) {
 				break;
 			}
 			first = previous;
@@ -530,11 +534,13 @@ private:
 	}
 
 	void UpdatePageTableEntries(const Range& range, bool add) {
-		// Every change to m_ranges comes through here (insert, erase, split, merge, replace): forget the clamps it touches.
+		// Every change to m_ranges comes through here (insert, erase, split, merge, replace):
+		// forget the clamps it touches.
 		{
 			std::lock_guard memo_lock(m_clamp_memo_mutex);
 			for (auto& memo: m_clamp_memo) {
-				if (memo.valid && VirtualRangesOverlap(range.start, range.size, memo.vaddr, memo.size)) {
+				if (memo.valid &&
+				    VirtualRangesOverlap(range.start, range.size, memo.vaddr, memo.size)) {
 					memo.valid = false;
 				}
 			}
@@ -682,8 +688,9 @@ private:
 		bool     through_reserved = false;
 		bool     valid            = false;
 	};
-	std::array<ClampMemo, 32> m_clamp_memo {}; // ClampRangeSize's last answers, under m_clamp_memo_mutex
-	std::mutex                m_clamp_memo_mutex;
+	std::array<ClampMemo, 32>
+	           m_clamp_memo {}; // ClampRangeSize's last answers, under m_clamp_memo_mutex
+	std::mutex m_clamp_memo_mutex;
 };
 
 static void RemoveFreeRange(std::map<uint64_t, uint64_t>& ranges, uint64_t start, uint64_t size) {
@@ -812,7 +819,7 @@ public:
 	// is needed; Map then commits the blocks.
 	std::vector<Mapping> PrepareMap(uint64_t vaddr, size_t len);
 	void                 Map(const std::vector<Mapping>& blocks, VirtualMemory::Mode mode);
-	bool Unmap(uint64_t vaddr, uint64_t size);
+	bool                 Unmap(uint64_t vaddr, uint64_t size);
 
 	[[nodiscard]] const std::map<uint64_t, Mapping>& GetMappings() const { return m_mappings; }
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
@@ -894,12 +901,14 @@ bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
 	if (!g_guest_address_space->TryWriteBacking(vaddr, data, size)) {
 		return false;
 	}
-	// The backing view bypasses the page protection that ends the known-zero state (MarkFreshGpuRange).
+	// The backing view bypasses the page protection that ends the known-zero state
+	// (MarkFreshGpuRange).
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		GetGpuResources().GetBufferCache().UnmarkMemoryZero(vaddr, size);
 	}
 	// It bypasses the image heap's page watch too.
-	if (g_gpu_resources != nullptr) GetGpuResources().GetGuestImageHeap().InvalidateMemory(vaddr, size);
+	if (g_gpu_resources != nullptr)
+		GetGpuResources().GetGuestImageHeap().InvalidateMemory(vaddr, size);
 	return true;
 }
 
@@ -955,7 +964,8 @@ void InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	if (size == 0) {
 		return;
 	}
-	CommitGuestRange(vaddr, size); // a kernel-mode read into a reserved page fails instead of faulting
+	CommitGuestRange(vaddr,
+	                 size); // a kernel-mode read into a reserved page fails instead of faulting
 	(void)GetGpuResources().InvalidateMemory(vaddr, size);
 }
 
@@ -1029,7 +1039,8 @@ static bool SelfTestSub64SharedPlaceholderAlias() {
 	auto       failure_reason = GuestBackingStore::FailureReason::None;
 	if (g_guest_address_space->MapBacking(alias, PageSize, PageSize, VirtualMemory::Mode::ReadWrite,
 	                                      &failure_reason)) {
-		g_guest_address_space->CommitGuestRange(alias, PageSize); // written before the loader installs the fault handler
+		g_guest_address_space->CommitGuestRange(
+		    alias, PageSize); // written before the loader installs the fault handler
 		auto* ptr = reinterpret_cast<uint64_t*>(alias);
 		*ptr      = 0x4b59545953553634ull; // "KYTYSU64"
 		ok        = (*ptr == 0x4b59545953553634ull);
@@ -1061,8 +1072,8 @@ void Initialize() {
 	const auto table_overhead = g_cpu_table_memory + g_gpu_table_memory +
 	                            std::max(params.amm_table_memory, INCLUDED_TABLE_MEMORY) -
 	                            3 * INCLUDED_TABLE_MEMORY;
-	const auto memory_budget = GUEST_MEMORY_BUDGET +
-	                           (Loader::SystemContentIsTrinityMode() ? TRINITY_EXTRA_MEMORY : 0);
+	const auto memory_budget =
+	    GUEST_MEMORY_BUDGET + (Loader::SystemContentIsTrinityMode() ? TRINITY_EXTRA_MEMORY : 0);
 	EXIT_IF(g_flexible_memory_size + table_overhead >= memory_budget - RESERVED_CACHE_SIZE);
 	g_guest_memory_size = memory_budget - RESERVED_CACHE_SIZE - table_overhead;
 	LOGF("\t flexible memory size = %" PRIu64 " MiB, direct memory size = %" PRIu64 " MiB\n",
@@ -1071,13 +1082,14 @@ void Initialize() {
 
 	g_guest_address_space = std::make_unique<GuestAddressSpace>(PhysicalMemory::TotalSize());
 	g_guest_address_space->SetMakeReady(MakeGranuleReady);
-	LOGF("\t direct-memory backing: %s\n", g_guest_address_space->IsFirstTouch()
-	                                             ? "reserved, committed on first touch (KYTY_FIRST_TOUCH=0: all at start)"
-	                                             : "committed at start");
-	g_physical_memory     = std::make_unique<PhysicalMemory>();
-	g_flexible_memory     = std::make_unique<FlexibleMemory>();
-	g_pooled_memory       = std::make_unique<PooledMemory>();
-	g_virtual_ranges      = std::make_unique<VirtualRanges>();
+	LOGF("\t direct-memory backing: %s\n",
+	     g_guest_address_space->IsFirstTouch()
+	         ? "reserved, committed on first touch (KYTY_FIRST_TOUCH=0: all at start)"
+	         : "committed at start");
+	g_physical_memory = std::make_unique<PhysicalMemory>();
+	g_flexible_memory = std::make_unique<FlexibleMemory>();
+	g_pooled_memory   = std::make_unique<PooledMemory>();
+	g_virtual_ranges  = std::make_unique<VirtualRanges>();
 	EXIT_IF(!g_guest_address_space->SelfTest());
 	EXIT_IF(!SelfTestSub64SharedPlaceholderAlias());
 }
@@ -1158,10 +1170,10 @@ bool PhysicalMemory::Alloc(uint64_t search_start, uint64_t search_end, size_t le
 		}
 
 		AllocatedBlock b {};
-		b.size           = len;
-		b.start_addr     = free_pos;
-		b.memory_type    = memory_type;
-		b.kind           = kind;
+		b.size        = len;
+		b.start_addr  = free_pos;
+		b.memory_type = memory_type;
+		b.kind        = kind;
 
 		RemoveFreeRange(m_free, free_pos, len);
 		EXIT_IF(!m_physical.emplace(b.start_addr, b).second);
@@ -1318,7 +1330,7 @@ bool PhysicalMemory::CanMapDirect(uint64_t phys_addr, size_t len) {
 }
 
 bool PhysicalMemory::ReleasePoolExpansion(uint64_t phys_addr, size_t len) {
-	const auto        it = m_physical.find(phys_addr);
+	const auto it = m_physical.find(phys_addr);
 	if (it == m_physical.end() || it->second.kind != AllocationKind::Pooled ||
 	    it->second.size != len) {
 		return false;
@@ -1337,9 +1349,9 @@ bool PhysicalMemory::GetAllocatedSpan(uint64_t phys_addr, size_t len, bool skip_
 		return false;
 	}
 
-	const auto        end     = phys_addr + len;
-	auto              current = phys_addr;
-	auto              block   = m_physical.upper_bound(phys_addr);
+	const auto end     = phys_addr + len;
+	auto       current = phys_addr;
+	auto       block   = m_physical.upper_bound(phys_addr);
 	if (block != m_physical.begin()) {
 		--block;
 	}
@@ -1656,7 +1668,7 @@ static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags
 	const uint64_t map_alignment =
 	    alignment_shift != 0 ? uint64_t {1} << alignment_shift : PAGE_SIZE;
 
-	VirtualMemory::Mode mode     = VirtualMemory::Mode::NoAccess;
+	VirtualMemory::Mode mode = VirtualMemory::Mode::NoAccess;
 
 	if (!DecodeMemoryProtection(prot, &mode)) {
 		EXIT("unknown prot: %d\n", prot);
@@ -1984,8 +1996,8 @@ int KYTY_SYSV_ABI KernelMunmap(uint64_t vaddr, size_t len) {
 
 static bool IsAmmMemoryRange(uint64_t vaddr, size_t size) {
 	constexpr uint64_t page_size = 0x4000;
-	return size != 0 && ((vaddr | size) & (page_size - 1)) == 0 &&
-	       vaddr >= kExtendedMemoryBase && vaddr < kExtendedMemoryBase + kExtendedMemorySize &&
+	return size != 0 && ((vaddr | size) & (page_size - 1)) == 0 && vaddr >= kExtendedMemoryBase &&
+	       vaddr < kExtendedMemoryBase + kExtendedMemorySize &&
 	       size <= kExtendedMemoryBase + kExtendedMemorySize - vaddr;
 }
 
@@ -2180,9 +2192,9 @@ int AllocateDirectMemory(int64_t search_start, int64_t search_end, size_t len, s
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	uint64_t addr = 0;
-	const auto kind = automatic ? PhysicalMemory::AllocationKind::Automatic
-	                            : PhysicalMemory::AllocationKind::Direct;
+	uint64_t         addr = 0;
+	const auto       kind = automatic ? PhysicalMemory::AllocationKind::Automatic
+	                                  : PhysicalMemory::AllocationKind::Direct;
 	std::unique_lock state(g_memory_state_mutex);
 	const bool allocated = g_physical_memory->Alloc(search_start, search_end, len, alignment, &addr,
 	                                                memory_type, kind);
@@ -2320,7 +2332,7 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 	bool fixed        = ((flags & GUEST_MAP_FIXED) != 0);
 	bool no_overwrite = ((flags & GUEST_MAP_NO_OVERWRITE) != 0);
 
-	VirtualMemory::Mode mode     = VirtualMemory::Mode::NoAccess;
+	VirtualMemory::Mode mode = VirtualMemory::Mode::NoAccess;
 
 	if (!DecodeMemoryProtection(prot, &mode)) {
 		return KERNEL_ERROR_EINVAL;
@@ -2681,15 +2693,15 @@ uint64_t TestGuestBackingSize() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 bool TestWindowsBackingViewModes() {
 	constexpr uint64_t size = 0x10000;
-	GuestBackingStore backing(size);
-	void* placeholder = VirtualAlloc2(GetCurrentProcess(), nullptr, size,
-	                                  MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
-	                                  nullptr, 0);
+	GuestBackingStore  backing(size);
+	void*              placeholder =
+	    VirtualAlloc2(GetCurrentProcess(), nullptr, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+	                  PAGE_NOACCESS, nullptr, 0);
 	if (placeholder == nullptr) {
 		return false;
 	}
 	const auto address = reinterpret_cast<uint64_t>(placeholder);
-	bool valid = true;
+	bool       valid   = true;
 	for (auto [mode, protection]: std::array {
 	         std::pair {VirtualMemory::Mode::NoAccess, DWORD {PAGE_NOACCESS}},
 	         std::pair {VirtualMemory::Mode::Read, DWORD {PAGE_READONLY}},
@@ -3006,7 +3018,7 @@ static int ProtectMemory(const void* addr, size_t len, int prot) {
 		return OK;
 	}
 
-	VirtualMemory::Mode mode     = VirtualMemory::Mode::NoAccess;
+	VirtualMemory::Mode mode = VirtualMemory::Mode::NoAccess;
 
 	if (!DecodeMemoryProtection(prot, &mode) ||
 	    !g_guest_address_space->Owns(aligned_addr, aligned_len)) {
@@ -3015,30 +3027,32 @@ static int ProtectMemory(const void* addr, size_t len, int prot) {
 	// Reserved ranges and holes have nothing to protect.
 	std::vector<VirtualRanges::Range> ranges;
 	g_virtual_ranges->QueryFragments(aligned_addr, aligned_len, &ranges);
-	// Lean (c7f883880): against make-ready (lazy protection), which must not apply the old mode after this protect.
+	// Lean (c7f883880): against make-ready (lazy protection), which must not apply the old mode
+	// after this protect.
 	std::lock_guard guest_protect(g_guest_protect_mutex);
-	// Pages the tracker may watch get their final mode in one protect under its region lock, below: protecting them
-	// with the guest's mode here and resyncing later opened them for a moment, and a CPU write then went unseen
-	// (audit 2026-11-15, 46).
+	// Pages the tracker may watch get their final mode in one protect under its region lock, below:
+	// protecting them with the guest's mode here and resyncing later opened them for a moment, and
+	// a CPU write then went unseen (audit 2026-11-15, 46).
 	const auto tracked = [&](const VirtualRanges::Range& range) {
-		return g_gpu_resources != nullptr && IsGpuAddressRange(range.start, range.size) && range.start % 4096u == 0 &&
-		       range.size % 4096u == 0;
+		return g_gpu_resources != nullptr && IsGpuAddressRange(range.start, range.size) &&
+		       range.start % 4096u == 0 && range.size % 4096u == 0;
 	};
 	{
 		std::lock_guard state(g_memory_state_mutex);
 		for (const auto& range: ranges) {
 			if (!IsCommittedRangeType(range.type)) continue;
 			if (!tracked(range) && !g_guest_address_space->Protect(range.start, range.size, mode)) {
-				EXIT("host memory-protection update failed: addr=0x%016" PRIx64 " size=0x%016" PRIx64
-				     " prot=0x%08x\n",
+				EXIT("host memory-protection update failed: addr=0x%016" PRIx64
+				     " size=0x%016" PRIx64 " prot=0x%08x\n",
 				     range.start, range.size, prot);
 			}
 			g_virtual_ranges->Protect(range.start, range.size, prot);
 		}
 	}
-	// Lean (00504e03a): the guest's protection replaced the write protection that ends the known-zero state. Lean
-	// (19d201826): it also replaced the tracker's on watched pages, whose CPU accesses would stop faulting. After the
-	// state block (no graphics call under the state lock), still under g_guest_protect_mutex.
+	// Lean (00504e03a): the guest's protection replaced the write protection that ends the
+	// known-zero state. Lean (19d201826): it also replaced the tracker's on watched pages, whose
+	// CPU accesses would stop faulting. After the state block (no graphics call under the state
+	// lock), still under g_guest_protect_mutex.
 	if (g_gpu_resources != nullptr) {
 		for (const auto& range: ranges) {
 			if (IsCommittedRangeType(range.type) && IsGpuAddressRange(range.start, range.size)) {
@@ -3047,7 +3061,9 @@ static int ProtectMemory(const void* addr, size_t len, int prot) {
 					auto guest_mode = mode;
 					GetGpuResources().ApplyHostProtection(
 					    range.start, range.size,
-					    [](uint64_t, void* context) { return *static_cast<VirtualMemory::Mode*>(context); },
+					    [](uint64_t, void* context) {
+						    return *static_cast<VirtualMemory::Mode*>(context);
+					    },
 					    &guest_mode, true);
 				} else if (mode != VirtualMemory::Mode::NoAccess) {
 					GetGpuResources().ResyncHostProtection(range.start, range.size);
@@ -3269,7 +3285,7 @@ int KYTY_SYSV_ABI KernelMemoryPoolCommit(void* addr, size_t len, int type, int p
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	VirtualMemory::Mode mode     = VirtualMemory::Mode::NoAccess;
+	VirtualMemory::Mode mode = VirtualMemory::Mode::NoAccess;
 
 	if (!DecodeMemoryProtection(prot, &mode)) {
 		return KERNEL_ERROR_EINVAL;
@@ -3446,9 +3462,9 @@ int KYTY_SYSV_ABI KernelMemoryPoolGetBlockStats(KernelMemoryPoolBlockStats* outp
 
 DebugStats GetDebugStats() {
 	DebugStats stats;
-	stats.direct_total       = PhysicalMemory::Size();
-	stats.flexible_total     = FlexibleMemory::Size();
-	stats.pool_committed     = g_memory_pool_committed.load(std::memory_order_relaxed);
+	stats.direct_total           = PhysicalMemory::Size();
+	stats.flexible_total         = FlexibleMemory::Size();
+	stats.pool_committed         = g_memory_pool_committed.load(std::memory_order_relaxed);
 	stats.cpu_page_entries_total = g_cpu_table_memory / MAPPING_TABLE_SIZE;
 	stats.gpu_page_entries_total = g_gpu_table_memory / MAPPING_TABLE_SIZE;
 	std::shared_lock state(g_memory_state_mutex);
