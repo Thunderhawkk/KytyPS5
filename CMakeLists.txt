@@ -623,11 +623,9 @@ function(configure_macos_guest_address_space target)
 endfunction()
 
 add_kyty_full_emulator_test(shader_cfg_tests "${KYTY_TESTS_DIR}/shaderCfgTests.cpp")
-
-add_executable(memory_diagnostics_tests EXCLUDE_FROM_ALL
-    "${KYTY_TESTS_DIR}/MemoryDiagnosticsTests.cpp"
-)
-target_include_directories(memory_diagnostics_tests PRIVATE ${inc_headers})
+add_kyty_full_emulator_test(offline_shader_decode "${CMAKE_CURRENT_SOURCE_DIR}/tools/offline_shaders/decode_probe.cpp")
+add_library(offline_shader_hash SHARED EXCLUDE_FROM_ALL tools/offline_shaders/xxh3_bridge.cpp)
+target_include_directories(offline_shader_hash PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/xxHash")
 
 add_executable(scalar_provenance_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ScalarProvenanceTests.cpp"
@@ -911,6 +909,11 @@ add_executable(image_page_table_tests EXCLUDE_FROM_ALL
 target_link_libraries(image_page_table_tests common fmt::fmt)
 target_include_directories(image_page_table_tests PRIVATE ${inc_headers})
 
+add_executable(memory_diagnostics_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/MemoryDiagnosticsTests.cpp"
+)
+target_include_directories(memory_diagnostics_tests PRIVATE ${inc_headers})
+
 add_executable(sparse_bind_packing_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SparseBindPackingTests.cpp"
 )
@@ -1066,10 +1069,11 @@ if(BUILD_TESTING)
 	set_tests_properties(emulator_present_mode_invalid PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME ime_dialog COMMAND $<TARGET_FILE:ime_dialog_tests>)
 	add_test(NAME shader_cfg COMMAND $<TARGET_FILE:shader_cfg_tests>)
-	add_test(NAME memory_diagnostics COMMAND $<TARGET_FILE:memory_diagnostics_tests>)
-	set_tests_properties(memory_diagnostics PROPERTIES ENVIRONMENT "KYTY_MEMORY_DIAGNOSTICS_CSV=${CMAKE_CURRENT_BINARY_DIR}/memory-diagnostics-regression")
 	add_test(NAME scalar_provenance COMMAND $<TARGET_FILE:scalar_provenance_tests>)
 	add_test(NAME image_page_table COMMAND $<TARGET_FILE:image_page_table_tests>)
+	add_test(NAME memory_diagnostics COMMAND $<TARGET_FILE:memory_diagnostics_tests>)
+	set_tests_properties(memory_diagnostics PROPERTIES ENVIRONMENT "KYTY_MEMORY_DIAGNOSTICS_CSV=${CMAKE_CURRENT_BINARY_DIR}/memory-diagnostics-regression")
+	add_test(NAME offline_shader_decode COMMAND $<TARGET_FILE:offline_shader_decode> --self-test)
 	add_test(NAME sparse_bind_packing COMMAND $<TARGET_FILE:sparse_bind_packing_tests>)
 	add_test(NAME compute_dispatch_fast_path COMMAND $<TARGET_FILE:compute_dispatch_fast_path_tests>)
 	add_test(NAME stream_ring_wait COMMAND $<TARGET_FILE:stream_ring_wait_tests>)
@@ -1235,9 +1239,11 @@ if(BUILD_TESTING)
 	add_custom_target(kyty_tests DEPENDS
 		ime_dialog_tests
 		shader_cfg_tests
-		memory_diagnostics_tests
 		scalar_provenance_tests
 		image_page_table_tests
+		memory_diagnostics_tests
+		offline_shader_decode
+		offline_shader_hash
 		sparse_bind_packing_tests
 		compute_dispatch_fast_path_tests
 		stream_ring_wait_tests
