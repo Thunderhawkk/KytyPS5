@@ -4815,8 +4815,8 @@ private:
 				           !memory.SupportsIndirectBufferLoad(op)) {
 					Fail(flags.pc,
 					     "buffer descriptor is not a valid runtime value; GPU-selected access "
-					     "requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, or formatted X "
-					     "load "
+					     "requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, or supported "
+					     "formatted X/XY/XYZW load "
 					     "or a compute store or atomic through a V# table or a pointer in user "
 					     "data");
 				}

@@ -37463,7 +37463,10 @@ TestCase BufferLoadDwordGpuSelectedDescriptors() {
 
 TestCase BufferLoadGpuSelectedDescriptors(u32 wave, ShaderOpcode load) {
   using O = ShaderOpcode;
-  const bool formatted = load == O::BUFFER_LOAD_FORMAT_X;
+  const u32 components = load == O::BUFFER_LOAD_FORMAT_XYZW ? 4u :
+                         load == O::BUFFER_LOAD_FORMAT_XY ? 2u : 1u;
+  const bool wide = components > 1u;
+  const bool formatted = wide || load == O::BUFFER_LOAD_FORMAT_X;
   const bool byte = load == O::BUFFER_LOAD_UBYTE;
   using F = Prospero::BufferFormat;
   constexpr uint64_t GuestBase = 0x0000000110000000ull;
@@ -37566,15 +37569,22 @@ TestCase BufferLoadGpuSelectedDescriptors(u32 wave, ShaderOpcode load) {
                        selector == 1u && info.type != T::Unknown ? one : 0u, true});
     }
   }
+  if (wide) {
+    // A distinct RGBA32 record: reordered channels and zero/one constants.
+    cases.push_back({F::k32_32_32_32UInt, 4, 16, 1, 0, 0, 0, 0, false, 0x80ff7f01});
+  }
   TestCase test;
-  test.name = formatted ? (wave == 32 ? "BufferLoadFormatXGpuSelectedDescriptors32"
+  test.name = wide ? (components == 4u ?
+                    (wave == 32 ? "BufferLoadFormatXYZWGpuSelectedDescriptors32" : "BufferLoadFormatXYZWGpuSelectedDescriptors64") :
+                    (wave == 32 ? "BufferLoadFormatXYGpuSelectedDescriptors32" : "BufferLoadFormatXYGpuSelectedDescriptors64"))
+                   : formatted ? (wave == 32 ? "BufferLoadFormatXGpuSelectedDescriptors32"
                                       : "BufferLoadFormatXGpuSelectedDescriptors64")
                         : byte ? (wave == 32 ? "BufferLoadUbyteGpuSelectedDescriptors32"
                                               : "BufferLoadUbyteGpuSelectedDescriptors64")
                                : (wave == 32 ? "BufferLoadUshortGpuSelectedDescriptors32"
                                              : "BufferLoadUshortGpuSelectedDescriptors64");
   const auto align256 = [](u32 bytes) { return (bytes + 255u) & ~255u; };
-  const auto selection_base = align256(static_cast<u32>(cases.size()) * 4u);
+  const auto selection_base = align256(static_cast<u32>(cases.size()) * components * 4u);
   const auto descriptor_base = align256(selection_base + static_cast<u32>(cases.size()) * 4u);
   const auto payload_base = align256(descriptor_base + static_cast<u32>(cases.size()) * 32u);
   test.initial.resize((payload_base + cases.size() * 64u) / 4u);
@@ -37586,7 +37596,9 @@ TestCase BufferLoadGpuSelectedDescriptors(u32 wave, ShaderOpcode load) {
     const std::array<u32, 8> row{
         static_cast<u32>(data_address),
         1u | (input.stride << 16u) | (input.swizzle ? 1u << 31u : 0u),
-        input.records, input.selector | (static_cast<u32>(input.format) << 12u) |
+        input.records, (wide ? (i + 1 == cases.size() ? DstSel(7, 5, 0, 1) :
+                                     DstSel(input.selector, input.selector, input.selector, input.selector))
+                              : input.selector) | (static_cast<u32>(input.format) << 12u) |
                            (input.mode << 28u),
         input.index, input.offset, input.soffset, 0};
     std::copy(row.begin(), row.end(), test.initial.begin() + descriptor_base / 4u + i * 8);
@@ -37594,7 +37606,14 @@ TestCase BufferLoadGpuSelectedDescriptors(u32 wave, ShaderOpcode load) {
       std::copy(payload.begin(), payload.end(), test.initial.begin() + data_offset / 4);
     // Read the selection on the GPU, as GTA's descriptor waterfall does.
     test.initial[selection_base / 4u + i] = std::size(cases) - 1 - i;
-    test.expected.push_back(cases[std::size(cases) - 1 - i].expected);
+    const auto expected = cases[std::size(cases) - 1 - i].expected;
+    if (wide && i == 0) {
+      const std::array<u32, 4> mixed{0x3fc00000u, 0x8001ff00u, 0u, 1u};
+      test.expected.insert(test.expected.end(), mixed.begin(), mixed.begin() + components);
+    } else {
+      for (u32 component = 0; component < components; ++component)
+        test.expected.push_back(expected);
+    }
   }
   auto &code = test.code;
   AppendSMovLiteral(&code, 28, 0);
@@ -37602,17 +37621,33 @@ TestCase BufferLoadGpuSelectedDescriptors(u32 wave, ShaderOpcode load) {
   const auto loop = static_cast<u32>(code.size());
   code.push_back(EncodeVop1(0x01, 30, 28));
   code.push_back(EncodeVop2(0x1a, 30, InlineU32(2), 30));
-  code.push_back(EncodeMubuf0(0x0c, selection_base));
-  code.push_back(EncodeMubuf1(2, 0, 30));
+  if (wide) {
+    // The vector output table exceeds the 12-bit MUBUF immediate range.
+    code.push_back(EncodeVop2(0x25, 31, 255u, 30));
+    code.push_back(selection_base);
+    code.push_back(EncodeMubuf0(0x0c));
+    code.push_back(EncodeMubuf1(2, 0, 31));
+  } else {
+    code.push_back(EncodeMubuf0(0x0c, selection_base));
+    code.push_back(EncodeMubuf1(2, 0, 30));
+  }
   code.push_back(EncodeVop1(0x02, 20, Vgpr(2)));
   code.push_back(EncodeSop2(0x1e, 20, 20, InlineU32(5)));
   code.push_back(EncodeSmem0(0x0b, 8, 0));
   code.push_back(EncodeSmem1(descriptor_base, 20));
   code.push_back(EncodeVop1(0x01, 21, 12));
   code.push_back(EncodeVop1(0x01, 22, 13));
-  code.push_back(EncodeMubuf0(formatted ? 0x00 : byte ? 0x08 : 0x0a, 0, true, true, !formatted));
+  code.push_back(EncodeMubuf0(formatted ? components - 1u : byte ? 0x08 : 0x0a, 0, true, true, !formatted));
   code.push_back(EncodeMubuf1(4, 2, 21, 14));
-  AppendBufferStoreDword(&code, 4, 30);
+  if (wide) {
+    code.push_back(EncodeVop2(0x1a, 30, InlineU32(std::countr_zero(components)), 30));
+    for (u32 i = 0; i < components; ++i) {
+      code.push_back(EncodeMubuf0(0x1c, i * 4u));
+      code.push_back(EncodeMubuf1(4 + i, 12, 30));
+    }
+  } else {
+    AppendBufferStoreDword(&code, 4, 30);
+  }
   code.push_back(EncodeSop2(0x00, 28, 28, InlineU32(1)));
   code.push_back(EncodeSopc(0x0a, 28, 29));
   code.push_back(EncodeSopp(0x05, loop - static_cast<u32>(code.size()) - 1u));
@@ -37640,6 +37675,22 @@ TestCase BufferLoadFormatXGpuSelectedDescriptors() {
 
 TestCase BufferLoadFormatXGpuSelectedDescriptors64() {
   return BufferLoadGpuSelectedDescriptors(64u, ShaderOpcode::BUFFER_LOAD_FORMAT_X);
+}
+
+TestCase BufferLoadFormatXYZWGpuSelectedDescriptors() {
+  return BufferLoadGpuSelectedDescriptors(32u, ShaderOpcode::BUFFER_LOAD_FORMAT_XYZW);
+}
+
+TestCase BufferLoadFormatXYZWGpuSelectedDescriptors64() {
+  return BufferLoadGpuSelectedDescriptors(64u, ShaderOpcode::BUFFER_LOAD_FORMAT_XYZW);
+}
+
+TestCase BufferLoadFormatXYGpuSelectedDescriptors() {
+  return BufferLoadGpuSelectedDescriptors(32u, ShaderOpcode::BUFFER_LOAD_FORMAT_XY);
+}
+
+TestCase BufferLoadFormatXYGpuSelectedDescriptors64() {
+  return BufferLoadGpuSelectedDescriptors(64u, ShaderOpcode::BUFFER_LOAD_FORMAT_XY);
 }
 
 TestCase BufferLoadUshortGpuSelectedDescriptors() {
@@ -50782,6 +50833,10 @@ std::vector<TestCase> MakeCases() {
   AddCase(BufferLoadDwordx3GpuSelectedDescriptors);
   AddCase(BufferLoadFormatXGpuSelectedDescriptors);
   AddCase(BufferLoadFormatXGpuSelectedDescriptors64);
+  AddCase(BufferLoadFormatXYZWGpuSelectedDescriptors);
+  AddCase(BufferLoadFormatXYZWGpuSelectedDescriptors64);
+  AddCase(BufferLoadFormatXYGpuSelectedDescriptors);
+  AddCase(BufferLoadFormatXYGpuSelectedDescriptors64);
   AddCase(BufferLoadUshortGpuSelectedDescriptors);
   AddCase(BufferLoadUshortGpuSelectedDescriptors64);
   AddCase(BufferLoadUbyteGpuSelectedDescriptors);
@@ -58058,6 +58113,10 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, BufferStoresComputedDescriptors());
     RunCase(&vulkan, BufferLoadFormatXGpuSelectedDescriptors());
     RunCase(&vulkan, BufferLoadFormatXGpuSelectedDescriptors64());
+    RunCase(&vulkan, BufferLoadFormatXYZWGpuSelectedDescriptors());
+    RunCase(&vulkan, BufferLoadFormatXYZWGpuSelectedDescriptors64());
+    RunCase(&vulkan, BufferLoadFormatXYGpuSelectedDescriptors());
+    RunCase(&vulkan, BufferLoadFormatXYGpuSelectedDescriptors64());
     RunCase(&vulkan, BufferLoadFormatXRejectsPartialRecord());
     RunCase(&vulkan, BufferLoadFormatXyRejectsPartialRecord());
     RunCase(&vulkan, BufferLoadDwordx4SnapshotsOverlappingAddress());
