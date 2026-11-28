@@ -1356,6 +1356,27 @@ int KYTY_SYSV_ABI KernelTruncate(const char* path, int64_t length) {
 
 	std::error_code error;
 	const auto      status = std::filesystem::status(real_name, error);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// Windows can report ERROR_PATH_NOT_FOUND for a child of an ordinary
+	// file. Distinguish that from a genuinely missing directory, as POSIX does.
+	if (error == std::errc::no_such_file_or_directory ||
+	    (!error && !std::filesystem::exists(status))) {
+		for (auto parent = real_name.parent_path(); !parent.empty();) {
+			std::error_code parent_error;
+			const auto      parent_status = std::filesystem::status(parent, parent_error);
+			if (!parent_error && std::filesystem::exists(parent_status)) {
+				if (!std::filesystem::is_directory(parent_status)) return KERNEL_ERROR_ENOTDIR;
+				break;
+			}
+			if (parent_error && parent_error != std::errc::no_such_file_or_directory &&
+			    parent_error != std::errc::not_a_directory)
+				break;
+			const auto next = parent.parent_path();
+			if (next == parent) break;
+			parent = next;
+		}
+	}
+#endif
 	if (!error) {
 		if (!std::filesystem::exists(status)) {
 			return KERNEL_ERROR_ENOENT;

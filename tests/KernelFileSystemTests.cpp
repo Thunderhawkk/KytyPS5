@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <future>
 #include <limits>
@@ -890,6 +891,10 @@ void TestSaveTruncate() {
             std::all_of(bytes.begin() + 3, bytes.end(), [](char byte) { return byte == 0; }) &&
             FileSystem::KernelLseek(fd, 0, 1) == sizeof(Payload) - 1,
         "path truncate extends with zero bytes and preserves the descriptor position");
+  Check(truncate("/savedata0/missing-parent/child", 0) == Kernel::KERNEL_ERROR_ENOENT &&
+            truncate("/savedata0/truncate-save.dat/child/grandchild", 0) ==
+                Kernel::KERNEL_ERROR_ENOTDIR,
+        "path truncate distinguishes missing directories from file ancestors");
   Check(truncate(Path, -1) == Kernel::KERNEL_ERROR_EINVAL &&
             truncate(nullptr, 0) == Kernel::KERNEL_ERROR_EFAULT &&
             truncate("truncate-save.dat", 0) == Kernel::KERNEL_ERROR_EINVAL &&
@@ -1224,7 +1229,7 @@ void CheckMountRoot(const std::filesystem::path &root) {
         "mount prefix must end at a path component");
   std::vector<std::string> outside {"/app0/../outside.bin", "/app0/sub/../../outside.bin"};
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-  outside.push_back("/app0/" + (root.parent_path() / "outside.bin").string()); // a drive letter
+  outside.push_back("/app0/" + Common::PathToString(root.parent_path() / "outside.bin")); // a drive letter
 #endif
   for (const auto &path : outside) {
     Check(FileSystem::GetRealFilename(path).empty() &&
@@ -2343,10 +2348,13 @@ void TestNetCtlHostIpv4() {
 
 template <int Mode>
 void KYTY_SYSV_ABI RecordNpState(int user_id, uint32_t state, void* arg) {
-  auto& event = *static_cast<std::array<int, 3>*>(arg);
+  auto& event = *static_cast<std::array<int, 4>*>(arg);
   ++event[0];
   event[1] = user_id;
   event[2] = static_cast<int>(state);
+  // Distinct observable behavior keeps Release linker identical-code folding
+  // from turning these separate callback functions into the same address.
+  event[3] = Mode;
 }
 
 void TestNpEmulation() {
@@ -2397,7 +2405,7 @@ void TestNpEmulation() {
   options.printf_direction = Config::LogDirection::Silent;
   Check(!options.network_connected && !options.psn_emulation_enabled,
         "host networking and PSN emulation both require explicit opt-in");
-  static std::array<std::array<int, 3>, 4> events {};
+  static std::array<std::array<int, 4>, 4> events {};
   const std::array<NpStateCallbackA, 4> callbacks {
       RecordNpState<0>, RecordNpState<1>, RecordNpState<2>, RecordNpState<3>};
   int mode = 0;
@@ -2418,11 +2426,23 @@ void TestNpEmulation() {
       previous_network_state = network_state;
       const bool connected = network_state == 3;
 
-      Check(NpRegisterStateCallbackA(callbacks[mode], &events[mode]) > 0 &&
-                NpCheckCallback() == OK && events[mode][0] == 1 &&
+      const int callback_id = NpRegisterStateCallbackA(callbacks[mode], &events[mode]);
+      const int dispatch_result = NpCheckCallback();
+      if (callback_id <= 0 || dispatch_result != OK || events[mode][0] != 1 ||
+          events[mode][1] != Config::GetUserId() || events[mode][2] != (emulate ? 2 : 1) ||
+          events[mode][3] != mode) {
+        std::fprintf(stderr, "NP mode %d: registration=%08x dispatch=%08x count=%d user=%d state=%d callback=%d\n",
+                     mode, static_cast<unsigned>(callback_id), static_cast<unsigned>(dispatch_result),
+                     events[mode][0], events[mode][1], events[mode][2], events[mode][3]);
+      }
+      Check(callback_id > 0 && dispatch_result == OK && events[mode][0] == 1 &&
                 events[mode][1] == Config::GetUserId() &&
-                events[mode][2] == (emulate ? 2 : 1),
+                events[mode][2] == (emulate ? 2 : 1) && events[mode][3] == mode,
             "initial NP callback matches the selected emulated sign-in state");
+      Check(NpRegisterStateCallbackA(callbacks[mode], &events[mode]) ==
+                static_cast<int>(0x80550008u) &&
+                NpCheckCallback() == OK && events[mode][0] == 1,
+            "duplicate NP callback registration is rejected without a second delivery");
       ++mode;
       for (int player = 0; player < Config::MAX_PLAYERS; ++player) {
         const int user_id = Config::GetPlayerUserId(player);
@@ -2671,6 +2691,80 @@ void CheckSocketWakeup() {
   const int enabled = 1;
   Check(Net::Setsockopt(writer, 6, 1, &enabled, sizeof(enabled)) == 0,
         "enable TCP_NODELAY");
+  // Audit the scalar options that previously relied on native Windows numbers.
+  for (const auto [level, option] : {std::pair{6, 1}, std::pair{0xffff, 0x0004},
+                                      std::pair{0xffff, 0x0008}, std::pair{0xffff, 0x0100}}) {
+    for (const int value : {1, 0}) {
+      int actual = -1;
+      uint32_t length = sizeof(actual);
+      Check(net_setsockopt(writer, level, option, &value, sizeof(value)) == 0 &&
+                net_getsockopt(writer, level, option, &actual, &length) == 0 &&
+                actual == value && length == sizeof(actual),
+            "Net supported TCP and socket flags round-trip");
+    }
+  }
+  int socket_type = 0;
+  uint32_t type_size = sizeof(socket_type);
+  Check(net_getsockopt(writer, 0xffff, 0x1008, &socket_type, &type_size) == 0 &&
+            socket_type == 1 && type_size == sizeof(socket_type),
+        "Net SO_TYPE returns the stream socket type");
+  for (const int option : {0x1005, 0x1006}) {
+    for (const int value : {2000, 0, -1}) {
+      int actual = -1;
+      uint32_t length = sizeof(actual);
+      Check(net_setsockopt(writer, 0xffff, option, &value, sizeof(value)) == 0 &&
+                net_getsockopt(writer, 0xffff, option, &actual, &length) == 0 &&
+                actual == std::max(value, 0) && length == sizeof(actual),
+            "Net legacy send and receive timeout milliseconds round-trip");
+    }
+    int value = 1;
+    uint32_t short_length = sizeof(value) - 1;
+    Check(net_setsockopt(writer, 0xffff, option, &value, short_length) ==
+              Libs::Network::NET_ERROR_EINVAL &&
+              net_getsockopt(writer, 0xffff, option, &value, &short_length) ==
+              Libs::Network::NET_ERROR_EINVAL,
+          "Net legacy timeouts reject undersized values");
+  }
+  // BSD guest linger is two 32-bit integers, unlike Winsock's two shorts.
+  for (const std::array<int32_t, 2> setting : {std::array<int32_t, 2>{1, 7}, {0, 7}}) {
+    std::array<int32_t, 2> actual{-1, -1};
+    uint32_t length = sizeof(actual);
+    Check(net_setsockopt(writer, 0xffff, 0x0080, setting.data(), sizeof(setting)) == 0 &&
+              net_getsockopt(writer, 0xffff, 0x0080, actual.data(), &length) == 0 &&
+              length == sizeof(actual) && actual[0] == setting[0] &&
+              (setting[0] == 0 || actual[1] == setting[1]),
+          "Net linger translates guest and native structure layouts");
+  }
+  std::array<int32_t, 2> invalid_linger{1, -1};
+  uint32_t linger_length = sizeof(invalid_linger) - 1;
+  Check(net_setsockopt(writer, 0xffff, 0x0080, invalid_linger.data(), sizeof(invalid_linger)) ==
+            Libs::Network::NET_ERROR_EINVAL &&
+            net_setsockopt(writer, 0xffff, 0x0080, invalid_linger.data(), linger_length) ==
+            Libs::Network::NET_ERROR_EINVAL &&
+            net_getsockopt(writer, 0xffff, 0x0080, invalid_linger.data(), &linger_length) ==
+            Libs::Network::NET_ERROR_EINVAL,
+        "Net linger rejects negative time and undersized guest structures");
+#if defined(_WIN32)
+  invalid_linger[1] = 65536;
+  Check(net_setsockopt(writer, 0xffff, 0x0080, invalid_linger.data(), sizeof(invalid_linger)) ==
+            Libs::Network::NET_ERROR_EINVAL,
+        "Net linger rejects values outside native range instead of truncating");
+#endif
+  for (const auto [option, setting] : {std::pair{3, 16}, std::pair{4, 42}}) {
+    int actual = -1;
+    uint32_t length = sizeof(actual);
+    Check(net_setsockopt(writer, 0, option, &setting, sizeof(setting)) == 0 &&
+              net_getsockopt(writer, 0, option, &actual, &length) == 0 &&
+              actual == setting && length == sizeof(actual),
+          "Net IPv4 traffic class and TTL use guest option numbers");
+  }
+  int unknown_ip = 1;
+  uint32_t ip_size = sizeof(unknown_ip);
+  Check(net_setsockopt(writer, 0, 0x7fffffff, &unknown_ip, ip_size) ==
+            Libs::Network::NET_ERROR_ENOPROTOOPT &&
+            net_getsockopt(writer, 0, 0x7fffffff, &unknown_ip, &ip_size) ==
+            Libs::Network::NET_ERROR_ENOPROTOOPT,
+        "Net rejects unknown IPv4 options");
   int socket_error = -1;
   uint32_t error_size = sizeof(socket_error);
   *Libs::Posix::GetErrorAddr() = Libs::Posix::POSIX_EINVAL;
@@ -2958,7 +3052,7 @@ void CheckSocketWakeup() {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
   Common::InitializeThreads();
   Common::Subsystems subsystems;
   subsystems.Initialize<Config::Lifecycle>();
@@ -3050,4 +3144,7 @@ int main(int argc, char** argv) {
 
   std::printf("KernelFileSystemTests: all cases passed\n");
   return 0;
+} catch (const std::exception& error) {
+  std::fprintf(stderr, "KernelFileSystemTests: unexpected exception: %s\n", error.what());
+  return 1;
 }

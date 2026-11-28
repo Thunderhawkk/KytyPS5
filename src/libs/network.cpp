@@ -1096,22 +1096,71 @@ static int ConvertSocketOptionLevel(int level) {
 static int ConvertSocketOptionName(int level, int option) {
 	if (level == 0xffff) {
 		switch (option) {
+			case 0x0001: return SO_DEBUG;
+			case 0x0002: return SO_ACCEPTCONN;
 			case 0x0004: return SO_REUSEADDR;
+			case 0x0008: return SO_KEEPALIVE;
+			case 0x0010: return SO_DONTROUTE;
 			case 0x0020: return SO_BROADCAST;
+			case 0x0080: return SO_LINGER;
+			case 0x0100: return SO_OOBINLINE;
 			case 0x1001: return SO_SNDBUF;
 			case 0x1002: return SO_RCVBUF;
+			case 0x1005: return SO_SNDTIMEO; // legacy millisecond option
+			case 0x1006: return SO_RCVTIMEO; // legacy millisecond option
 			case 0x1007: return SO_ERROR;
-			case 0x1105: return SO_SNDTIMEO;
+			case 0x1008: return SO_TYPE;
+			case 0x1105: return SO_SNDTIMEO; // four-byte microseconds
 			default: break;
 		}
 	} else if (level == 6 && option == 1) {
 		return TCP_NODELAY;
+	} else if (level == 0) {
+		// BSD guest IPv4 option numbers differ from some native hosts.
+		switch (option) {
+			case 3: return IP_TOS;
+			case 4: return IP_TTL;
+			default: break;
+		}
 	}
-#if defined(_WIN32)
-	return option;
-#else
+	// Guest option numbers are not arbitrary native Winsock option numbers.
+	// Reject unsupported options before the host can truncate or reinterpret them.
 	return -1;
-#endif
+}
+
+// Preserve the established millisecond compatibility options, separately
+// from the guest Net send-timeout option whose value is in microseconds.
+struct GuestSocketLinger {
+	int32_t enabled;
+	int32_t seconds;
+};
+static_assert(sizeof(GuestSocketLinger) == 8);
+
+static int SocketTimeoutUnitUs(int level, int option) {
+	if (level != 0xffff) return 0;
+	switch (option) {
+		case 0x1005:
+		case 0x1006: return 1000;
+		case 0x1105: return 1;
+		default: return 0;
+	}
+}
+
+// Winsock may return a one-byte Boolean (e.g. TCP_NODELAY and KEEPALIVE).
+// The guest socket option ABI always reports these flags as a four-byte int.
+static bool IsBooleanSocketOption(int level, int option) {
+	if (level == 6) return option == 1;
+	if (level != 0xffff) return false;
+	switch (option) {
+		case 0x0001:
+		case 0x0002:
+		case 0x0004:
+		case 0x0008:
+		case 0x0010:
+		case 0x0020:
+		case 0x0100: return true;
+		default: return false;
+	}
 }
 
 static int* P2pSocketOption(P2pEndpoint& endpoint, int option) {
@@ -2222,9 +2271,11 @@ int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32
 		return 0;
 	}
 
-	const bool socket_error = (level == 0xffff && optname == 0x1007);
-	const bool send_timeout = (level == 0xffff && optname == 0x1105);
-	optname                 = ConvertSocketOptionName(level, optname);
+	const bool socket_error    = (level == 0xffff && optname == 0x1007);
+	const bool linger_option   = (level == 0xffff && optname == 0x0080);
+	const bool boolean_option  = IsBooleanSocketOption(level, optname);
+	const int  timeout_unit_us = SocketTimeoutUnitUs(level, optname);
+	optname                    = ConvertSocketOptionName(level, optname);
 	if (optname < 0) {
 		return SetGuestSocketError(Posix::POSIX_ENOPROTOOPT);
 	}
@@ -2233,9 +2284,21 @@ int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32
 #else
 	timeval timeout {};
 #endif
-	SocketLength len   = static_cast<SocketLength>(*optlen);
-	void*        value = optval;
-	if (send_timeout) {
+	SocketLength  len            = static_cast<SocketLength>(*optlen);
+	void*         value          = optval;
+	int           native_boolean = 0;
+	struct linger native_linger {};
+	if (linger_option) {
+		if (*optlen < sizeof(GuestSocketLinger)) return SetGuestSocketError(Posix::POSIX_EINVAL);
+		value = &native_linger;
+		len   = sizeof(native_linger);
+	}
+	if (boolean_option) {
+		if (*optlen < sizeof(int)) return SetGuestSocketError(Posix::POSIX_EINVAL);
+		value = &native_boolean;
+		len   = sizeof(native_boolean);
+	}
+	if (timeout_unit_us != 0) {
 		if (*optlen < sizeof(int)) {
 			return SetGuestSocketError(Posix::POSIX_EINVAL);
 		}
@@ -2246,16 +2309,26 @@ int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32
 	                 &len) != 0) {
 		return SetHostSocketError();
 	}
-	if (send_timeout) {
+	if (timeout_unit_us != 0) {
 #if defined(_WIN32)
 		const int64_t usec = static_cast<int64_t>(timeout) * 1000;
 #else
 		const int64_t usec = static_cast<int64_t>(timeout.tv_sec) * 1'000'000 + timeout.tv_usec;
 #endif
-		const int guest_timeout =
-		    static_cast<int>(std::min<int64_t>(usec, std::numeric_limits<int>::max()));
+		const int guest_timeout = static_cast<int>(
+		    std::min<int64_t>(usec / timeout_unit_us, std::numeric_limits<int>::max()));
 		std::memcpy(optval, &guest_timeout, sizeof(guest_timeout));
 		len = sizeof(guest_timeout);
+	}
+	if (linger_option) {
+		const GuestSocketLinger guest {native_linger.l_onoff != 0 ? 1 : 0, native_linger.l_linger};
+		std::memcpy(optval, &guest, sizeof(guest));
+		len = sizeof(guest);
+	}
+	if (boolean_option) {
+		const int guest_boolean = native_boolean != 0 ? 1 : 0;
+		std::memcpy(optval, &guest_boolean, sizeof(guest_boolean));
+		len = sizeof(guest_boolean);
 	}
 	if (socket_error && len >= static_cast<SocketLength>(sizeof(int))) {
 		auto* error = static_cast<int*>(optval);
@@ -2321,9 +2394,11 @@ int KYTY_SYSV_ABI Setsockopt(int s, int level, int optname, const void* optval, 
 #endif
 
 	constexpr int ORBIS_SO_NBIO = 0x1200;
-	if (ConvertSocketOptionLevel(level) == SOL_SOCKET && optname == ORBIS_SO_NBIO &&
-	    optlen >= sizeof(int)) {
-		const bool enabled = *static_cast<const int*>(optval) != 0;
+	if (level == 0xffff && optname == ORBIS_SO_NBIO) {
+		if (optlen != sizeof(int)) return SetGuestSocketError(Posix::POSIX_EINVAL);
+		int value = 0;
+		std::memcpy(&value, optval, sizeof(value));
+		const bool enabled = value != 0;
 #if defined(_WIN32)
 		u_long     mode   = enabled ? 1 : 0;
 		const bool failed = ioctlsocket(socket, FIONBIO, &mode) == SOCKET_ERROR;
@@ -2335,8 +2410,9 @@ int KYTY_SYSV_ABI Setsockopt(int s, int level, int optname, const void* optval, 
 #endif
 		return failed ? SetHostSocketError() : 0;
 	}
-	const bool send_timeout = (level == 0xffff && optname == 0x1105);
-	optname                 = ConvertSocketOptionName(level, optname);
+	const bool linger_option   = (level == 0xffff && optname == 0x0080);
+	const int  timeout_unit_us = SocketTimeoutUnitUs(level, optname);
+	optname                    = ConvertSocketOptionName(level, optname);
 	if (optname < 0) {
 		return SetGuestSocketError(Posix::POSIX_ENOPROTOOPT);
 	}
@@ -2345,13 +2421,27 @@ int KYTY_SYSV_ABI Setsockopt(int s, int level, int optname, const void* optval, 
 #else
 	timeval timeout {};
 #endif
-	if (send_timeout) {
+	struct linger native_linger {};
+	if (linger_option) {
+		if (optlen != sizeof(GuestSocketLinger)) return SetGuestSocketError(Posix::POSIX_EINVAL);
+		GuestSocketLinger guest {};
+		std::memcpy(&guest, optval, sizeof(guest));
+		if (guest.seconds < 0 || static_cast<int64_t>(guest.seconds) >
+		                             std::numeric_limits<decltype(native_linger.l_linger)>::max()) {
+			return SetGuestSocketError(Posix::POSIX_EINVAL);
+		}
+		native_linger.l_onoff  = guest.enabled != 0;
+		native_linger.l_linger = static_cast<decltype(native_linger.l_linger)>(guest.seconds);
+		optval                 = &native_linger;
+		optlen                 = sizeof(native_linger);
+	}
+	if (timeout_unit_us != 0) {
 		if (optlen != sizeof(int)) {
 			return SetGuestSocketError(Posix::POSIX_EINVAL);
 		}
-		int usec = 0;
-		std::memcpy(&usec, optval, sizeof(usec));
-		usec = std::max(usec, 0);
+		int guest_timeout = 0;
+		std::memcpy(&guest_timeout, optval, sizeof(guest_timeout));
+		const int64_t usec = static_cast<int64_t>(std::max(guest_timeout, 0)) * timeout_unit_us;
 #if defined(_WIN32)
 		timeout = static_cast<DWORD>((static_cast<int64_t>(usec) + 999) / 1000);
 #else
