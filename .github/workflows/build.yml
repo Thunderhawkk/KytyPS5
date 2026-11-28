@@ -451,6 +451,7 @@ jobs:
       always() &&
       github.event_name == 'push' &&
       (github.repository == 'KytyPS5/KytyPS5' ||
+       (github.repository == 'Thunderhawkk/KytyPS5' && github.ref == 'refs/heads/main') ||
        (github.repository == 'Senaxx/KytyPS5' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/wolverine')) ||
        (github.repository == 'Senaxx/KytyPS5-Wolverine' && github.ref == 'refs/heads/main')) &&
       (needs.windows.result == 'success' ||
