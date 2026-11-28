@@ -65,6 +65,24 @@ struct HostStats {
 	std::optional<uint64_t> gpu_recoveries; // GPU resets since boot.
 };
 
+// Lightweight Windows memory snapshot for continuous diagnostics. Unavailable
+// counters remain empty, including on platforms without these OS APIs.
+struct MemoryDiagnosticsHost {
+	std::optional<uint64_t> private_bytes, resident_bytes, peak_resident_bytes;
+	std::optional<uint64_t> system_available_bytes, system_total_bytes;
+	std::optional<uint64_t> system_commit_bytes, system_commit_limit_bytes;
+	std::optional<uint64_t> page_faults, process_read_bytes, process_write_bytes;
+};
+MemoryDiagnosticsHost SampleMemoryDiagnosticsHost();
+
+// Opt-in freeze telemetry: cumulative CPU time of the process and registered guest threads.
+struct FreezeCpuTimes {
+	std::optional<uint64_t> process_ns;
+	std::optional<uint64_t> guest_ns;
+};
+void           RegisterFreezeGuestThread();
+FreezeCpuTimes SampleFreezeCpuTimes();
+
 // May block for a few milliseconds (thread enumeration, OS registry reads), so call it off the
 // render thread. The first sample has no rates.
 class HostStatsSampler final {

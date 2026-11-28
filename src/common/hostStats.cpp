@@ -4,6 +4,8 @@
 #include "common/timer.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 
@@ -566,6 +568,96 @@ HostStats HostStatsSampler::Sample() {
 	m_impl->last     = std::move(now);
 	m_impl->has_last = true;
 	return stats;
+}
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+namespace {
+struct FreezeGuestRegistry {
+	std::mutex          mutex;
+	std::vector<HANDLE> handles;
+	uint64_t            retired_ns = 0;
+	~FreezeGuestRegistry() {
+		for (auto handle: handles)
+			CloseHandle(handle);
+	}
+};
+FreezeGuestRegistry& FreezeGuests() {
+	static FreezeGuestRegistry registry;
+	return registry;
+}
+} // namespace
+#endif
+
+MemoryDiagnosticsHost SampleMemoryDiagnosticsHost() {
+	MemoryDiagnosticsHost result;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	PROCESS_MEMORY_COUNTERS_EX memory {};
+	memory.cb = sizeof(memory);
+	if (K32GetProcessMemoryInfo(GetCurrentProcess(),
+	                            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory),
+	                            sizeof(memory))) {
+		result.private_bytes       = memory.PrivateUsage;
+		result.resident_bytes      = memory.WorkingSetSize;
+		result.peak_resident_bytes = memory.PeakWorkingSetSize;
+		result.page_faults         = memory.PageFaultCount;
+	}
+	PERFORMANCE_INFORMATION info {};
+	info.cb = sizeof(info);
+	if (K32GetPerformanceInfo(&info, sizeof(info))) {
+		const uint64_t page              = info.PageSize;
+		result.system_available_bytes    = info.PhysicalAvailable * page;
+		result.system_total_bytes        = info.PhysicalTotal * page;
+		result.system_commit_bytes       = info.CommitTotal * page;
+		result.system_commit_limit_bytes = info.CommitLimit * page;
+	}
+	IO_COUNTERS io {};
+	if (GetProcessIoCounters(GetCurrentProcess(), &io)) {
+		result.process_read_bytes  = io.ReadTransferCount;
+		result.process_write_bytes = io.WriteTransferCount;
+	}
+#endif
+	return result;
+}
+
+void RegisterFreezeGuestThread() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (!std::getenv("KYTY_GPU_ACTIVITY_CSV")) return;
+	HANDLE handle = nullptr;
+	if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle,
+	                     THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, 0))
+		return;
+	auto&            registry = FreezeGuests();
+	std::scoped_lock lock(registry.mutex);
+	registry.handles.push_back(handle);
+#endif
+}
+
+FreezeCpuTimes SampleFreezeCpuTimes() {
+	FreezeCpuTimes result;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	FILETIME creation {}, exit {}, kernel {}, user {};
+	if (GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user))
+		result.process_ns = (FileTimeTo100Ns(kernel) + FileTimeTo100Ns(user)) * 100;
+	auto& registry = FreezeGuests();
+	// Do not block the watchdog on thread registration.
+	std::unique_lock lock(registry.mutex, std::try_to_lock);
+	if (!lock.owns_lock()) return result;
+	uint64_t live_ns = 0;
+	for (auto it = registry.handles.begin(); it != registry.handles.end();) {
+		if (!GetThreadTimes(*it, &creation, &exit, &kernel, &user)) return result;
+		const auto ns = (FileTimeTo100Ns(kernel) + FileTimeTo100Ns(user)) * 100;
+		if (WaitForSingleObject(*it, 0) == WAIT_OBJECT_0) {
+			registry.retired_ns += ns;
+			CloseHandle(*it);
+			it = registry.handles.erase(it);
+		} else {
+			live_ns += ns;
+			++it;
+		}
+	}
+	result.guest_ns = live_ns + registry.retired_ns;
+#endif
+	return result;
 }
 
 } // namespace Common

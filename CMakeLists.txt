@@ -622,6 +622,11 @@ endfunction()
 
 add_kyty_full_emulator_test(shader_cfg_tests "${KYTY_TESTS_DIR}/shaderCfgTests.cpp")
 
+add_executable(memory_diagnostics_tests EXCLUDE_FROM_ALL
+    "${KYTY_TESTS_DIR}/MemoryDiagnosticsTests.cpp"
+)
+target_include_directories(memory_diagnostics_tests PRIVATE ${inc_headers})
+
 add_executable(scalar_provenance_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ScalarProvenanceTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
@@ -992,6 +997,8 @@ if(BUILD_TESTING)
 	set_tests_properties(emulator_present_mode_invalid PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME ime_dialog COMMAND $<TARGET_FILE:ime_dialog_tests>)
 	add_test(NAME shader_cfg COMMAND $<TARGET_FILE:shader_cfg_tests>)
+	add_test(NAME memory_diagnostics COMMAND $<TARGET_FILE:memory_diagnostics_tests>)
+	set_tests_properties(memory_diagnostics PROPERTIES ENVIRONMENT "KYTY_MEMORY_DIAGNOSTICS_CSV=${CMAKE_CURRENT_BINARY_DIR}/memory-diagnostics-regression")
 	add_test(NAME scalar_provenance COMMAND $<TARGET_FILE:scalar_provenance_tests>)
 	add_test(NAME image_page_table COMMAND $<TARGET_FILE:image_page_table_tests>)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
@@ -1140,6 +1147,7 @@ if(BUILD_TESTING)
 	add_custom_target(kyty_tests DEPENDS
 		ime_dialog_tests
 		shader_cfg_tests
+		memory_diagnostics_tests
 		scalar_provenance_tests
 		image_page_table_tests
 		memory_tracker_tests

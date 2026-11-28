@@ -52,6 +52,11 @@ enum class Counter {
 	AudioUnderruns,
 	// Overlapping host elapsed timings, including waits.
 	GpuThreadBusyNs,
+	DrawHostNs,
+	DispatchHostNs,
+	BindingHostNs,
+	BufferUploadHostNs,
+	TextureUploadHostNs,
 	PresentNs, // Includes image acquire and overlay preparation.
 	PresentAcquireNs,
 	OverlayNs,
