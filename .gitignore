@@ -7,3 +7,52 @@ _Build/
 cmake-build-debug/
 _PipelineCache/
 CMakeUserPresets.json
+
+# Local runtime diagnostics and generated data
+_Diagnostics/
+_SaveData/
+_TempData/
+_DownloadData/
+__pycache__/
+*.pyc
+*.dmp
+*.log
+*.pdb
+
+# Generated runtime/cache files, even outside their usual local directories.
+*.journal
+*.journal.old
+*.stages
+*.stages.costs
+*.warm
+*.inflight
+*.suspects
+*.hints
+*.kyhints
+*.spv
+*.bin
+*.exe
+*.dll
+*.so
+*.dylib
+*.lib
+*.obj
+*.o
+*.a
+*.csv
+*.etl
+*.trace
+*.pkg
+*.self
+*.sprx
+*.prx
+*.elf
+*.zarc
+catalog.json
+decode-summary.json
+shader-catalog.json
+*.candidate.json
+docs/subsystem-memory-diagnostics.md
+
+# Existing tracked assets are unaffected. Review and explicitly force-add
+# legitimate synthetic binary/CSV fixtures only when necessary.
